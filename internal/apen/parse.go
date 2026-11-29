@@ -24,14 +24,13 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	size := src.Size()
 	limit := opts.Limits.MaxAllocBytes
 	d := &doc{}
-	var warnings []core.Warning
 
 	// Optional leading ID3v2; preserved, never authoritative.
-	var err error
-	d.leadingID3, d.streamAt, warnings, err = id3.ReadFrontStray(src, size, limit, Codec{}, "Monkey's Audio")
+	stray, streamAt, warnings, err := id3.ReadFrontStray(src, size, limit, opts.Limits.MaxElements, Codec{}, "Monkey's Audio", opts.Leading)
 	if err != nil {
 		return nil, err
 	}
+	d.leadingID3, d.streamAt = stray.Raw, streamAt
 
 	head, err := bits.ReadSlice(src, d.streamAt, min(size-d.streamAt, headerWindow), limit)
 	if fatal := bits.Fatal(err); fatal != nil {
@@ -62,7 +61,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d.header = h
 
 	media := &core.Media{Format: core.FormatMonkeysAudio, Native: d}
-	projected, audioLen, unread := d.trailer.Project(media, d.leadingID3, d.streamAt, opts.Limits.MaxElements)
+	projected, audioLen, unread := d.trailer.Project(media, stray, d.streamAt, opts.Limits.MaxElements)
 	d.leadingUnread = unread
 	warnings = append(warnings, projected...)
 

@@ -3,6 +3,7 @@ package mp3
 import (
 	"bytes"
 	"context"
+	"slices"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
@@ -25,17 +26,19 @@ const countSpan = 3 * maxFrameLen
 // tags peeled from the end of the file begin, or -1 when it cannot tell. The byte count of f's VBR
 // header places the end when the bytes it counts end at boundary, or end by it on the end of a frame
 // with no frame of the stream right after them or after the tags a file joined there opens with.
-// Otherwise the frames in the resyncWindow bytes before boundary do: a chain of them that runs to
-// boundary ends the audio there, and one that stops on a whole frame ends it where it stops, the
-// bytes it is picked up past counted; when the count runs past boundary and fewer bytes than a header
-// follow that frame, they are the frame the cut left, and the audio runs to boundary. A count past
-// the chain's end by less than the shortest frame of the stream counts no frame the file lacks, so
-// it cuts nothing. A last frame boundary cuts, no chain, or a window past the end of the file leaves
-// the end unknown, the safe direction for an end hook. The ID3 tags between joined streams are
-// counted where the count ends and wherever the chain goes on past them. Only that window, the
-// countSpan bytes before the counted ones, the headers of the tags after them and the frame after
-// those are read, as [bits.ReadWithin] reads: a read over limit is refused, and one that fails inside
-// the file is an error.
+// Tags there that end on neither such a frame nor boundary, a size that lands elsewhere or runs past
+// boundary, are not believed: the count then places the end only where the chain below holds no
+// frame past it, and the stream goes on where it does. Otherwise the frames in the resyncWindow
+// bytes before boundary do: a chain of them that runs to boundary ends the audio there, and one that
+// stops on a whole frame ends it where it stops, the bytes it is picked up past counted; when the
+// count runs past boundary and fewer bytes than a header follow that frame, they are the frame the
+// cut left, and the audio runs to boundary. A count past the chain's end by less than the shortest
+// frame of the stream counts no frame the file lacks, so it cuts nothing. A last frame cut by
+// boundary, no chain, or a window past the end of the file leaves the end unknown, the safe
+// direction for an end hook. The ID3 tags between joined streams are counted where the count ends
+// and wherever the chain goes on past them. Only that window, the countSpan bytes before the counted
+// ones, the headers of the tags after them and the frame after those are read, as [bits.ReadWithin]
+// reads: a read over limit is refused, and one that fails inside the file is an error.
 func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boundary, limit int64) (measure, error) {
 	if err := ctx.Err(); err != nil {
 		return measure{}, err
@@ -43,6 +46,7 @@ func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boun
 	var m measure
 	lo := max(off, boundary-resyncWindow)
 	joinAt, joinTags := int64(-1), 0 // where the count ends at the tags a joined file opens with
+	unlanded := false                // the count ends a frame at tags that end on no frame, nor on boundary
 	if n := f.byteCount(); n > 0 {
 		end := off + n
 		m.counted = end
@@ -50,7 +54,7 @@ func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boun
 		case end > boundary:
 			m.past = end - boundary
 		case end == boundary:
-			return measure{end: end}, nil
+			return measure{end: end, whole: end}, nil
 		default:
 			at, tags, err := id3.SkipTags(src, end, boundary, limit)
 			if err != nil {
@@ -68,36 +72,46 @@ func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boun
 			if err != nil {
 				return measure{}, err
 			}
-			if ends {
-				return measure{end: end}, nil
+			// A tag that declares more than boundary leaves is not passed, and opens at at.
+			_, tag := id3.JoinedTagSize(next)
+			if unlanded = ends && at < boundary && (tags > 0 || tag); ends && !unlanded {
+				return measure{end: end, whole: end}, nil
 			}
-			// The count ends inside a frame or past the frames, so they decide.
+			// The count ends inside a frame, past the frames or at such tags, so the frames decide.
 		}
 	}
 	w, err := bits.ReadWithin(src, lo, boundary-lo, limit)
 	if err != nil || w == nil {
-		m.end, m.tags = -1, joinTags
+		m.end, m.whole, m.tags = -1, -1, joinTags
 		return m, err
 	}
 	c := chainEnd(w, f)
+	if unlanded {
+		if c.first == len(w) || lo+int64(c.last) < m.counted {
+			return measure{end: m.counted, whole: m.counted}, nil
+		}
+		m.joined = true
+	}
 	if m.past > 0 && c.end >= 0 && m.counted-(lo+int64(c.end)) < int64(minFrameLen(f)) {
 		m.past = 0 // the count claims less than a frame past the chain: none is missing
 	}
-	m.gap, m.tags = int64(c.gap), c.tags
+	m.gap, m.tags, m.mixed, m.padded = int64(c.gap), c.tags, c.mixed, c.padded
 	if joinAt >= 0 && joinAt < lo+int64(c.first) {
 		m.tags += joinTags // the window's chain starts past them, so it does not count them
 	}
 	switch {
 	case c.end < 0:
-		m.end = -1
+		m.end, m.whole = -1, -1
 	case m.past > 0 && boundary-(lo+int64(c.end)) < 4:
-		m.end = boundary // the bytes after the last whole frame, too few for a header, are the cut frame's
+		// The bytes after the last whole frame, too few for a header, are the cut frame's.
+		m.end, m.whole = boundary, lo+int64(c.end)
 	default:
 		m.end = lo + int64(c.end)
+		m.whole = m.end
 	}
 	m.claim, m.last = m.end, lo+int64(c.last)
 	if c.over > 0 {
-		m.claim = lo + int64(c.over)
+		m.claim, m.whole = lo+int64(c.over), m.last
 	}
 	if m.past > 0 && m.end >= 0 {
 		m.past += boundary - m.end // the header counts audio bytes, so the cut is measured from the audio
@@ -113,8 +127,9 @@ type measure struct {
 	// when the chain ends on a whole frame, by at least the stream's shortest frame past it.
 	past    int64
 	counted int64 // where the VBR header's byte count ends the stream, 0 when it has none
-	// joined: the stream goes on where the count ends, or behind the tags a file joined there opens
-	// with, so the header counts only part of it.
+	// joined: the stream goes on where the count ends, behind the tags a file joined there opens
+	// with, or, as the window's frames show, past tags there that end on no frame, so the header
+	// counts only part of it.
 	joined bool
 	gap    int64 // bytes between frames the chain was picked up past, which stay in the stream
 	tags   int   // ID3 tags between joined streams, which stay in the stream
@@ -122,6 +137,9 @@ type measure struct {
 	// past boundary declares it ends; not positive when the byte count decides or no chain does.
 	claim int64
 	last  int64 // where the last frame of the window's last chain starts
+	// whole is where the last whole frame ends: where the frame that boundary cuts starts, else end.
+	whole         int64
+	mixed, padded bool // as the window's [chain] has them
 }
 
 // chain is what [chainEnd] finds in a window.
@@ -134,6 +152,9 @@ type chain struct {
 	gap   int // the bytes between a break and the frame the chain is picked up at
 	tags  int // the ID3 tags the chain goes on past
 	first int // where the first chain starts, the window's length when none does
+	// mixed is whether the chains hold a frame, a cut last one included, of another bitrate than the
+	// stream's first, and padded whether they hold one that sets the padding bit.
+	mixed, padded bool
 }
 
 // endsFrame reports whether a frame of f's stream ends at end, where its VBR header's byte count ends
@@ -209,6 +230,7 @@ func chainEnd(w []byte, f mpegInfo) chain {
 		q := pos + i
 		for {
 			c.last = q
+			c.mixed, c.padded = c.mixed || h.frameBitrate != f.frameBitrate, c.padded || h.padded()
 			q += frameLength(h)
 			if q > len(w) {
 				c.end, c.over = -1, q
@@ -238,4 +260,30 @@ func chainEnd(w []byte, f mpegInfo) chain {
 func opensFrame(b []byte, f mpegInfo) bool {
 	h, ok := decodeHeader(b)
 	return ok && sameStream(f, h) && nextFrameConfirms(b, 0, h)
+}
+
+// shortTag is where the ID3v2 tag head opens at off, between joined streams, ends when the size it
+// declares, ending at to, is in doubt as it is for the tag a file opens with
+// ([core.ResolveLeading]) and the next stream's header frame opens where its frames and padding end
+// ([id3.ContentEnd]): a frame of f's stream holding a VBR header that a second one confirms, before
+// end. It returns the bytes from there, none for any other tag. Reads are as [bits.ReadWithin] makes
+// them.
+func shortTag(src core.ReaderAtSized, f mpegInfo, head []byte, off, to, end, limit int64) (int64, []byte, error) {
+	if _, ok := id3.TagSize(head); !ok {
+		return 0, nil, nil
+	}
+	readings, err := id3.ContentEnd(src, off, to, bits.Limits{MaxAllocBytes: limit})
+	if err != nil || len(readings) == 0 || slices.ContainsFunc(readings, func(r core.ContentReading) bool { return r.End >= to }) {
+		return 0, nil, err
+	}
+	at := readings[0].End
+	b, err := bits.ReadWithin(src, at, min(end-at, maxFrameLen+4), limit)
+	if err != nil || !opensFrame(b, f) {
+		return 0, nil, err
+	}
+	h, _ := decodeHeader(b)
+	if readVBR(b[:min(frameLength(h), len(b))], &h); !h.vbrHeader {
+		return 0, nil, nil
+	}
+	return at, b, nil
 }

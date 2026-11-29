@@ -6,9 +6,9 @@ import (
 	"github.com/colespringer/waxlabel/tag"
 )
 
-// MP4/iTunes metadata <-> canonical mapping. Text atoms in ilst; Picard long tail in
-// com.apple.iTunes freeforms. trkn/disk/covr/gnre/cpil handled in codec. Text table
-// follows ffmpeg mov metadata conversion.
+// MP4/iTunes metadata <-> canonical mapping. Text and numeric atoms in ilst; Picard long tail in
+// com.apple.iTunes freeforms. covr (pictures) handled in codec. Text table follows ffmpeg mov
+// metadata conversion.
 
 // mp4Text maps a four-character text atom name to its canonical key.
 var mp4Text = map[string]tag.Key{
@@ -40,6 +40,24 @@ var mp4Text = map[string]tag.Key{
 	"tven": tag.EpisodeID,
 	"tvnn": tag.Network,
 	"sosn": tag.ShowSort,
+}
+
+// mp4Numeric maps the ilst atoms whose data is a number, not text, to the keys they read as;
+// internal/mp4 decodes each by its keys.
+var mp4Numeric = map[string][]tag.Key{
+	"trkn":    {tag.TrackNumber, tag.TrackTotal},
+	"disk":    {tag.DiscNumber, tag.DiscTotal},
+	"gnre":    {tag.Genre},
+	"cpil":    {tag.Compilation},
+	"pgap":    {tag.ITunesGapless},
+	"shwm":    {tag.ShowMovement},
+	"stik":    {tag.MediaType},
+	"rtng":    {tag.ITunesAdvisory},
+	"tmpo":    {tag.BPM},
+	"\xa9mvi": {tag.Movement},
+	"\xa9mvc": {tag.MovementTotal},
+	"tves":    {tag.EpisodeNumber},
+	"tvsn":    {tag.SeasonNumber},
 }
 
 // mp4Freeform maps com.apple.iTunes freeform names to canonical keys.
@@ -82,6 +100,9 @@ var mp4Freeform = map[string]tag.Key{
 
 // quickTimeKeyPrefix is stripped from mdta keys so Apple and ffmpeg bare names match.
 const quickTimeKeyPrefix = "com.apple.quicktime."
+
+// MP4MdtaCoverName is a keys name internal/mp4 reads as cover art, only unprefixed.
+const MP4MdtaCoverName = "covr"
 
 // mp4Mdta maps bare mdta key names to canonical keys: Apple's, and the names ffmpeg gives the
 // iTunes atoms, which it writes into a keys index as they are. Duplicate names
@@ -169,9 +190,18 @@ var mp4UdtaText = map[string]tag.Key{
 var (
 	keyMP4Text     = map[tag.Key]string{}
 	keyMP4Freeform = map[tag.Key]string{}
-	// freeformFold is the read-only case fold of mp4Freeform, whose spellings are what is written.
+	// freeformFold is the read-only case fold of mp4Freeform, whose spellings are what is written,
+	// and of freeformExtras.
 	freeformFold = map[string]tag.Key{}
 )
+
+// freeformExtras are keys a freeform named as one, in any case ("iTunesAdvisory"), reads as, though
+// mp4Freeform lists none of them: the iTunes structured keys and ENCODEDBY, read only (a write uses
+// the structured or the text atom).
+var freeformExtras = []tag.Key{
+	tag.ITunesAdvisory, tag.ITunesGapless, tag.ShowMovement, tag.BPM,
+	tag.Work, tag.MovementName, tag.Movement, tag.MovementTotal, tag.EncodedBy,
+}
 
 func init() {
 	for name, k := range mp4Text {
@@ -181,11 +211,7 @@ func init() {
 		keyMP4Freeform[k] = name
 		freeformFold[normalizeKey(name)] = k
 	}
-	// iTunes structured keys + ENCODEDBY; read-only (write uses structured or ©-text atoms).
-	for _, k := range []tag.Key{
-		tag.ITunesAdvisory, tag.ITunesGapless, tag.ShowMovement, tag.BPM,
-		tag.Work, tag.MovementName, tag.Movement, tag.MovementTotal, tag.EncodedBy,
-	} {
+	for _, k := range freeformExtras {
 		freeformFold[normalizeKey(string(k))] = k
 	}
 }
@@ -194,6 +220,12 @@ func init() {
 func MP4TextKey(name string) (tag.Key, bool) {
 	k, ok := mp4Text[name]
 	return k, ok
+}
+
+// MP4NumericKeys returns the keys a numeric atom reads as. Shared slice; do not mutate.
+func MP4NumericKeys(name string) ([]tag.Key, bool) {
+	keys, ok := mp4Numeric[name]
+	return keys, ok
 }
 
 // MP4KeyText returns the text atom a canonical key writes to, if any.

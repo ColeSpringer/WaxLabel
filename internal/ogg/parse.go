@@ -36,12 +36,11 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 
 	// Stray leading ID3v2, preserved.
 	d := &doc{}
-	var warnings []core.Warning
-	var err error
-	d.leadingID3, d.streamStart, warnings, err = id3.ReadFrontStray(src, size, limit, c, "Ogg")
+	stray, streamStart, warnings, err := id3.ReadFrontStray(src, size, limit, maxElements, c, "Ogg", opts.Leading)
 	if err != nil {
 		return nil, err
 	}
+	d.leadingID3, d.streamStart = stray.Raw, streamStart
 	walkStart := d.streamStart
 
 	// Where tags at the end of the file seem to begin; the walk settles whether they are tags.
@@ -128,14 +127,17 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 		Pictures: d.pictures,
 	}
 	media.Tags, media.Families = vorbis.Project(d.comments)
-	// Legacy tags into family entries, not canonical. Opaque: content the entries cannot
-	// carry, or bytes behind the leading tag, which a strip cannot prove redundant.
+	// Legacy tags into family entries, not canonical, and their content in file order. Opaque:
+	// content the entries cannot carry, or bytes behind the leading tag, which a strip cannot
+	// prove redundant.
 	tailWarnings := d.layout.ProjectLegacy(media, "after the Ogg stream")
-	leading, leadingOpaque, unread := id3.LegacyV2Families(media.Tags, d.leadingID3, maxElements)
-	d.leadingUnread = unread
-	media.Families = append(media.Families, leading...)
+	lead := id3.LegacyV2Families(media.Tags, stray, maxElements)
+	d.leadingUnread = lead.Unread
+	media.Families = append(media.Families, lead.Families...)
+	media.Legacy = slices.Concat(lead.Content, media.Legacy)
 	leadingGap := d.streamStart - int64(len(d.leadingID3))
-	media.LegacyOpaqueContent = media.LegacyOpaqueContent || leadingOpaque || len(d.leadingID3) > 0 && leadingGap > 0
+	media.LegacyOpaqueContent = media.LegacyOpaqueContent || lead.Opaque || len(d.leadingID3) > 0 && leadingGap > 0
+	warnings = append(warnings, lead.Warnings...)
 
 	owned := vorbis.ProjectOwned(d.comments)
 	media.Chapters, media.SyncedLyrics = owned.Chapters, owned.SyncedLyrics
@@ -557,7 +559,7 @@ func (d *doc) decodeComments(pkt []byte, limit int64, maxElements int, warnings 
 		// is shared with the FLAC parser.
 		pic, derr := vorbis.DecodePictureComment(cm.Value, limit)
 		if derr != nil {
-			*warnings = core.Warn(*warnings, core.WarnInvalidPicture, derr.Error())
+			*warnings = core.WarnNamed(*warnings, core.WarnInvalidPicture, derr.Error(), []string{cm.Name})
 			d.comments = append(d.comments, cm)
 			continue
 		}

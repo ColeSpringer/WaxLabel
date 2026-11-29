@@ -124,12 +124,64 @@ func WithWebMSubset() WriteOption {
 	return func(o *core.WriteOptions) { o.WebMSubset = true }
 }
 
-// WithAllowUnsupportedDrop makes [Editor.Prepare] drop unsupported structural
-// edits (synced lyrics/chapters with no store, WebM cover, unlabelable image
-// formats) with a warning instead of failing. CLI passes this for set/plan;
-// --strict promotes the drop warning to failure.
+// WithAllowUnsupportedDrop makes [Editor.Prepare] drop an edit of a kind of item the file's
+// format has nowhere to put, with a warning, and plan the rest: chapters, synced lyrics or an
+// output gain where it stores none, a cover in WebM, a picture it cannot label (an image
+// format an MP4 cover has no type for, a link or other non-image in an APE tag or Matroska),
+// a picture no slot of an APE tag is left for. Without it each is refused with
+// [waxerr.ErrUnsupportedTag]. An added picture it cannot label goes as [WithAllowUnwritableDrop]
+// drops one: a replacement puts back what it took the place of, and [Editor.ClearPictures] with
+// every added picture dropped leaves the file's pictures. An item of a kind the format does
+// store, which it cannot hold as given, is [WithAllowUnwritableDrop]'s. CLI passes this for
+// set/plan; --strict promotes the drop warning to failure.
 func WithAllowUnsupportedDrop() WriteOption {
 	return func(o *core.WriteOptions) { o.AllowUnsupportedDrop = true }
+}
+
+// WithAllowUnwritableDrop makes [Editor.Prepare] drop each item of an authored edit that no
+// writer stores as given, with a warning that says why, and plan the rest. An edit fed from a
+// caller's own model then loses what a copy of the same items loses
+// ([Document.PrepareTransfer]). Without it each is refused. The file keeps what it held in
+// the place of a dropped item:
+//
+//   - A key that is not valid ([tag.Key.Valid]), or one the edit writes whose values hold a
+//     NUL byte or invalid UTF-8, or are past the size the format states for one value: every
+//     operation on the key ([WarnValueDropped], its Keys the key as authored).
+//   - A comment or lyric given a description or language of such text, or a comment under a
+//     description that names machine data: the edit of COMMENT or LYRICS ([WarnValueDropped]).
+//   - An added picture that is a second file icon of its type, past the size the format
+//     states for one picture, or no recognized image where [WithUnrecognizedPictures] is not
+//     set: that picture ([WarnPictureUnsupported]). An added picture's description of such
+//     text is cleared and the picture kept ([WarnPictureMetadataDropped]).
+//   - A chapter list with such text in a chapter the file does not hold, a start before zero,
+//     an end before its start, or more chapters than the format stores: the whole list, since
+//     a chapter left out moves the end of the one before it ([WarnChaptersUnsupported]).
+//   - A synced lyrics set the file does not hold with such text: that set. Where more sets
+//     are left than the format stores: all of them ([WarnSyncedLyricsUnsupported]).
+//   - An output gain outside its signed 16-bit field, or one an R128 tag cannot be rebased
+//     for: the gain edit ([WarnOutputGainUnsupported]).
+//
+// A chapter list or the synced lyrics dropped whole take the clear before them along. Pictures
+// have no such operations to drop, so: a picture [Editor.ReplacePictures] placed puts back the
+// pictures it took the place of when it is dropped; [Editor.RemovePictures] is the caller's own
+// removal and stands, also beside an added picture that is dropped; and [Editor.ClearPictures]
+// followed by adds sets the whole set, so with every added picture dropped the file keeps its
+// pictures, and with one stored the set is what is stored. What a dropped replacement puts back
+// is held to no picture call after it: a later RemovePictures or ReplacePictures never saw it, so
+// it stays even where one of them would have matched it.
+//
+// Still refused: a kind of item the format has nowhere to put, which is
+// [WithAllowUnsupportedDrop]'s; a limit on what items share, or on a count
+// ([waxerr.ErrContentTooLarge], [waxerr.ErrPictureTooLarge]): a tag, block or item they can pass
+// together while each fits, the size of an ID3v2 tag, a WAV, AIFF or MP4 file the write would
+// take past the 4 GiB its 32-bit sizes and offsets reach, the memory an Ogg rewrite takes to
+// renumber its pages, or the number of comments, frames or items; a part of the file the read
+// limits cut short, or that the write reads again past them ([waxerr.ErrSizeTooLarge]); and a
+// file too damaged to take the item, such as a Matroska title with no Info element. For a file
+// with no audio, or one that cannot be written, nothing is dropped. A transfer has graded its
+// items already and applies this to the chapters set on it ([Transfer.SetChapters]).
+func WithAllowUnwritableDrop() WriteOption {
+	return func(o *core.WriteOptions) { o.AllowUnwritableDrop = true }
 }
 
 // WithKeepR128Gains leaves R128_* untouched when changing output gain, instead

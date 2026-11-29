@@ -777,8 +777,8 @@ func TestRebuildReplacesMalformedCoverOnNameCollision(t *testing.T) {
 		t.Errorf("MalformedCoversReplaced = %v, want the original item name", info.MalformedCoversReplaced)
 	}
 	ws := RebuildWarnings(nil, info)
-	if len(ws) != 1 || ws[0].Code != core.WarnMalformedTagEntryDropped {
-		t.Errorf("warnings = %+v, want one malformed-tag-entry-dropped warning", ws)
+	if len(ws) != 1 || ws[0].Code != core.WarnMalformedTagEntryDropped || !slices.Equal(ws[0].NativeNames, []string{"COVER ART (FRONT)"}) {
+		t.Errorf("warnings = %+v, want one malformed-tag-entry-dropped warning naming the item", ws)
 	}
 }
 
@@ -940,11 +940,46 @@ func TestRebuildAddedPictureBesideOneImageUnderTwoNames(t *testing.T) {
 	}
 }
 
-// TestRenderRejectsOversizedTag: refuse tags past reader size cap.
+// TestRenderRejectsOversizedTag: refuse tags past reader size cap. A cover past it alone is the
+// picture too large; a value past it, and items that pass it together, are the tag.
 func TestRenderRejectsOversizedTag(t *testing.T) {
-	huge := Item{Key: coverFrontKey, Data: make([]byte, maxTagBytes+1), Flags: itemTypeBinary << itemTypeShift}
-	if _, err := Render([]Item{huge}, WriteVersion, true, 0); !errors.Is(err, waxerr.ErrPictureTooLarge) {
-		t.Errorf("err = %v, want ErrPictureTooLarge", err)
+	binary := func(key string, n int) Item {
+		return Item{Key: key, Data: make([]byte, n), Flags: itemTypeBinary << itemTypeShift}
+	}
+	text := func(key string, n int) Item { return Item{Key: key, Value: strings.Repeat("a", n)} }
+	for _, c := range []struct {
+		name  string
+		items []Item
+		want  error
+	}{
+		{"a cover past the limit", []Item{binary(coverFrontKey, maxTagBytes+1)}, waxerr.ErrPictureTooLarge},
+		{"a value past the limit", []Item{text("Artist", maxTagBytes+1)}, waxerr.ErrContentTooLarge},
+		{"a binary item that is no cover", []Item{binary("Blob", maxTagBytes+1)}, waxerr.ErrContentTooLarge},
+		{"a text item under a cover's name", []Item{text(coverFrontKey, maxTagBytes+1)}, waxerr.ErrContentTooLarge},
+		{"covers that each fit", []Item{binary(coverFrontKey, 9<<20), binary(coverBackKey, 9<<20)}, waxerr.ErrContentTooLarge},
+		{"values that each fit", []Item{text("Artist", 9<<20), text("Album", 9<<20)}, waxerr.ErrContentTooLarge},
+	} {
+		_, err := Render(c.items, WriteVersion, true, 0)
+		for _, sentinel := range []error{waxerr.ErrPictureTooLarge, waxerr.ErrContentTooLarge, waxerr.ErrSizeTooLarge} {
+			if got := errors.Is(err, sentinel); got != (sentinel == c.want) {
+				t.Errorf("%s: err = %v; is %v: %v", c.name, err, sentinel, got)
+			}
+		}
+	}
+}
+
+// TestRenderRejectsTooManyItems: more items than readers accept is content the format has no
+// room for, not a declared size a parse refuses.
+func TestRenderRejectsTooManyItems(t *testing.T) {
+	items := make([]Item, maxItems+1)
+	for i := range items {
+		items[i] = Item{Key: fmt.Sprintf("K%d", i), Value: "v"}
+	}
+	if _, err := Render(items, WriteVersion, true, 0); !errors.Is(err, waxerr.ErrContentTooLarge) || errors.Is(err, waxerr.ErrSizeTooLarge) {
+		t.Errorf("%d items: err = %v, want ErrContentTooLarge", len(items), err)
+	}
+	if _, err := Render(items[:maxItems], WriteVersion, true, 0); err != nil {
+		t.Errorf("%d items: %v", maxItems, err)
 	}
 }
 

@@ -2,12 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
+	wl "github.com/colespringer/waxlabel"
 	"github.com/colespringer/waxlabel/internal/testfile"
 )
 
@@ -244,5 +247,80 @@ func TestStackedID3v1AfterTheStream(t *testing.T) {
 				t.Errorf("after one --legacy strip, trailing ID3v1 tags = %d, want the whole run gone", got)
 			}
 		})
+	}
+}
+
+// legacyContentTag is an ID3v2.3 tag holding a cover, a chapter, synced lyrics, a described comment
+// and a lyric in another language.
+func legacyContentTag() []byte {
+	described := func(id, lang, desc, text string) []byte {
+		return testfile.ID3Frame(3, id, slices.Concat([]byte{3}, []byte(lang), []byte(desc), []byte{0}, []byte(text)))
+	}
+	chap := testfile.ID3Frame(3, "CHAP", slices.Concat([]byte("ch0\x00"), testfile.BE32(0), testfile.BE32(1000),
+		[]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, testfile.TextFrame(3, "TIT2", "Intro")))
+	sylt := testfile.ID3Frame(3, "SYLT", slices.Concat([]byte{0}, []byte("eng"), []byte{2, 1, 0}, []byte("line\x00"), testfile.BE32(1000)))
+	return testfile.ID3v2(3, testfile.FrontCover("image/png", testfile.PNG()), chap, sylt,
+		described("COMM", "eng", "desc", "the comment"), described("USLT", "deu", "", "the words"))
+}
+
+// TestDumpNativeListsLegacyContent: dump --native shows what a stray leading tag holds, in JSON as
+// legacyContent in the shapes an MP3 owning the same tag dumps as its own, and in text under the
+// renderers of the file's own content. Without --native, or with no legacy content, neither shows.
+func TestDumpNativeListsLegacyContent(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, fixture string) string {
+		audio, err := os.ReadFile(td(fixture))
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, slices.Concat(legacyContentTag(), audio), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	stray, own := write("stray.flac", "notags.flac"), write("own.mp3", "notags.mp3")
+
+	o := decodeJSONOne[jsonDocument](t, mustRun(t, 0, "--json", "dump", own))
+	want := []jsonLegacyContent{{Family: "id3v2", Pictures: o.Pictures, Chapters: o.Chapters, SyncedLyrics: o.SyncedLyrics,
+		Comments: o.Comments, Lyrics: o.Lyrics}}
+	if len(o.Pictures) != 1 || len(o.Chapters) != 1 || len(o.SyncedLyrics) != 1 || len(o.Comments) != 1 || len(o.Lyrics) != 1 {
+		t.Fatalf("setup: the MP3 dumps %+v", want)
+	}
+	if got := decodeJSONOne[jsonDocument](t, mustRun(t, 0, "--json", "dump", "--native", stray)).LegacyContent; !reflect.DeepEqual(got, want) {
+		t.Errorf("legacyContent = %+v, want %+v", got, want)
+	}
+	for _, args := range [][]string{{"--json", "dump", stray}, {"--json", "dump", "--native", td("notags.flac")}} {
+		docs := decodeJSONList[map[string]any](t, mustRun(t, 0, args...))
+		if len(docs) != 1 {
+			t.Fatalf("%v: %d documents, want 1", args, len(docs))
+		}
+		if v, ok := docs[0]["legacyContent"]; ok {
+			t.Errorf("%v: legacyContent = %v, want the key left out", args, v)
+		}
+	}
+
+	doc, err := wl.ParseFile(context.Background(), own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block := "  legacy content (1 container):\n" +
+		"    id3v2:\n" +
+		"      pictures (1):\n" +
+		"        1. " + pictureRow(doc.Pictures()[0]) + "\n" +
+		"      chapters (1):\n" +
+		"        0:00:00.000  Intro\n" +
+		"      synced lyrics (1 set, 1 line):\n" +
+		"        [lang: eng]\n" +
+		"          0:00:01.000  line\n" +
+		"      comments (1):\n" +
+		"        the comment  (eng, \"desc\")\n" +
+		"      lyrics (1):\n" +
+		"        the words  (deu)\n"
+	if out := mustRun(t, 0, "dump", "--native", stray); !strings.Contains(out, block) {
+		t.Errorf("dump --native lacks the legacy content block\n%s\nin:\n%s", block, out)
+	}
+	if out := mustRun(t, 0, "dump", stray); strings.Contains(out, "legacy content") {
+		t.Errorf("dump without --native lists legacy content:\n%s", out)
 	}
 }

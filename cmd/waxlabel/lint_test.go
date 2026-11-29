@@ -3,10 +3,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/colespringer/waxlabel/internal/testfile"
 )
 
 // TestLintReportsFindings: noisy file exits 1; clean file exits 0.
@@ -342,5 +345,72 @@ func TestLintFixRefusesStandardInput(t *testing.T) {
 	code := dispatch(context.Background(), []string{"lint", "--fix", sampleFLAC, "-"}, stdin, &out, &errb)
 	if code != 2 || !strings.Contains(errb.String(), "cannot fix standard input") || stdin.calls != 0 {
 		t.Errorf("exit %d, stderr %q, %d reads of the stream; want the usage error and none", code, errb.String(), stdin.calls)
+	}
+}
+
+// TestDumpAndLintJSONNameNativeFields: dump --json gives a warning's keys and the native names it
+// is about whole, a byte that is not UTF-8 as \xNN; lint --json findings carry the names; a
+// warning with neither has neither field.
+func TestDumpAndLintJSONNameNativeFields(t *testing.T) {
+	t.Parallel()
+	long := "MOOD~" + strings.Repeat("X", 100)
+	file := writeTempFile(t, "names.flac", testfile.TaggedFLAC("ref",
+		long+"=a", "MOOD~\x01X=b", "MOOD~\xff=c", "TITLE=caf\xe9", "ENCODER=Lavf60.3.100"))
+	want := [][]string{{long}, {"MOOD~\x01X"}, {`MOOD~\xff`}}
+
+	dumped := mustDumpJSON(t, file)
+	var named [][]string
+	invalidText := 0
+	for _, w := range decodeJSONOne[jsonDocument](t, dumped).Warnings {
+		switch w.Code {
+		case "invalid-tag-key":
+			named = append(named, w.NativeNames)
+			if len(w.Keys) != 0 {
+				t.Errorf("invalid-tag-key keys = %q, want none", w.Keys)
+			}
+		case "invalid-text":
+			invalidText++
+			if !slices.Equal(w.Keys, []string{"TITLE"}) || len(w.NativeNames) != 0 {
+				t.Errorf("invalid-text keys %q names %q, want TITLE and no name", w.Keys, w.NativeNames)
+			}
+		}
+	}
+	if invalidText != 1 {
+		t.Errorf("%d invalid-text warnings, want the one for TITLE\n%s", invalidText, dumped)
+	}
+	if !slices.EqualFunc(named, want, slices.Equal) {
+		t.Errorf("dump nativeNames = %q, want %q", named, want)
+	}
+	var raw []struct {
+		Warnings []map[string]any `json:"warnings"`
+	}
+	if err := json.Unmarshal([]byte(dumped), &raw); err != nil || len(raw) != 1 {
+		t.Fatalf("decode: %v\n%s", err, dumped)
+	}
+	stamp := slices.IndexFunc(raw[0].Warnings, func(w map[string]any) bool { return w["code"] == "inherited-encoder" })
+	if stamp < 0 {
+		t.Fatalf("setup: no inherited-encoder warning\n%s", dumped)
+	}
+	if _, ok := raw[0].Warnings[stamp]["keys"]; ok {
+		t.Errorf("a keyless warning carries keys: %v", raw[0].Warnings[stamp])
+	}
+	if _, ok := raw[0].Warnings[stamp]["nativeNames"]; ok {
+		t.Errorf("a warning naming no native field carries nativeNames: %v", raw[0].Warnings[stamp])
+	}
+
+	out, _, code := runCLI(t, "--json", "lint", file)
+	if code != 1 {
+		t.Fatalf("lint exit = %d, want 1\n%s", code, out)
+	}
+	named = nil
+	for _, f := range decodeJSONOne[jsonLint](t, out).Findings {
+		if f.Code == "invalid-tag-key" {
+			named = append(named, f.NativeNames)
+		} else if len(f.NativeNames) != 0 {
+			t.Errorf("%s finding names %q, want none", f.Code, f.NativeNames)
+		}
+	}
+	if !slices.EqualFunc(named, want, slices.Equal) {
+		t.Errorf("lint nativeNames = %q, want %q", named, want)
 	}
 }

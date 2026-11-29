@@ -1,6 +1,8 @@
 package waxlabel
 
 import (
+	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -38,10 +40,69 @@ type Finding struct {
 	Severity LintSeverity
 	Code     string
 	Message  string
-	Key      tag.Key // the field involved, or "" if not field-specific
+	Key      tag.Key // the one field involved; "" for none, or for several
 	// Fixable means the fix [Document.PlanLintFix] plans removes this finding, and the file
 	// can be written.
 	Fixable bool
+	// NativeNames: the names the file gives the fields involved, as [Warning.NativeNames] holds
+	// them for a finding raised from a parse warning. Not sanitized: escape one before printing
+	// it ([tag.SanitizeLine]), as [NameList.String] does.
+	NativeNames NameList
+}
+
+// NameList is a list of names held in one string, so a [Finding] holding one stays comparable.
+// Build one with [NewNameList]: only such lists compare by their names, and a string converted to
+// a NameList reads as whatever its bytes decode to, usually nothing. The zero value holds no
+// names. In JSON a NameList is the array of its names, so a byte that is not UTF-8 reads back as
+// U+FFFD, as in a []string.
+type NameList string
+
+// NewNameList returns names as a NameList.
+func NewNameList(names ...string) NameList {
+	// Each name behind its length as a uvarint: a name may hold any byte, so no separator would do.
+	var b []byte
+	for _, n := range names {
+		b = append(binary.AppendUvarint(b, uint64(len(n))), n...)
+	}
+	return NameList(b)
+}
+
+// Names returns the names, nil for none, in a new slice each call.
+func (l NameList) Names() []string {
+	var out []string
+	for s := string(l); s != ""; {
+		n, w := binary.Uvarint([]byte(s[:min(len(s), binary.MaxVarintLen64)]))
+		if w <= 0 || n > uint64(len(s)-w) {
+			break
+		}
+		out = append(out, s[w:w+int(n)])
+		s = s[w+int(n):]
+	}
+	return out
+}
+
+// String renders the names for one line of human output, each in quotes as a warning quotes a
+// name: held to the length a key is shown at and escaped ([tag.SanitizeLine]). A long list ends
+// in a count of the rest.
+func (l NameList) String() string {
+	names := l.Names()
+	for i, n := range names {
+		names[i] = `"` + tag.ElideSnippet(n) + `"`
+	}
+	return tag.ElideValues(names, ", ")
+}
+
+// MarshalJSON implements [json.Marshaler].
+func (l NameList) MarshalJSON() ([]byte, error) { return json.Marshal(l.Names()) }
+
+// UnmarshalJSON implements [json.Unmarshaler].
+func (l *NameList) UnmarshalJSON(b []byte) error {
+	var names []string
+	if err := json.Unmarshal(b, &names); err != nil {
+		return err
+	}
+	*l = NewNameList(names...)
+	return nil
 }
 
 // String renders "[severity] code: message (key)". Message and key are sanitized, a long key elided.
@@ -201,11 +262,16 @@ func (fix safeFix) settles(fams []core.FamilyValue, key tag.Key) bool {
 func isNoStamp(v string) bool { return !core.IsTranscoderStamp(v) }
 
 // lintWarnings promotes actionable parse warnings (same code strings as dump). A finding's
-// message is the warning's display text, a key it names held to the length a key is shown at.
+// message is the warning's display text, a key it names held to the length a key is shown at;
+// its native names are the warning's, and its key the warning's where it has exactly one (with
+// several, no one key is the field involved).
 func lintWarnings(ws []core.Warning) []Finding {
 	var out []Finding
 	for _, w := range ws {
-		f := Finding{Code: w.Code.String(), Message: w.Text()}
+		f := Finding{Code: w.Code.String(), Message: w.Text(), NativeNames: NewNameList(w.NativeNames...)}
+		if len(w.Keys) == 1 {
+			f.Key = w.Keys[0]
+		}
 		switch w.Code {
 		case core.WarnInheritedEncoder:
 			// The fix reaches a stamp under ENCODER and one outside the tags (a vendor string,

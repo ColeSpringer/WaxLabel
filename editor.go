@@ -3,6 +3,7 @@ package waxlabel
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -31,7 +32,12 @@ type Editor struct {
 	// After ClearPictures: FLAC and Ogg drop the pictures that did not decode too.
 	picsCleared bool
 	// Parallel to pictures: true if AddPicture added it (Prepare validates those).
-	addedMask       []bool
+	addedMask []bool
+	// Parallel to pictures, so Prepare can undo a replacement it drops ([WithAllowUnwritableDrop]).
+	// Nothing else has an undo.
+	notes []pictureNote
+	// replacements counts the ReplacePictures calls, which name what they place and take out.
+	replacements    int
 	chapters        []core.Chapter
 	chaptersTouched bool
 	// After ClearChapters: Vorbis comments drop the CHAPTERxxx comments nothing read too.
@@ -51,6 +57,22 @@ type Editor struct {
 	syncedLyricsDroppedLines []int
 	// Roles that matched no picture; Prepare warns WarnPictureSelectorMiss.
 	pictureSelectorMisses []string
+}
+
+// pictureNote is what the editor keeps beside a picture of the set: the [Editor.ReplacePictures]
+// call that placed it, 0 for none, and the pictures such calls took out that stand between it and
+// the next one.
+type pictureNote struct {
+	placed int
+	behind []pictureSlot
+}
+
+// pictureSlot is a picture of the set or one a ReplacePictures call took out, where it stands.
+// placed numbers the call that put it in and by the call that took it out, 0 for none.
+type pictureSlot struct {
+	pic        core.Picture
+	added      bool
+	placed, by int
 }
 
 // Apply appends a patch (later ops win). Keys go through [ResolveAlias].
@@ -129,24 +151,59 @@ func (e *Editor) appendPicture(p Picture) *Editor {
 
 // RemovePictures drops pictures where match is true (evaluated once each).
 func (e *Editor) RemovePictures(match func(Picture) bool) *Editor {
-	pics := make([]core.Picture, 0, len(e.pictures))
-	mask := make([]bool, 0, len(e.pictures))
-	for i, p := range e.pictures {
-		// Edit seeds e.pictures with the shallow core.ClonePictures, so p.Data aliases the
-		// Document's bytes. Hand match a Data-detached copy, so a predicate that writes
-		// p.Data cannot mutate the Document or race doc.Pictures(). The retained
-		// e.pictures keeps the shallow share.
-		probe := p
-		probe.Data = append([]byte(nil), p.Data...)
-		if match(probe) {
-			continue
+	slots := e.pictureSlots()
+	kept := slots[:0]
+	for _, s := range slots {
+		if s.by == 0 {
+			// Edit seeds e.pictures with the shallow core.ClonePictures, so a picture's Data
+			// aliases the Document's bytes. Hand match a Data-detached copy, so a predicate that
+			// writes Data cannot mutate the Document or race doc.Pictures(). The retained
+			// e.pictures keeps the shallow share.
+			probe := s.pic
+			probe.Data = append([]byte(nil), s.pic.Data...)
+			if match(probe) {
+				continue
+			}
 		}
-		pics = append(pics, p)
-		mask = append(mask, i < len(e.addedMask) && e.addedMask[i])
+		kept = append(kept, s)
 	}
-	e.pictures, e.addedMask = pics, mask
+	e.setPictureSlots(kept)
 	e.picsTouched = true
 	return e
+}
+
+// added reports whether picture i is one the edit added.
+func (e *Editor) added(i int) bool { return i < len(e.addedMask) && e.addedMask[i] }
+
+// pictureSlots lists the set and what [Editor.ReplacePictures] took out, in the order they stand.
+func (e *Editor) pictureSlots() []pictureSlot {
+	out := make([]pictureSlot, 0, len(e.pictures))
+	for i, p := range e.pictures {
+		var note pictureNote
+		if i < len(e.notes) {
+			note = e.notes[i]
+		}
+		out = append(append(out, pictureSlot{pic: p, added: e.added(i), placed: note.placed}), note.behind...)
+	}
+	return out
+}
+
+// setPictureSlots makes the slots no replacement took out the set and keeps each taken one behind
+// the picture ahead of it. One with no picture ahead of it was taken out by a picture since
+// removed, so it cannot come back, and goes.
+func (e *Editor) setPictureSlots(slots []pictureSlot) {
+	pics := make([]core.Picture, 0, len(slots))
+	mask := make([]bool, 0, len(slots))
+	notes := make([]pictureNote, 0, len(slots))
+	for _, s := range slots {
+		switch {
+		case s.by == 0:
+			pics, mask, notes = append(pics, s.pic), append(mask, s.added), append(notes, pictureNote{placed: s.placed})
+		case len(notes) > 0:
+			notes[len(notes)-1].behind = append(notes[len(notes)-1].behind, s)
+		}
+	}
+	e.pictures, e.addedMask, e.notes = pics, mask, notes
 }
 
 // ReplacePictures puts p where the first picture match selects stands and drops every other
@@ -155,25 +212,29 @@ func (e *Editor) RemovePictures(match func(Picture) bool) *Editor {
 func (e *Editor) ReplacePictures(match func(Picture) bool, p Picture) *Editor {
 	p.SniffAuthoritative()
 	p.Data = append([]byte(nil), p.Data...)
-	pics := make([]core.Picture, 0, len(e.pictures)+1)
-	mask := make([]bool, 0, len(e.pictures)+1)
-	placed := false
-	for i, old := range e.pictures {
-		// match gets a Data-detached copy, as in RemovePictures.
-		probe := old
-		probe.Data = append([]byte(nil), old.Data...)
-		switch {
-		case !match(probe):
-			pics = append(pics, old)
-			mask = append(mask, i < len(e.addedMask) && e.addedMask[i])
-		case !placed:
-			pics, mask, placed = append(pics, p), append(mask, true), true
+	e.replacements++
+	placed := pictureSlot{pic: p, added: true, placed: e.replacements}
+	slots := e.pictureSlots()
+	out := make([]pictureSlot, 0, len(slots)+1)
+	found := false
+	for _, s := range slots {
+		if s.by == 0 {
+			// match gets a Data-detached copy, as in RemovePictures.
+			probe := s.pic
+			probe.Data = append([]byte(nil), s.pic.Data...)
+			if match(probe) {
+				if !found {
+					out, found = append(out, placed), true
+				}
+				s.by = placed.placed
+			}
 		}
+		out = append(out, s)
 	}
-	if !placed {
-		pics, mask = append(pics, p), append(mask, true)
+	if !found {
+		out = append(out, placed)
 	}
-	e.pictures, e.addedMask = pics, mask
+	e.setPictureSlots(out)
 	e.picsTouched = true
 	return e
 }
@@ -190,7 +251,7 @@ func (e *Editor) ClearPictures() *Editor {
 // dropPictures empties the picture set, for a clear or for pictures that take the set's place.
 // Only a clear also asks for what the file holds unread to go.
 func (e *Editor) dropPictures() {
-	e.pictures, e.addedMask, e.picsTouched = nil, nil, true
+	e.pictures, e.addedMask, e.notes, e.picsTouched = nil, nil, nil, true
 }
 
 // SetChapters replaces chapters (sorted by start). The cap and the times are checked at Prepare.
@@ -310,6 +371,46 @@ func (e *Editor) Prepare(opts ...WriteOption) (*Plan, error) {
 
 func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 	wo := resolveWriteOptions(opts)
+	// An editor from a zero-value Document has no base media to plan against.
+	if e.base == nil {
+		return nil, fmt.Errorf("%w: document is not initialized; use ParseFile/Parse", waxerr.ErrInvalidData)
+	}
+	// writer finds the codec and its capabilities under these options, once. Capabilities
+	// read none of the fields the edit sets on wo below.
+	var codec core.Codec
+	var caps core.Capabilities
+	writer := func() error {
+		if codec != nil {
+			return nil
+		}
+		c, ok := codecForFormat(e.base.Format)
+		if !ok {
+			return fmt.Errorf("%w: no writer for %s", waxerr.ErrUnsupportedFormat, e.base.Format)
+		}
+		codec, caps = c, c.Capabilities(e.base, wo)
+		return nil
+	}
+	// Under the drop option the items no writer stores as given leave the edit here, and the
+	// rest runs on what is left, so every reader of the patch and the pictures below agrees.
+	// It needs the capabilities, so with it a file with no audio or no writer is refused ahead
+	// of the checks it stands in for (filtered). A carry is graded by its projection, and a
+	// file that cannot be written is refused as without the option.
+	var unwritable []core.Warning
+	filtered := false
+	if wo.AllowUnwritableDrop && !e.carried {
+		if hasNoAudioWarning(e.base) {
+			return nil, errNoAudioWrite()
+		}
+		if err := writer(); err != nil {
+			return nil, err
+		}
+		if filtered = !caps.ReadOnly; filtered {
+			var err error
+			if e, unwritable, err = e.withoutUnwritable(caps, wo); err != nil {
+				return nil, err
+			}
+		}
+	}
 	// Carried lets codecs skip author-convenience heuristics on a transfer (e.g. the
 	// ID3 SYLT language fallback). transfer.go sets it for every carry path.
 	wo.Carried = e.carried
@@ -321,13 +422,8 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 	wo.ChaptersCleared = e.chaptersCleared
 	wo.PicturesCleared = e.picsCleared
 
-	// An editor from a zero-value Document has no base media to plan against.
-	if e.base == nil {
-		return nil, fmt.Errorf("%w: document is not initialized; use ParseFile/Parse", waxerr.ErrInvalidData)
-	}
-	// The output gain is a signed 16-bit Q7.8 field; a value outside it has no encoding.
-	if e.outputGainTouched && (e.outputGain < math.MinInt16 || e.outputGain > math.MaxInt16) {
-		return nil, fmt.Errorf("%w: output gain %d is outside the signed 16-bit Q7.8 range", waxerr.ErrInvalidData, e.outputGain)
+	if reason := outputGainRangeReason(e.outputGain); e.outputGainTouched && reason != "" && !filtered {
+		return nil, fmt.Errorf("%w: %s", waxerr.ErrInvalidData, reason)
 	}
 
 	// Refuse to plan a write for a file with no audio (WarnNoAudioFrames): it would
@@ -344,7 +440,7 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 	patchKeys := e.patch.Keys()
 	for _, k := range patchKeys {
 		if !k.Valid() {
-			return nil, fmt.Errorf("%w: %q (keys are uppercase ASCII 0x20-0x7D without '=' (spaces and punctuation are allowed, '~' is not); build them with tag.ParseKey or tag.MustKey, which accept any case)", waxerr.ErrInvalidKey, k)
+			return nil, fmt.Errorf("%w: %q (%s)", waxerr.ErrInvalidKey, k, invalidKeyHint)
 		}
 	}
 
@@ -361,8 +457,10 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 	// description this edit introduces. A NUL truncates the field on C-string
 	// formats; invalid UTF-8 is reprojected on read (ID3 to U+FFFD, an MP4 chapter
 	// title as Mac OS Roman), so the written result would not equal a fresh parse.
-	if err := e.rejectInvalidValues(editedTags, patchKeys); err != nil {
-		return nil, err
+	if !filtered {
+		if err := e.rejectInvalidValues(editedTags, patchKeys); err != nil {
+			return nil, err
+		}
 	}
 	// Trim numeric values this edit introduces before the number-pair split, so the
 	// stored form matches what validation and parsing use. Carried values are kept.
@@ -404,8 +502,9 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 	// Enforce the icon-count rule only when this edit authored the picture set, so
 	// duplicate type-1 or type-2 icons already in the file do not block a tags-only
 	// edit or lint fix. A carry authors nothing, so a copy must not reject the
-	// source's own duplicate icons; lint still flags the carried result.
-	if e.picsTouched && !e.carried {
+	// source's own duplicate icons; lint still flags the carried result. Under the drop
+	// option the icons the edit added are judged already, and the file's are not its own.
+	if e.picsTouched && !e.carried && !filtered {
 		if err := validatePictures(edited.Pictures); err != nil {
 			return nil, err
 		}
@@ -415,19 +514,17 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 	// application/octet-stream. The CLI checks earlier in loadCovers; this is the
 	// library-side net. WithUnrecognizedPictures opts an exotic cover back in; the
 	// transfer engine opts out wholesale.
-	if !wo.AllowUnrecognizedPictures {
+	if !wo.AllowUnrecognizedPictures && !filtered {
 		if err := validateAddedPictures(e.pictures, e.addedMask); err != nil {
 			return nil, err
 		}
 	}
 
-	codec, ok := codecForFormat(e.base.Format)
-	if !ok {
-		return nil, fmt.Errorf("%w: no writer for %s", waxerr.ErrUnsupportedFormat, e.base.Format)
+	// The chapter gate below and the value-reduction check after planning read the same
+	// capabilities, and so the same write policy.
+	if err := writer(); err != nil {
+		return nil, err
 	}
-	// Compute capabilities once under these write options. The chapter gate below and
-	// the value-reduction check after planning must read the same write policy.
-	caps := codec.Capabilities(e.base, wo)
 	// The output gain lives in the stream header, so no tag/picture/chapter/lyric
 	// comparison sees it, and the ASF and fragmented-MP4 planners return a no-op when
 	// those are equal. Without this gate a gain edit on such a file would exit 0
@@ -451,13 +548,22 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 	// editedTags is reassigned onto it.
 	var r128Warnings []core.Warning
 	if gainChanged && !outputGainDropped {
-		var err error
-		r128Warnings, err = rebaseR128Gains(&editedTags, e.patch,
+		// On a clone: a rebase that overflows stops part way.
+		rebased := editedTags.Clone()
+		ws, overflow := rebaseR128Gains(&rebased, e.patch,
 			e.outputGain-e.base.Properties.First().OutputGain, wo.KeepR128Gains)
-		if err != nil {
-			return nil, err
+		switch {
+		case overflow == "":
+			r128Warnings, editedTags = ws, rebased
+			edited.Tags = editedTags
+		case !filtered:
+			return nil, fmt.Errorf("%w: %s; set or clear it in the same edit, or pass WithKeepR128Gains (--keep-r128) to leave it alone",
+				waxerr.ErrUnsupportedTag, overflow)
+		default:
+			// The tag cannot follow the gain, so the gain stays where it is.
+			gainChanged = false
+			unwritable = core.Warn(unwritable, core.WarnOutputGainUnsupported, outputGainDroppedPrefix+overflow)
 		}
-		edited.Tags = editedTags
 	}
 
 	// A structural edit the destination cannot store is a hard error by default, or
@@ -487,18 +593,18 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 		edited.Chapters = e.base.Chapters
 		chaptersDropped = true
 	}
-	// The chapter-count limit is a hard error even under the drop option: ID3 CTOC
+	// The chapter-count limit is a hard error even under AllowUnsupportedDrop: ID3 CTOC
 	// and MP4 Nero chpl use single-byte counts, so 256 entries would be malformed,
-	// and truncating a list is worse than refusing. Transfers apply the limit before
-	// SetChapters, so this is for direct edits.
-	if !chaptersDropped && e.chaptersTouched && caps.Chapters.MaxItems > 0 && len(e.chapters) > caps.Chapters.MaxItems {
-		return nil, fmt.Errorf("%w: %d chapters exceeds the %d %s can store",
-			waxerr.ErrUnsupportedTag, len(e.chapters), caps.Chapters.MaxItems, e.base.Format)
+	// and truncating a list is worse than refusing. Under AllowUnwritableDrop the list is
+	// dropped whole before here. Transfers apply the limit before SetChapters, so this
+	// is for direct edits.
+	if reason := e.tooManyChapters(caps); !chaptersDropped && e.chaptersTouched && reason != "" {
+		return nil, fmt.Errorf("%w: %s", waxerr.ErrUnsupportedTag, reason)
 	}
 	// A list that is written has times a writer can store; a carried one is its source's.
 	if !chaptersDropped && !e.carried {
-		if err := checkChapterTimes(e.chapters, e.base.Chapters); err != nil {
-			return nil, err
+		if reason := core.ChapterTimesReason(e.chapters); reason != "" {
+			return nil, fmt.Errorf("%w: %s", waxerr.ErrInvalidData, reason)
 		}
 	}
 	// Synced lyrics: refuse or drop an authored set on a format with no store. MP4
@@ -511,10 +617,10 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 		edited.SyncedLyrics = nil
 		syncedLyricsDropped = true
 	}
-	// The synced-lyrics set-count limit stays a hard error (the LRC store holds a single set).
-	if !syncedLyricsDropped && e.syncedLyricsTouched && caps.SyncedLyrics.MaxItems > 0 && len(e.syncedLyrics) > caps.SyncedLyrics.MaxItems {
-		return nil, fmt.Errorf("%w: %d synced-lyrics sets exceeds the %d %s can store",
-			waxerr.ErrUnsupportedTag, len(e.syncedLyrics), caps.SyncedLyrics.MaxItems, e.base.Format)
+	// The synced-lyrics set-count limit is a hard error the same way (the LRC store holds a
+	// single set).
+	if reason := e.tooManySyncedLyrics(caps, len(e.syncedLyrics)); !syncedLyricsDropped && e.syncedLyricsTouched && reason != "" {
+		return nil, fmt.Errorf("%w: %s", waxerr.ErrUnsupportedTag, reason)
 	}
 	// Cover art: WebM excludes the Attachments element. Under the drop option, drop
 	// the cover edit here; otherwise the Matroska writer's plan-time refusal (keyed on
@@ -528,25 +634,41 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 	// JPEG/PNG/BMP) drops the covers it cannot label and keeps the rest, so the rest
 	// of the edit still applies. Without the drop option the codec's checkCoverFormats
 	// refuses (a direct AddPicture of a GIF still fails). The >= AccessPartial guard
-	// and !picturesDropped exclude the WebM whole-set case above. Partition once so
-	// the kept slice and its added-mask stay aligned for the sanity warnings.
-	keptPics, keptMask := e.pictures, e.addedMask
-	var pictureFormatsDropped bool
+	// and !picturesDropped exclude the WebM whole-set case above. An added cover goes
+	// first, as a picture no writer stores goes under AllowUnwritableDrop: a replacement
+	// puts back what it took the place of, and a clear whose every added picture goes is
+	// no edit. The file's own covers go after, partitioned once so the kept slice and its
+	// added-mask stay aligned for the sanity warnings.
 	var droppedPictureMIMEs []string
+	if wo.AllowUnsupportedDrop && e.picsTouched && !picturesDropped && caps.Pictures.Write >= core.AccessPartial {
+		c, mimes, err := e.withoutUnlabelled(caps)
+		if err != nil {
+			return nil, err
+		}
+		if len(mimes) > 0 {
+			e, droppedPictureMIMEs = c, mimes
+			wo.PicturesCleared = e.picsCleared
+			edited.Pictures = e.base.Pictures
+			if e.picsTouched {
+				edited.Pictures = e.pictures
+			}
+		}
+	}
+	keptPics, keptMask := e.pictures, e.addedMask
 	if wo.AllowUnsupportedDrop && e.picsTouched && !picturesDropped && len(e.pictures) > 0 &&
 		caps.Pictures.Write >= core.AccessPartial {
 		kept, keptIdx, dropped := core.PartitionRepresentable(caps.Pictures, e.pictures)
 		if len(dropped) > 0 {
 			mask := make([]bool, len(kept))
 			for i, orig := range keptIdx {
-				mask[i] = orig < len(e.addedMask) && e.addedMask[orig]
+				mask[i] = e.added(orig)
 			}
 			edited.Pictures = kept
 			keptPics, keptMask = kept, mask
-			pictureFormatsDropped = true
-			droppedPictureMIMEs = dropped
+			droppedPictureMIMEs = append(droppedPictureMIMEs, dropped...)
 		}
 	}
+	pictureFormatsDropped := len(droppedPictureMIMEs) > 0
 	// Picture slots: a store of uniquely-named slots (APE's Cover Art items: a picture the
 	// file holds keeps its item's name, any other takes its role's) holds one picture per
 	// slot. The added-aware partition resolves the set here, where the authored pictures
@@ -654,6 +776,8 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 	if err := core.CheckPlanResult(edited, wp.Result, wp.Report); err != nil {
 		return nil, err
 	}
+	// After the check: a discard warning stands it down, and these items are not in edited.
+	wp.Report.Warnings = append(wp.Report.Warnings, unwritable...)
 	// Chapter sanity warnings (a start past the file end, two chapters sharing a
 	// start) go on the plan report. Only chapters this edit introduces are checked:
 	// the CLI's --add-chapter merges the file's chapters into the SetChapters list. A
@@ -832,7 +956,7 @@ func errNoAudioWrite() error {
 // rejectInvalidValues refuses NUL or invalid UTF-8 in what the edit authors: touched tag values,
 // comment and lyrics qualifiers, added picture descriptions, and the chapters and synced lyric
 // sets the file does not already hold (C-string / round-trip safety). What the file holds is its
-// own: an edit beside it is not refused for it.
+// own: an edit beside it is not refused for it. [Editor.withoutUnwritable] drops the same items.
 func (e *Editor) rejectInvalidValues(editedTags tag.TagSet, keys []tag.Key) error {
 	for _, k := range keys {
 		vals, ok := editedTags.Get(k)
@@ -845,74 +969,358 @@ func (e *Editor) rejectInvalidValues(editedTags tag.TagSet, keys []tag.Key) erro
 			}
 		}
 	}
-	for _, set := range []struct {
-		what  string
-		items []core.TextItem
-	}{{"comment", e.comments}, {"lyrics", e.lyrics}} {
-		for _, it := range set.items {
-			if err := checkWritableText(it.Description, set.what+" description"); err != nil {
-				return err
-			}
-			// A COMM under a machine description is kept, never read as COMMENT: the comment
-			// would vanish into a frame no edit reaches.
-			if set.what == "comment" && mapping.ID3TechnicalCommentDesc(it.Description) {
-				return fmt.Errorf("%w: comment description %q names machine data (iTunes normalization, ReplayGain), not a comment",
-					waxerr.ErrUnsupportedTag, it.Description)
-			}
-			if err := checkWritableText(it.Language, set.what+" language"); err != nil {
-				return err
-			}
+	for _, k := range []tag.Key{tag.Comment, tag.Lyrics} {
+		if reason, sentinel := e.unwritableQualifier(k); reason != "" {
+			return fmt.Errorf("%w: %s", sentinel, reason)
 		}
 	}
 	for i, p := range e.pictures {
-		if i < len(e.addedMask) && e.addedMask[i] {
+		if e.added(i) {
 			if err := checkWritableText(p.Description, "picture description"); err != nil {
 				return err
 			}
 		}
 	}
-	heldChapters := make(map[core.Chapter]bool, len(e.base.Chapters))
-	for _, c := range e.base.Chapters {
-		heldChapters[c] = true
+	// Matroska writes chapter languages verbatim and sanitizes them on parse, and synced-lyrics
+	// text, descriptor and language are read back through sanitization, so both get the rule.
+	if reason := core.ChaptersUnwritableReason(e.unheldChapters()); reason != "" {
+		return fmt.Errorf("%w: %s", waxerr.ErrInvalidData, reason)
 	}
-	for _, c := range e.chapters {
-		if heldChapters[c] {
-			continue
-		}
-		if err := checkWritableText(c.Title, "chapter title"); err != nil {
-			return err
-		}
-		// Matroska writes chapter languages verbatim and sanitizes them on parse, so an
-		// invalid-UTF-8 language would not round-trip. Library-only; the CLI has no
-		// chapter-language syntax.
-		if err := checkWritableText(c.Language, "chapter language"); err != nil {
-			return err
-		}
-		if err := checkWritableText(c.LanguageIETF, "chapter IETF language"); err != nil {
-			return err
-		}
-	}
-	// Synced-lyrics text, descriptor, and language are read back through
-	// sanitization, so they get the same rule.
 	for _, sl := range e.syncedLyrics {
-		if slices.ContainsFunc(e.base.SyncedLyrics, func(held core.SyncedLyrics) bool {
-			return core.EqualSyncedLyrics([]core.SyncedLyrics{held}, []core.SyncedLyrics{sl})
-		}) {
-			continue
-		}
-		if err := checkWritableText(sl.Language, "synced-lyrics language"); err != nil {
-			return err
-		}
-		if err := checkWritableText(sl.Description, "synced-lyrics description"); err != nil {
-			return err
-		}
-		for _, ln := range sl.Lines {
-			if err := checkWritableText(ln.Text, "synced-lyrics line"); err != nil {
-				return err
-			}
+		if reason := core.SyncedLyricsUnwritableReason(sl); reason != "" && !e.holdsSyncedLyrics(sl) {
+			return fmt.Errorf("%w: %s", waxerr.ErrInvalidData, reason)
 		}
 	}
 	return nil
+}
+
+// unwritableQualifier is why no writer stores a description or language set on the values of
+// key ([Editor.SetComments], [Editor.SetLyrics]) as given, and the error an edit holding it is
+// refused with; "" when they are stored, and for any other key.
+func (e *Editor) unwritableQualifier(key tag.Key) (reason string, sentinel error) {
+	var what string
+	var items []core.TextItem
+	switch key {
+	case tag.Comment:
+		what, items = "comment", e.comments
+	case tag.Lyrics:
+		what, items = "lyrics", e.lyrics
+	}
+	for _, it := range items {
+		if r := core.WritableTextReason(it.Description); r != "" {
+			return what + " description " + r, waxerr.ErrInvalidData
+		}
+		// A COMM under a machine description is kept, never read as COMMENT: the comment
+		// would vanish into a frame no edit reaches.
+		if key == tag.Comment && mapping.ID3TechnicalCommentDesc(it.Description) {
+			return fmt.Sprintf("comment description %q names machine data (iTunes normalization, ReplayGain), not a comment", it.Description),
+				waxerr.ErrUnsupportedTag
+		}
+		if r := core.WritableTextReason(it.Language); r != "" {
+			return what + " language " + r, waxerr.ErrInvalidData
+		}
+	}
+	return "", nil
+}
+
+// unheldChapters are the chapters of the edit's list the file does not hold: those it authors.
+func (e *Editor) unheldChapters() []core.Chapter {
+	held := make(map[core.Chapter]bool, len(e.base.Chapters))
+	for _, c := range e.base.Chapters {
+		held[c] = true
+	}
+	var out []core.Chapter
+	for _, c := range e.chapters {
+		if !held[c] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// holdsSyncedLyrics reports whether the file holds the set sl as given.
+func (e *Editor) holdsSyncedLyrics(sl core.SyncedLyrics) bool {
+	return slices.ContainsFunc(e.base.SyncedLyrics, func(held core.SyncedLyrics) bool {
+		return core.EqualSyncedLyrics([]core.SyncedLyrics{held}, []core.SyncedLyrics{sl})
+	})
+}
+
+// tooManyChapters is why the edit's chapter list is past the count the format stores, "" when
+// it is not.
+func (e *Editor) tooManyChapters(caps core.Capabilities) string {
+	if limit := caps.Chapters.MaxItems; limit > 0 && len(e.chapters) > limit {
+		return fmt.Sprintf("%d chapters exceeds the %d %s can store", len(e.chapters), limit, e.base.Format)
+	}
+	return ""
+}
+
+// tooManySyncedLyrics is [Editor.tooManyChapters] for n synced lyrics sets.
+func (e *Editor) tooManySyncedLyrics(caps core.Capabilities, n int) string {
+	if limit := caps.SyncedLyrics.MaxItems; limit > 0 && n > limit {
+		return fmt.Sprintf("%d synced-lyrics sets exceeds the %d %s can store", n, limit, e.base.Format)
+	}
+	return ""
+}
+
+// What a refusal and the warning of a drop both say.
+const (
+	invalidKeyHint          = "keys are uppercase ASCII 0x20-0x7D without '=' (spaces and punctuation are allowed, '~' is not); build them with tag.ParseKey or tag.MustKey, which accept any case"
+	outputGainDroppedPrefix = "the output gain edit was dropped: "
+	// unrecognizedPictureHint ends the sentence that says a picture's bytes are no image
+	// [IsRecognizedImage] knows.
+	unrecognizedPictureHint = "is not a recognized image (" + RecognizedImageFormats + "); pass WithUnrecognizedPictures to embed it anyway"
+)
+
+// outputGainRangeReason is why gain has no encoding, "" when it has: the field is a signed
+// 16-bit Q7.8 one.
+func outputGainRangeReason(gain int) string {
+	if gain < math.MinInt16 || gain > math.MaxInt16 {
+		return fmt.Sprintf("output gain %d is outside the signed 16-bit Q7.8 range", gain)
+	}
+	return ""
+}
+
+// withoutUnwritable returns a copy of the edit less each item no writer stores as given, and a
+// warning for each that says why ([WithAllowUnwritableDrop]). It drops what a transfer's
+// projection drops ([core.ProjectTransferOnto]) and judges what a refusal judges: the values of
+// the keys the patch writes, as they stand with it applied, the pictures the edit added, and the
+// chapters and synced lyrics sets the file does not hold. An edit dropped whole is undone, its
+// clear with it, so the file keeps what it held. Where the format stores nothing of a kind the
+// item stays, for the format's own reason to speak. Every slice the copy changes is built
+// anew, so e is as it was and prepares again the same.
+func (e *Editor) withoutUnwritable(caps core.Capabilities, wo core.WriteOptions) (*Editor, []core.Warning, error) {
+	c := *e
+	ws := c.dropUnwritableKeys(caps)
+	if caps.Pictures.Write >= core.AccessPartial {
+		var err error
+		if ws, err = c.dropUnwritablePictures(caps, wo, ws); err != nil {
+			return nil, nil, err
+		}
+	}
+	if c.chaptersTouched && caps.Chapters.Write >= core.AccessPartial {
+		// The list goes whole, as the projection drops one.
+		reason := core.ChaptersUnwritableReason(c.unheldChapters())
+		if reason == "" {
+			reason = c.tooManyChapters(caps)
+		}
+		if reason == "" {
+			reason = core.ChapterTimesReason(c.chapters)
+		}
+		if reason != "" {
+			c.chapters, c.chaptersTouched, c.chaptersCleared = nil, false, false
+			ws = core.Warn(ws, core.WarnChaptersUnsupported, "the chapter edit was dropped: "+reason)
+		}
+	}
+	if c.syncedLyricsTouched && caps.SyncedLyrics.Write >= core.AccessPartial {
+		ws = c.dropUnwritableSyncedLyrics(caps, ws)
+	}
+	if reason := outputGainRangeReason(c.outputGain); c.outputGainTouched && reason != "" && caps.OutputGain >= core.AccessFull {
+		c.outputGain, c.outputGainTouched = 0, false
+		ws = core.Warn(ws, core.WarnOutputGainUnsupported, outputGainDroppedPrefix+reason)
+	}
+	return &c, ws, nil
+}
+
+// dropUnwritableKeys takes out of the patch every operation on a key that is no key, or whose
+// values or qualifiers no writer stores as given, and with a comment's or lyric's the
+// qualifiers set for it: the file keeps its own.
+func (e *Editor) dropUnwritableKeys(caps core.Capabilities) []core.Warning {
+	var ws []core.Warning
+	var dropped []tag.Key
+	applied := e.patch.Apply(e.base.Tags)
+	for _, k := range e.patch.Keys() {
+		if !k.Valid() {
+			dropped = append(dropped, k)
+			ws = core.WarnKeyed(ws, core.WarnValueDropped,
+				fmt.Sprintf("%s is not a valid key and was dropped (%s)", core.WarnSnippet(string(k)), invalidKeyHint), k)
+			continue
+		}
+		// The values as they are written: a refusal judges the trimmed ones too.
+		var reason string
+		vals, _ := applied.Get(k)
+		for _, v := range core.GradedTransferValues(k, vals) {
+			if reason = core.UnwritableValueReason(caps, v); reason != "" {
+				break
+			}
+		}
+		if reason == "" {
+			reason, _ = e.unwritableQualifier(k)
+		}
+		if reason == "" {
+			continue
+		}
+		dropped = append(dropped, k)
+		ws = core.WarnKeyed(ws, core.WarnValueDropped, fmt.Sprintf("%s: %s; the edit of this key was dropped", k, reason), k)
+		switch k {
+		case tag.Comment:
+			e.comments, e.commentsSet = nil, false
+		case tag.Lyrics:
+			e.lyrics, e.lyricsSet = nil, false
+		}
+	}
+	if len(dropped) > 0 {
+		e.patch = e.patch.Without(dropped...)
+	}
+	return ws
+}
+
+// dropUnwritablePictures takes out each added picture no writer stores, one at a time, since
+// what a replacement puts back is judged in its turn. With none of the added left, the edit of
+// the set is undone where it came to nothing: a set made by a clear and adds is dropped whole,
+// as a copy with no storable picture leaves its destination, and a set equal to the file's is
+// untouched. A removal stands. Then a description no format stores is cleared and its picture
+// kept, as a transfer leaves one behind.
+func (e *Editor) dropUnwritablePictures(caps core.Capabilities, wo core.WriteOptions, ws []core.Warning) ([]core.Warning, error) {
+	err := e.dropAddedPictures(func() (int, string) { return e.unwritablePicture(caps, wo) }, func(p core.Picture, reason string) {
+		ws = core.Warn(ws, core.WarnPictureUnsupported, fmt.Sprintf("the added %s picture was dropped: %s", p.Type, reason))
+	})
+	if err != nil {
+		return nil, err
+	}
+	described := false
+	for i := range e.pictures {
+		reason := core.WritableTextReason(e.pictures[i].Description)
+		if reason == "" || !e.added(i) {
+			continue
+		}
+		if !described {
+			e.pictures, described = slices.Clone(e.pictures), true
+		}
+		ws = core.Warn(ws, core.WarnPictureMetadataDropped,
+			fmt.Sprintf("the added %s picture's description %s and was dropped", e.pictures[i].Type, reason))
+		e.pictures[i].Description = ""
+	}
+	return ws, nil
+}
+
+// dropAddedPictures takes out each added picture find names, one at a time, since what a
+// replacement puts back is judged in its turn, and tells drop of it, with find's reason. With none
+// of the added left, the edit of the set is undone where it came to nothing: a set made by a clear
+// and adds is dropped whole, and a set equal to the file's is untouched. A removal stands.
+func (e *Editor) dropAddedPictures(find func() (int, string), drop func(p core.Picture, reason string)) error {
+	dropped := false
+	// A drop takes its picture out for good, so there are no more drops than the set holds with
+	// what it took out: one past them took nothing out, and would come round again.
+	for left := len(e.pictureSlots()); ; left-- {
+		i, reason := find()
+		if i < 0 {
+			break
+		}
+		if left == 0 {
+			return errors.New("internal error: a dropped picture stayed in the set")
+		}
+		drop(e.pictures[i], reason)
+		e.undoPicture(i)
+		dropped = true
+	}
+	if dropped && !slices.Contains(e.addedMask, true) {
+		switch {
+		case e.picsCleared:
+			e.pictures, e.addedMask, e.notes = core.ClonePictures(e.base.Pictures), nil, nil
+			e.picsTouched, e.picsCleared = false, false
+		case core.EqualPictures(e.pictures, e.base.Pictures):
+			e.picsTouched = false
+		}
+	}
+	return nil
+}
+
+// withoutUnlabelled is a copy of e with each added picture the format cannot label taken out as
+// [Editor.dropAddedPictures] takes it out, and their image types; e is as it was.
+func (e *Editor) withoutUnlabelled(caps core.Capabilities) (*Editor, []string, error) {
+	c := *e
+	var mimes []string
+	err := c.dropAddedPictures(func() (int, string) {
+		for i, p := range c.pictures {
+			if c.added(i) && !core.MIMERepresentable(caps.Pictures, p.EffectiveMIME()) {
+				return i, ""
+			}
+		}
+		return -1, ""
+	}, func(p core.Picture, _ string) { mimes = append(mimes, p.EffectiveMIME()) })
+	if err != nil {
+		return nil, nil, err
+	}
+	return &c, mimes, nil
+}
+
+// unwritablePicture finds the first added picture no writer stores as given and says why: bytes
+// that are no recognized image, unless the options allow them; more bytes than the format holds
+// in one picture; or a second file icon of its type. The file's own icons stand wherever they
+// are in the set, so an added one beside them is the second. -1 when every picture is stored.
+func (e *Editor) unwritablePicture(caps core.Capabilities, wo core.WriteOptions) (int, string) {
+	icons := map[core.PictureType]bool{}
+	for i, p := range e.pictures {
+		if !e.added(i) && p.Type.SingleIcon() {
+			icons[p.Type] = true
+		}
+	}
+	for i, p := range e.pictures {
+		if !e.added(i) {
+			continue
+		}
+		if !wo.AllowUnrecognizedPictures && !IsRecognizedImage(p.Data) {
+			return i, "it " + unrecognizedPictureHint
+		}
+		if kept, reason := core.PartitionPictureSize(caps.Pictures, []core.Picture{p}); len(kept) == 0 {
+			return i, reason
+		}
+		if p.Type.SingleIcon() {
+			if icons[p.Type] {
+				return i, "a file holds one picture of this type, and the set has one already"
+			}
+			icons[p.Type] = true
+		}
+	}
+	return -1, ""
+}
+
+// undoPicture takes picture i out of the set and puts back, each where it stands, what the
+// [Editor.ReplacePictures] call that placed it took out.
+func (e *Editor) undoPicture(i int) {
+	var call int
+	if i < len(e.notes) {
+		call = e.notes[i].placed
+	}
+	slots := e.pictureSlots()
+	kept := slots[:0]
+	n := -1
+	for _, s := range slots {
+		switch s.by {
+		case 0:
+			if n++; n == i {
+				continue
+			}
+		case call:
+			s.by = 0
+		}
+		kept = append(kept, s)
+	}
+	e.setPictureSlots(kept)
+}
+
+// dropUnwritableSyncedLyrics takes out each set the file does not hold whose text no format
+// stores, then every set where more are left than the format holds, as a transfer grades them.
+// With no set left the edit is undone, its clear with it.
+func (e *Editor) dropUnwritableSyncedLyrics(caps core.Capabilities, ws []core.Warning) []core.Warning {
+	kept := make([]core.SyncedLyrics, 0, len(e.syncedLyrics))
+	for _, sl := range e.syncedLyrics {
+		if reason := core.SyncedLyricsUnwritableReason(sl); reason != "" && !e.holdsSyncedLyrics(sl) {
+			ws = core.Warn(ws, core.WarnSyncedLyricsUnsupported, "a synced-lyrics set was dropped: "+reason)
+			continue
+		}
+		kept = append(kept, sl)
+	}
+	if reason := e.tooManySyncedLyrics(caps, len(kept)); reason != "" {
+		ws = core.Warn(ws, core.WarnSyncedLyricsUnsupported, "the synced-lyrics edit was dropped: "+reason)
+		kept = nil
+	}
+	if len(kept) == 0 && len(e.syncedLyrics) > 0 {
+		e.syncedLyrics, e.syncedLyricsTouched, e.syncedLyricsCleared = nil, false, false
+	} else if len(kept) < len(e.syncedLyrics) {
+		e.syncedLyrics = kept
+	}
+	return ws
 }
 
 // WritableTextReason returns "" when s can be written to every supported format,
@@ -1065,26 +1473,6 @@ func hasKeyedWarning(ws []core.Warning, code core.WarningCode, k tag.Key) bool {
 	return false
 }
 
-// checkChapterTimes refuses a chapter a caller authors, one not among base (the chapters of the
-// file it edits, or of the source it carries), that starts before zero or ends before it
-// starts: a writer would have to change it. An end at the start is the open end.
-func checkChapterTimes(chapters, base []core.Chapter) error {
-	held := make(map[core.Chapter]bool, len(base))
-	for _, c := range base {
-		held[c] = true
-	}
-	for _, c := range chapters {
-		switch {
-		case held[c]:
-		case c.Start < 0:
-			return fmt.Errorf("%w: a chapter starts at %s, before the start of the file", waxerr.ErrInvalidData, c.Start)
-		case c.End != 0 && c.End < c.Start:
-			return fmt.Errorf("%w: the chapter at %s ends at %s, before it starts", waxerr.ErrInvalidData, c.Start, c.End)
-		}
-	}
-	return nil
-}
-
 // appendChapterWarnings adds chapter sanity warnings for the chapters in chapters
 // but not in base: WarnChapterPastDuration for a start beyond the file's playable
 // length, and WarnDuplicateChapter for a start shared with another chapter. A
@@ -1215,9 +1603,7 @@ func appendPictureWarnings(ws []core.Warning, pics []core.Picture, addedMask []b
 func validateAddedPictures(pics []core.Picture, addedMask []bool) error {
 	for i, p := range pics {
 		if i < len(addedMask) && addedMask[i] && !IsRecognizedImage(p.Data) {
-			return fmt.Errorf("%w: added %q picture is not a recognized image "+
-				"(%s); pass WithUnrecognizedPictures to embed it anyway",
-				waxerr.ErrInvalidData, p.Type, RecognizedImageFormats)
+			return fmt.Errorf("%w: added %q picture %s", waxerr.ErrInvalidData, p.Type, unrecognizedPictureHint)
 		}
 	}
 	return nil
@@ -1277,10 +1663,9 @@ func trimTokenValues(ts *tag.TagSet, patch tag.TagPatch) {
 }
 
 // rebaseR128Gains adjusts R128_* by -delta (RFC 7845, same Q7.8 scale as output
-// gain). Skips keys the patch touches; keep leaves values and warns. Out-of-range
-// rebase refuses the edit.
-func rebaseR128Gains(ts *tag.TagSet, patch tag.TagPatch, delta int, keep bool) ([]core.Warning, error) {
-	var warnings []core.Warning
+// gain). Skips keys the patch touches; keep leaves values and warns. overflow is why a
+// rebased value does not fit its field: the gain edit cannot stand, and ts is rebased in part.
+func rebaseR128Gains(ts *tag.TagSet, patch tag.TagPatch, delta int, keep bool) (warnings []core.Warning, overflow string) {
 	for _, k := range ts.Keys() {
 		if !tag.IsR128GainKey(k) || patch.Touches(k) {
 			continue
@@ -1302,10 +1687,8 @@ func rebaseR128Gains(ts *tag.TagSet, patch tag.TagPatch, delta int, keep bool) (
 			old, _ := strconv.Atoi(strings.TrimSpace(v)) // the validator already accepted it
 			n := old - delta
 			if n < math.MinInt16 || n > math.MaxInt16 {
-				// The file is fine; this one tag cannot hold the result, so refuse
-				// the write.
-				return nil, fmt.Errorf("%w: rebasing %s from %d by %d leaves %d, outside the signed 16-bit range the field holds; set or clear it in the same edit, or pass WithKeepR128Gains (--keep-r128) to leave it alone",
-					waxerr.ErrUnsupportedTag, k, old, delta, n)
+				// The file is fine; this one tag cannot hold the result.
+				return nil, fmt.Sprintf("rebasing %s from %d by %d leaves %d, outside the signed 16-bit range the field holds", k, old, delta, n)
 			}
 			rebased = append(rebased, strconv.Itoa(n))
 		}
@@ -1313,7 +1696,7 @@ func rebaseR128Gains(ts *tag.TagSet, patch tag.TagPatch, delta int, keep bool) (
 			ts.Set(k, rebased...)
 		}
 	}
-	return warnings, nil
+	return warnings, ""
 }
 
 // splitNumberPairs turns an edit-introduced "n/total" or "n of total" on

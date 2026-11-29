@@ -7,14 +7,16 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/waxerr"
 )
 
 // QuickTime chapter write. The text track is built fresh (qtchapters.go), its samples
-// go in an mdat behind the file's last whole atom (so audio never moves), and the sound
-// and video tracks gain a tref "chap" pointing at it.
+// go in an mdat behind the file's last whole atom, so no mdat moves for them, and the sound
+// and video tracks gain a tref "chap" pointing at it. Bytes behind that atom, which none
+// holds, go behind the new mdat with the offsets that name them.
 
 // planChaptersQT computes the rewrite when chapters change and the file has a chapter
 // text track or a track to reference a new one from. It writes the chpl and rebuilds
@@ -66,7 +68,7 @@ func planChaptersQT(d *doc, base, edited *core.Media, needIlst, picturesChanged 
 	report.BytesAfter = total
 	report.PaddingAfter = reg.freeContent
 	report.Warnings = reducedTextWarnings(report.Warnings, cu.reduced)
-	report.Operations = append(qtChapterOps(d, edited, needIlst, clearing, plan.moovDelta), cu.ops...)
+	report.Operations = append(qtChapterOps(d, edited, needIlst, clearing, plan.rel), cu.ops...)
 	if n := truncatedTitleCount(edited.Chapters); n > 0 {
 		report.Warnings = core.Warn(report.Warnings, core.WarnChapterTitleTruncated,
 			fmt.Sprintf("%d chapter title(s) trimmed to %d bytes (the chapter-title length limit)", n, titleByteMax))
@@ -93,6 +95,9 @@ type qtPlan struct {
 	// the file size and the new mdat's offset.
 	fileDelta int64
 	newMdat   []byte // the appended chapter-sample mdat (nil when clearing)
+	// rel moves every offset outside the chapter track as the write moves the byte it names,
+	// those from the append point on going behind the new chapter mdat.
+	rel relocation
 
 	// reclaimed is the prior trailing chapter-sample mdat this rewrite deletes, or nil, and
 	// freed the payload offsets, ascending, of the chapter-sample mdats elsewhere that it
@@ -160,16 +165,7 @@ func assembleQT(d *doc, edited *core.Media, cu chapterUdta, clearing bool, mts u
 		p.newMdat = renderAtom(atomName("mdat"), chapterSamples(edited.Chapters))
 	}
 
-	// Output offset fixups for the audio chunk-offset tables and the moov size.
 	p.moovDelta = sumDelta(edits)
-	if p.moovDelta != 0 {
-		es, err := patchTables(p.moovDelta, d.moov.offset,
-			func(t offsetTable) bool { return withinChapTrak(d, t) }, d.offTables, d.auxTables)
-		if err != nil {
-			return nil, err
-		}
-		edits = append(edits, es...)
-	}
 	// A moov that reaches the end of the file by its declared size takes its real one even
 	// when its length stays, or it would take in the chapter mdat behind it.
 	if p.moovDelta != 0 || !clearing && d.moovUnsized {
@@ -193,8 +189,25 @@ func assembleQT(d *doc, edited *core.Media, cu chapterUdta, clearing bool, mts u
 		}
 		edits = append(edits, es...)
 	}
-	// fileDelta is the whole-file change (moovDelta minus any reclaimed mdat); the
-	// moov-internal patches above stay on moovDelta, so the two diverge here.
+
+	// Offset fixups for every table outside the chapter track: an offset past the end of the file
+	// stays as far past it, out of the new chapter mdat.
+	moving := edits
+	if p.newMdat != nil {
+		moving = append(slices.Clone(edits), edit{off: d.appendAt, lit: p.newMdat})
+	}
+	p.rel = newRelocation(d, newShifts(moving), sumDelta(moving))
+	skip := func(t offsetTable) bool { return withinChapTrak(d, t) }
+	if err := checkChunks(d, moving, p.rel, skip); err != nil {
+		return nil, err
+	}
+	if p.rel.shift != nil {
+		es, err := patchTables(p.rel, skip, d.offTables, d.auxTables)
+		if err != nil {
+			return nil, err
+		}
+		edits = append(edits, es...)
+	}
 	p.fileDelta = sumDelta(edits)
 	p.edits = edits
 
@@ -236,7 +249,7 @@ func buildQTChapterResult(edited *core.Media, base *doc, p *qtPlan, st stores) *
 	// points at chapter samples only, so the relocated tables are the ones that place essence.
 	moved := newShifts(p.edits)
 	shiftSoundChunks(nd, base, moved)
-	nd.offTables = relocateTables(base.offTables, moved, func(t offsetTable) bool { return withinChapTrak(base, t) })
+	nd.offTables = relocateTables(base.offTables, moved, p.rel, func(t offsetTable) bool { return withinChapTrak(base, t) })
 	for _, m := range base.mdats {
 		if p.reclaimed != nil && m[0] == p.reclaimed.payloadOff() {
 			continue // the reclaimed trailing chapter mdat is deleted from the output
@@ -357,8 +370,9 @@ func backpatchStco(trak []byte, off int, value int64, co64 bool) {
 }
 
 // relocateTables moves offset tables to where a QuickTime-chapter rewrite's output
-// places them, dropping any the skip predicate rejects.
-func relocateTables(src []offsetTable, moved shifts, skip func(offsetTable) bool) []offsetTable {
+// places them, and their entries as rel patched the written ones, dropping any the skip
+// predicate rejects.
+func relocateTables(src []offsetTable, moved shifts, rel relocation, skip func(offsetTable) bool) []offsetTable {
 	out := make([]offsetTable, 0, len(src))
 	for _, t := range src {
 		if skip != nil && skip(t) {
@@ -367,8 +381,10 @@ func relocateTables(src []offsetTable, moved shifts, skip func(offsetTable) bool
 		nt := t
 		nt.offset = t.offset + moved.at(t.offset)
 		nt.entries = slices.Clone(t.entries)
-		for i, e := range nt.entries {
-			nt.entries[i] = uint64(int64(e) + moved.at(int64(e)))
+		if move := rel.of(t); move != nil {
+			for i, e := range nt.entries {
+				nt.entries[i] = move(e)
+			}
 		}
 		out = append(out, nt)
 	}
@@ -381,6 +397,12 @@ func withinChapTrak(d *doc, t offsetTable) bool {
 	return d.chapTrak != nil && t.offset >= d.chapTrak.offset && t.offset < d.chapTrak.end()
 }
 
+// elsewhere reports whether t's offsets name another file's bytes, as its track's dref says. The
+// chapter track's do not, whatever it says: the reader takes the chapter titles from this file.
+func (d *doc) elsewhere(t offsetTable) bool {
+	return t.external && !withinChapTrak(d, t)
+}
+
 // chapterStorage returns the mdats that hold the chapter track's samples and nothing a table
 // names, media or auxiliary, which a rewrite of the track leaves unreferenced: the one ending
 // where a new chapter mdat goes, to remove, and the others, which can only be marked free.
@@ -388,7 +410,8 @@ func chapterStorage(d *doc) (trailing *atomRef, others []atomRef) {
 	if len(d.chapMdats) == 0 {
 		return nil, nil
 	}
-	named := chunkStarts(d.mdats, slices.Concat(nonChapterTables(d), d.auxTables))
+	aux := slices.DeleteFunc(slices.Clone(d.auxTables), func(t offsetTable) bool { return t.external })
+	named := chunkStarts(d.mdats, slices.Concat(nonChapterTables(d), aux))
 	i := -1
 	for _, a := range d.topLevel {
 		if a.name != atomName("mdat") {
@@ -424,8 +447,10 @@ type shifts struct {
 	sums []int64 // the summed length change of the edits up to and including each
 }
 
+// newShifts indexes the edits that change length. A patch that keeps it moves nothing, so an offset
+// among the bytes it rewrites keeps its place there.
 func newShifts(edits []edit) shifts {
-	sorted := slices.Clone(edits)
+	sorted := slices.DeleteFunc(slices.Clone(edits), func(e edit) bool { return int64(len(e.lit)) == e.oldLen })
 	// An insertion sorts ahead of a replacement at its offset, as assemble emits them, which
 	// keeps the ends ascending.
 	slices.SortStableFunc(sorted, func(a, b edit) int { return cmp.Or(cmp.Compare(a.off, b.off), cmp.Compare(a.oldLen, b.oldLen)) })
@@ -439,26 +464,32 @@ func newShifts(edits []edit) shifts {
 	return s
 }
 
-// at returns the summed length change of every edit that begins strictly before pos: how far the
-// byte a chunk offset names moves.
+// at returns how far the offset of the byte at pos moves: as past has it, bytes put in at pos going
+// ahead of it and an edit that resizes or removes bytes from pos on leaving it at that edit's start;
+// an offset inside such bytes goes to where they start.
 func (s shifts) at(pos int64) int64 {
-	if i, _ := slices.BinarySearch(s.offs, pos); i > 0 {
-		return s.sums[i-1]
+	if i := sort.Search(len(s.offs), func(i int) bool { return s.offs[i] > pos }) - 1; i >= 0 && pos < s.ends[i] {
+		return s.offs[i] + s.past(s.offs[i]) - pos
 	}
-	return 0
+	return s.past(pos)
+}
+
+// moves reports whether an edit changes length, so that some position moves.
+func (s shifts) moves() bool {
+	return slices.ContainsFunc(s.sums, func(sum int64) bool { return sum != 0 })
 }
 
 // past returns the summed length change of every edit that ends at or before pos: how far an
 // atom starting there moves, an insertion at pos going ahead of it.
 func (s shifts) past(pos int64) int64 {
-	if i, _ := slices.BinarySearch(s.ends, pos+1); i > 0 {
+	if i := sort.Search(len(s.ends), func(i int) bool { return s.ends[i] > pos }); i > 0 {
 		return s.sums[i-1]
 	}
 	return 0
 }
 
 // qtChapterOps describes the QuickTime-chapter rewrite for the report.
-func qtChapterOps(d *doc, edited *core.Media, needIlst, clearing bool, delta int64) []string {
+func qtChapterOps(d *doc, edited *core.Media, needIlst, clearing bool, rel relocation) []string {
 	var ops []string
 	switch {
 	case clearing && d.chapTrak == nil:
@@ -473,7 +504,7 @@ func qtChapterOps(d *doc, edited *core.Media, needIlst, clearing bool, delta int
 	if needIlst {
 		ops = append(ops, "ilst rewrite")
 	}
-	ops = appendShiftOp(ops, d, delta, d.moov.offset, func(t offsetTable) bool { return withinChapTrak(d, t) })
+	ops = appendShiftOp(ops, d, rel, func(t offsetTable) bool { return withinChapTrak(d, t) })
 	if len(edited.Pictures) > 0 {
 		ops = append(ops, fmt.Sprintf("pictures: %d", len(edited.Pictures)))
 	}

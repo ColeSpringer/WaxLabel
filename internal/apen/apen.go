@@ -12,6 +12,7 @@
 package apen
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 
@@ -41,15 +42,17 @@ func (Codec) Sniff(header []byte) bool {
 }
 
 // Resync finds the first "MAC " in window followed by a supported version ([core.Resyncer]).
-func (c Codec) Resync(window []byte) (int, bool) {
-	for i := range window {
-		if b := window[i:]; c.Sniff(b) {
-			if _, err := parseVersion(b); err == nil {
-				return i, true
-			}
+func (Codec) Resync(window []byte) (int, bool) {
+	for i := 0; ; i++ {
+		j := bytes.Index(window[i:], []byte(fileMagic))
+		if j < 0 {
+			return 0, false
+		}
+		i += j
+		if _, err := parseVersion(window[i:]); err == nil {
+			return i, true
 		}
 	}
-	return 0, false
 }
 
 // Parse reads metadata from src into a Media.

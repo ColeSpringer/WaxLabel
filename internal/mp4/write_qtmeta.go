@@ -198,10 +198,10 @@ func respelledOps(n int) []string {
 // reads as a picture.
 const mdtaArtworkKey = "com.apple.quicktime.artwork"
 
-// isMdtaCoverKey reports whether a keys name holds cover art: Apple's, or the "covr" WaxLabel
-// wrote before it.
+// isMdtaCoverKey reports whether a keys name holds cover art: Apple's, or the
+// [mapping.MP4MdtaCoverName] WaxLabel wrote before it.
 func isMdtaCoverKey(name string) bool {
-	return name == mdtaArtworkKey || name == "covr"
+	return name == mdtaArtworkKey || name == mapping.MP4MdtaCoverName
 }
 
 // keysRep returns the udta-payload-relative replacement for the "keys" box when the index
@@ -536,8 +536,7 @@ func planQTMetaWrite(d *doc, base, edited *core.Media, newItems []item, qw qtMet
 			free, clamped = reg.freeContent, reg.paddingClamped
 		}
 	}
-	first := firstOffset(edits)
-	edits, delta, err := closeMoov(d, edits)
+	edits, delta, rel, err := closeMoov(d, edits)
 	if err != nil {
 		return nil, err
 	}
@@ -549,7 +548,7 @@ func planQTMetaWrite(d *doc, base, edited *core.Media, newItems []item, qw qtMet
 	report.BytesAfter = d.size + delta
 	report.PaddingAfter = free
 	report.Warnings = reducedTextWarnings(paddingClampWarning(report.Warnings, clamped), qw.reducedTexts)
-	report.Operations = append(qtMetaOps(d, qw, delta, first, len(edited.Pictures)), extraOps...)
+	report.Operations = append(qtMetaOps(d, qw, rel, len(edited.Pictures)), extraOps...)
 
 	// The ilst is untouched on the udta-only path, so the result keeps the parsed items.
 	resultItems := newItems
@@ -557,7 +556,7 @@ func planQTMetaWrite(d *doc, base, edited *core.Media, newItems []item, qw qtMet
 		resultItems = d.items
 	}
 	result := tagResult(edited, d, stores{items: resultItems, second: qw.second.items, texts: texts},
-		newShifts(edits), core.CloneChapters(d.chapters))
+		rel, core.CloneChapters(d.chapters))
 	report.Warnings = droppedDupWarnings(report.Warnings, d, base, result, qw.textDups, false)
 	// Collapse to a no-op when the rebuild re-projected to base's values, as the in-place
 	// ilst path does.
@@ -569,7 +568,7 @@ func planQTMetaWrite(d *doc, base, edited *core.Media, newItems []item, qw qtMet
 }
 
 // qtMetaOps names what the rebuild did, in the same voice as the ilst and chapter paths.
-func qtMetaOps(d *doc, qw qtMetaWrite, delta, insertion int64, pics int) []string {
+func qtMetaOps(d *doc, qw qtMetaWrite, rel relocation, pics int) []string {
 	var ops []string
 	if qw.udtaOnly {
 		ops = append(ops, "moov.udta text atom rewrite")
@@ -583,7 +582,7 @@ func qtMetaOps(d *doc, qw qtMetaWrite, delta, insertion int64, pics int) []strin
 		ops = append(ops, d.storePath()+".keys rewrite")
 	}
 	ops = append(ops, qw.second.ops()...)
-	ops = appendShiftOp(ops, d, delta, insertion, nil)
+	ops = appendShiftOp(ops, d, rel, nil)
 	if pics > 0 {
 		ops = append(ops, fmt.Sprintf("pictures: %d", pics))
 	}

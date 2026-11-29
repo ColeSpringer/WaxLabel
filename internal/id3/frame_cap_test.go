@@ -92,11 +92,39 @@ func TestCheckSizeFrameCapBoundary(t *testing.T) {
 	if err := CheckSize(4, frames(max), max); err != nil {
 		t.Errorf("a %d-frame tag (exactly the cap the reader accepts) must write, got %v", max, err)
 	}
-	if err := CheckSize(4, frames(max+1), max); !errors.Is(err, waxerr.ErrSizeTooLarge) {
-		t.Errorf("a %d-frame tag (over the cap) must be rejected with ErrSizeTooLarge, got %v", max+1, err)
+	if err := CheckSize(4, frames(max+1), max); !errors.Is(err, waxerr.ErrContentTooLarge) {
+		t.Errorf("a %d-frame tag (over the cap) must be rejected with ErrContentTooLarge, got %v", max+1, err)
 	}
 	// A zero limit disables the cap (defensive: never reject when no limit is supplied).
 	if err := CheckSize(4, frames(max+1), 0); err != nil {
 		t.Errorf("maxElements <= 0 disables the cap, got %v", err)
+	}
+}
+
+// CheckSize states a write's limits, so it refuses as a writer does: content too large, or picture
+// too large where a picture alone is past the limit. ErrSizeTooLarge is a parse's, for a size a
+// file declares, and names no refusal here. The bodies share one allocation the test never writes.
+func TestCheckSizeRefusesAsAWriter(t *testing.T) {
+	big := make([]byte, maxFrameSize+1)
+	half := big[:maxFrameSize/2+1]
+	for _, c := range []struct {
+		name    string
+		version byte
+		frames  []Frame
+		limit   int
+		want    error
+	}{
+		{"more frames than a reader takes", 3, []Frame{{ID: "TIT2"}, {ID: "TALB"}, {ID: "TPE1"}}, 2, waxerr.ErrContentTooLarge},
+		{"a v2.4 frame past its size field", 4, []Frame{{ID: "PRIV", Body: big}}, 0, waxerr.ErrContentTooLarge},
+		{"a v2.4 picture past its size field", 4, []Frame{{ID: "APIC", Body: big}}, 0, waxerr.ErrPictureTooLarge},
+		{"a v2.3 picture past the tag's size field", 3, []Frame{{ID: "TIT2"}, {ID: "APIC", Body: big}}, 0, waxerr.ErrPictureTooLarge},
+		{"a v2.4 picture that fills its size field, past the tag's", 4, []Frame{{ID: "APIC", Body: big[:maxFrameSize]}}, 0, waxerr.ErrPictureTooLarge},
+		{"frames that each fit, past the tag's size field", 3, []Frame{{ID: "PRIV", Body: half}, {ID: "GEOB", Body: half}}, 0, waxerr.ErrContentTooLarge},
+		{"pictures that each fit, past the tag's size field", 3, []Frame{{ID: "APIC", Body: half}, {ID: "APIC", Body: half}}, 0, waxerr.ErrContentTooLarge},
+	} {
+		err := CheckSize(c.version, c.frames, c.limit)
+		if !errors.Is(err, c.want) || errors.Is(err, waxerr.ErrSizeTooLarge) {
+			t.Errorf("%s: err = %v, want %v and not the parser's declared-size refusal", c.name, err, c.want)
+		}
 	}
 }

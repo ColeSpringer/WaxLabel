@@ -219,7 +219,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 	// A chunk declared the size-unknown sentinel, so everything past it was read as its
 	// body. Not truncation, but the reader loses whatever followed.
-	warnings = core.WarnUnknownSize(warnings, d.unknownSizeChunks)
+	warnings = core.WarnUnknownSize(warnings, d.unknownSizeChunks, nil)
 	// The LIST/INFO read could not account for the whole chunk.
 	if infoPadRescued {
 		warnings = core.Warn(warnings, core.WarnMalformedTagEntry,

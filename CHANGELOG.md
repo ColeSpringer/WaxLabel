@@ -2,6 +2,160 @@
 
 All notable changes to this project are documented here.
 
+## [1.10.0]
+
+### Fixed
+
+- A FLAC, WavPack, Monkey's Audio, Musepack, Ogg, ADTS or MP3 stream behind a leading ID3v2 tag
+  whose declared size runs past the end of the file or past its frames and padding reads as
+  itself, with the clean file's properties and digest unless stale frames of its own format lie
+  inside that size; it read as an MP3, often with no audio, or lost the audio the size took in.
+  The tag is read to where its frames and padding end, the bytes up to the stream and the size
+  are reported (`leading-bytes`, `malformed-tag-entry`); one whose frames run on into the stream,
+  or cannot be stepped over unread, is its 10-byte header.
+- No save takes recognized stream bytes for such a tag's: `--legacy strip` of a stray tag writes
+  the stream as it is alone, and an MP3 or ADTS rewrite of a tag read to its frames' end keeps
+  its frames and ID3 version, with a true size, and every byte after them; one read as its header
+  is replaced as before. A tag past the end of the file was replaced by one of the default
+  version (`malformed-tag-entry-dropped`, which `--strict` refused), and a save dropped the audio
+  inside the size of one that overstated. An MP3 or ADTS edit is refused (`invalid-data`, exit 4)
+  where the tag's size cannot be settled or a rewrite would move the audio, and a WavPack strip
+  where a block of the stream with a damaged marker lies in the bytes it would drop. Such an MP3
+  or ADTS file reports itself read-only for that reason, and `lint` marks none of its findings
+  fixable.
+- An MP3 whose frames no Xing, Info or VBRI header counts reads the length of its whole frames:
+  a last frame the file cuts short no longer counts, a stream that never sets the padding bit is
+  measured by its frames' own length, which bytes over bitrate read short, and an uncut one can
+  move by under a frame, to the count ffmpeg decodes.
+- Such an MP3's frames are counted, reading them, behind a header that states no frame count
+  (its frame no audio, its delay and padding taken off), where the last frames hold another
+  bitrate than the first, and where tags or other bytes lie among or in place of the last
+  frames, which the estimate counted as audio. Counted frames of one bitrate report that
+  bitrate, and a stream that opens with a free-format frame reads the length of the frames
+  behind it, where it read none.
+- An ID3 tag between joined MP3 streams whose size ends where no frame or tag opens, or runs on
+  by whole frames into the headed stream behind it, no longer hides that stream, which counts
+  toward the length, and toward the digest where it read as trailing bytes outside the essence;
+  one that runs on ends where its frames and padding do, at that stream's header frame, as a
+  leading tag does. The `trailing-bytes` warning for ID3 tags between joined MPEG streams counts
+  those at every joint, not only at the first and in the last 64 KiB, and a Layer I or II frame
+  is no longer read for a Xing header.
+- An ID3v2 `CHAP` frame whose end comes before its start reads as an open chapter, as Matroska
+  reads such an end, not with that end, which `Prepare` refused (`invalid-data`) where the
+  chapter was set on another file.
+- A Matroska FLAC track takes its sample rate, channels, bit depth, block sizes and MD5 from the
+  STREAMINFO in its CodecPrivate, as decoders and ffmpeg do, over what its Audio element states,
+  `OutputSamplingFrequency` included; 1.9.0 filled only the rate, channels and depth the track
+  left out. A bare 34-byte STREAMINFO is read too, and the marker form's first four bytes are
+  not checked for `fLaC`, as ffmpeg's demuxer leaves them. The digest does not change.
+- An ASF Header Object is read by its objects' sizes to its end, as ffmpeg reads it, not by its
+  child count: an object past the count (tags, markers, stream properties) went unread, and
+  ffmpeg's muxer states one too few when it writes markers, so an ffmpeg file's Codec List now
+  shows in `dump --native`. Nor is the Header Extension's data size read. Past `MaxElements` the
+  header objects, descriptors and metadata records stop with `element-cap`, and bytes that form
+  no object warn `malformed-tag-entry`, where those reads stopped silently.
+- An MP4 chapter write, by `copy` too, puts its `mdat` behind the last whole atom, ahead of any
+  bytes that form no atom or final box of size 0, and moves every chunk offset at or past that
+  point along. Where a chunk offset lay at or past such bytes the `mdat` went after them: behind
+  bytes that form no atom no read found it, so a write `Prepare` accepted failed
+  (`invalid-data`), and in a box of size 0 each rewrite left the old samples and a clear removed
+  none. An offset past the end of the file came to name the new samples, changing the digest.
+- An MP4 write moves every chunk offset with the byte it names, also one at the byte where it
+  inserts metadata, which a tag or chapter edit growing the `moov` at its end left naming the
+  new bytes. A 64-bit offset no file position reaches stays as it is; a growing write rewrote it
+  into the file. Plans report `offset table shift(s)` for each table a write moves, also where
+  the `moov` keeps its length.
+- An MP4 write that would replace or remove the bytes a sound chunk holds, or insert bytes among
+  them, replace or remove the byte a chunk of another track or of `saio` data starts at, or leave
+  a chunk offset behind bytes past the last atom that form no atom, is refused at `Prepare`
+  (`invalid-data`). 1.9.0 carried such offsets onto the bytes around them, so a chapter clear
+  failed after `Prepare` accepted it, or changed the audio.
+- An MP4 track whose `dref` names another file (a `url` or `urn` entry naming it, an `alis`
+  holding its alias) holds no audio of this one: its chunks leave the essence and digest, its
+  offsets never move nor make stray bytes past the last atom refuse the parse, and a file with
+  no other media track reads as holding no audio (`no-audio`), which `verify` and writes refuse.
+  1.9.0 moved such offsets with this file's bytes, breaking the reference.
+- A write its format has no room for is refused as `content-too-large` (exit 3,
+  `ErrContentTooLarge`), not as a corrupt file (`invalid-data`, exit 4, `ErrSizeTooLarge`): an
+  ID3v2 tag past its 28-bit size or a reader's frame count, or a v2.4 frame past its size (MP3,
+  ADTS, WAV, AIFF); more than 65,536 APEv2 items or one past 4 GiB (WavPack, Monkey's Audio,
+  Musepack); a WAV, AIFF or MP4 file taken past the 4 GiB its 32-bit sizes and offsets reach; an
+  Ogg rewrite whose page renumbering passes the allocation limit.
+- An APEv2 tag past 16 MiB by its values or several covers is `content-too-large`, where it read
+  `picture-too-large`, and a picture no tag can hold, even alone, is `picture-too-large`, in an
+  ID3v2.3 tag too.
+- An `invalid-tag-key` warning for an MP4 keys item that holds no text where a known key would
+  show it names that key in `Warning.Keys`, and an APEv2 `invalid-text` warning the key its item
+  reads as; both were keyless. A `lint` finding raised from a warning that names one key carries
+  it (`Finding.Key`, JSON `key`, `(TITLE)` in text), as lint's own findings do.
+
+### Changed
+
+- An MP3 of streams joined end to end, each with its Xing, Info or VBRI header or none, reports
+  the sum of their lengths, each measured as it would be alone, as `Duration` now defines it:
+  the length of the audio the file holds, for an MP3 its frames less the delay and padding its
+  header states, that header's frame no audio. It counted the frames less the first header's
+  delay and padding alone, or at one bitrate took its bytes, the tags between included: two
+  joined 2.00 s files read 4.06 s, now 4.00 s.
+- A decoder that trims a join by its first header alone plays 0.05 to 0.1 s more a joint, so a
+  chapter timed by its playback can start past the end (`chapter-past-duration`). Headed streams
+  cost a few reads each; the `Duration` doc lists the joins a parse that does not read the whole
+  file cannot see.
+- An MP3 or ADTS file whose leading ID3v2 tag declares more than its frames and padding fill,
+  with the audio starting inside that size, starts its essence at its first frame, as with a tag
+  of a true size, so its digest differs from 1.9.0's; the `mp3-frames-v2` and `aac-adts-v2`
+  labels stay. A tag whose frames and padding fill its size reads as before.
+- A refusal of chapter or synced-lyrics text no writer stores reads as a transfer reason does
+  (`a chapter title contains a NUL byte`), the warning for ID3v2 frames of a non-standard ID
+  lists each ID once, and the one for an APEv2 item that is not UTF-8 quotes its name shortened
+  at 96 bytes, as other warnings quote a name.
+- Under `WithAllowUnsupportedDrop()`, which `set` and `plan` pass, an added picture the format
+  cannot label (a GIF in MP4) is dropped as `WithAllowUnwritableDrop()` drops one: a
+  `ClearPictures` whose every added picture is dropped leaves the file's pictures, which it
+  removed, and a dropped `ReplacePictures` puts back what it took out, which was lost.
+
+### Added
+
+- `WithAllowUnwritableDrop()`: `Editor.Prepare` drops each item of an authored edit that no
+  writer stores as given, as a copy does, warning why, and plans the rest; the file keeps what
+  it held in each one's place. Limits on what items share, or on the number of comments, frames
+  or items, still refuse.
+- Under it a key that is not valid, or whose values hold a NUL or invalid UTF-8 or pass the
+  format's size, loses its edit (`value-dropped`, keyed as authored), as does a comment or lyric
+  whose description or language is such text, or a comment described as machine data. An added
+  picture that is a second file icon, too large or unrecognized is dropped
+  (`picture-unsupported`), one whose description is such text loses only that
+  (`picture-metadata-dropped`), and a dropped `ReplacePictures` puts back what it took out.
+- Under it too a chapter list with such text, a start before zero, an end before its start or
+  more chapters than the format stores is dropped whole (`chapters-unsupported`), a
+  synced-lyrics set with such text is dropped, as is every set where more are left than the
+  format stores (`synced-lyrics-unsupported`), and so is an output gain outside Q7.8 or one an
+  R128 tag cannot be rebased for (`output-gain-unsupported`). Chapters set on a `Transfer` with
+  a time no writer stores are graded dropped, instead of refusing `Plan` and `Prepare`.
+- `tag.TagPatch.Without(keys...)`, the patch less every operation on those keys.
+- `Warning.NativeNames`: the names the file gives the fields a warning names, whole and
+  unescaped, all of them where the message names the first: an `invalid-tag-key` warning's
+  unmapped name, in every store, and the native names other warnings quote (APEv2 items, ID3v2
+  frame IDs, Vorbis comments, MP4 `udta` atoms, AIFF text chunks, `METADATA_BLOCK_PICTURE`,
+  `WM/Picture`). JSON warnings gain `keys` and `nativeNames`, a byte of a name that is not UTF-8
+  shown as `\xNN`.
+- `Finding.NativeNames`, the names of the warning a finding was raised from, as a `NameList`
+  (`NewNameList`, `Names`, a quoting `String`, a JSON array), which keeps `Finding` comparable;
+  `lint --json` findings gain `nativeNames`.
+- `Document.LegacyContent` and `LegacyContent`: each legacy container's content beyond its
+  family entries, in file order: a stray leading ID3v2 tag's pictures, chapters, synced lyrics,
+  and comments and lyrics with their descriptions and languages, and a legacy APEv2 tag's
+  covers; `dump --native` lists them, `legacyContent` in JSON. What in one does not read cleanly
+  (a picture, text, an item name, a frame past the tag, an undefined ID3v2 version) warns as in
+  a file owning it, keyless, marked `leading ID3v2 tag (legacy):` or `APEv2 tag (legacy):`, the
+  latter numbered where a file holds more than one (`APEv2 tag 1 of 2 (legacy):`).
+- `NameTable(family)` and `NameMapping`: the native names a family's readers map onto canonical
+  keys, each with its store (MP4 `atom`, `freeform`, `keys`, `udta`; ID3v2 `frame`, `TXXX`,
+  `TIPL`, `UFID`; APE `item`, ASF `descriptor`, Vorbis `comment`, RIFF `INFO`, AIFF `chunk`;
+  Matroska `track`, `album`, `info`) and the keys it reads as, a number's total among them, none
+  for a name a reader leaves out. Names read by a rule of the reader's own are rows too (`trkn`,
+  `TRCK`, the date frames, a MusicBrainz `UFID`).
+
 ## [1.9.0]
 
 ### Fixed

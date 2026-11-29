@@ -43,6 +43,40 @@ func (Codec) Resync(window []byte) (int, bool) {
 	return i, ok
 }
 
+// UnitLen is the length of the frame window opens with ([core.Chainer]); a free-format frame
+// states none.
+func (Codec) UnitLen(window []byte) (int, bool) {
+	info, ok := decodeHeader(window)
+	n := frameLength(info)
+	return n, ok && n > 0
+}
+
+// Fits reports whether a frame of the stream prev opens with, of its version, layer and sample
+// rate, could be n bytes long at some bitrate, padded or not ([core.UnitFitter]).
+func (Codec) Fits(prev []byte, n int) bool {
+	if len(prev) < 4 {
+		return false
+	}
+	h := [4]byte{prev[0], prev[1], prev[2], prev[3]}
+	for rate := byte(1); rate < 15; rate++ {
+		for pad := range byte(2) {
+			h[2] = rate<<4 | prev[2]&0x0C | pad<<1 | prev[2]&0x01
+			if info, ok := decodeHeader(h[:]); ok && frameLength(info) == n {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// SameStream reports whether the frames a and b open with agree on version, layer and sample rate
+// ([core.Chainer]).
+func (Codec) SameStream(a, b []byte) bool {
+	f, okA := decodeHeader(a)
+	h, okB := decodeHeader(b)
+	return okA && okB && sameStream(f, h)
+}
+
 // Parse reads metadata from src into a Media.
 func (c Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	return parse(ctx, src, opts)
@@ -75,10 +109,18 @@ func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabiliti
 	perField := id3.PerFieldCapabilities(version, opts.NumericGenre, true)
 	// ID3 front-tag padding is only partly controllable (ReuseOrTarget): a fit-in-place
 	// edit reuses the region's leftover, capped at the policy's Max.
-	return core.NewCapabilities(core.FormatMP3, false, fields, pictures, chapters, core.AccessPartial, perField).
+	// ReadOnly from the same refusal Plan meets on every rewrite.
+	var refusal error
+	if m != nil {
+		if d, ok := m.Native.(*doc); ok && d != nil {
+			refusal = id3.CheckRewrite(d.id3, d.moved)
+		}
+	}
+	return core.NewCapabilities(core.FormatMP3, refusal != nil, fields, pictures, chapters, core.AccessPartial, perField).
 		WithSyncedLyrics(id3.SyncedLyricsCapability()).
 		WithTextQualifiers(core.TextLossNone, id3.DefaultLanguage).
-		WithRenderedFields(id3.TransferRendering(version, id3.WriteOptsOf(opts)))
+		WithRenderedFields(id3.TransferRendering(version, id3.WriteOptsOf(opts))).
+		WithReadOnlyReason(refusal)
 }
 
 // ID3Tag returns the parsed front ID3 tag, or nil when the file has none.

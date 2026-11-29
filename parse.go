@@ -96,24 +96,27 @@ func parseSource(ctx context.Context, src ReaderAtSized, path string, opts core.
 	if src.Size() == 0 {
 		return nil, fmt.Errorf("%w: could not identify %q (empty file)", waxerr.ErrUnsupportedFormat, name)
 	}
-	codec, ok, err := detectCodec(src)
+	codec, leading, ok, err := detectCodec(src, opts.Limits)
 	if err != nil {
 		return nil, err
 	}
 	if !ok {
 		return nil, fmt.Errorf("%w: could not identify %q", waxerr.ErrUnsupportedFormat, name)
 	}
+	opts.Leading = leading
 	return parseWith(ctx, codec, src, opts)
 }
 
 // detectCodec picks the codec for src, looking past leading ID3v2 tags, and a gap behind them, for
-// the codecs that skip one. A read that fails inside src is an error in its own class.
-func detectCodec(src core.ReaderAtSized) (core.Codec, bool, error) {
-	return core.DetectLeading(src, id3.TagSize)
+// the codecs that skip one, and returns the chain of those tags it resolved for the parse to take.
+// limits bound the walk of a tag whose declared size is in doubt. A read that fails inside src is
+// an error in its own class.
+func detectCodec(src core.ReaderAtSized, limits Limits) (core.Codec, *core.LeadingChain, bool, error) {
+	return core.DetectLeading(src, id3.Leading(limits))
 }
 
-// parseWith parses src with the detected codec: canonical codec names, and a no-audio warning for a
-// file with no essence.
+// parseWith parses src with the detected codec: canonical codec names, legacy chapters opened as a
+// file's own are, and a no-audio warning for a file with no essence.
 func parseWith(ctx context.Context, codec core.Codec, src core.ReaderAtSized, opts core.ParseOptions) (*Document, error) {
 	media, err := codec.Parse(ctx, src, opts)
 	if err != nil {
@@ -123,6 +126,11 @@ func parseWith(ctx context.Context, codec core.Codec, src core.ReaderAtSized, op
 	for i := range media.Properties.Tracks {
 		t := &media.Properties.Tracks[i]
 		t.Codec, t.CodecProfile = core.CanonicalCodec(t.Codec)
+	}
+	// Legacy chapters are an ID3v2 tag's, read as an MP3 reads its own: a last one at or past the
+	// end, its end at its start, is open.
+	for _, l := range media.Legacy {
+		core.OpenPastDurationEnds(l.Chapters, media.Properties.Duration())
 	}
 	if noEssence(media.EssenceRanges()) {
 		// Zero essence subsumes truncated-audio; report one root cause.

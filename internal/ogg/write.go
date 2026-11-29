@@ -195,7 +195,7 @@ func (c Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Wri
 	} else {
 		if need := int64(len(d.audioPages)) * renumberPerPage; need > limit {
 			return nil, fmt.Errorf("%w: renumbering %d Ogg audio pages takes %d bytes, over Limits.MaxAllocBytes (%d); raise the write allocation limit",
-				waxerr.ErrSizeTooLarge, len(d.audioPages), need, limit)
+				waxerr.ErrContentTooLarge, len(d.audioPages), need, limit)
 		}
 		// Rebase seq and patch CRC in place, from one slice of 8-byte patches. Between two the
 		// source copies as one run: a page's lacing and body, then the next page's 18 bytes.

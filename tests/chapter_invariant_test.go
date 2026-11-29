@@ -2,10 +2,12 @@ package waxlabel_test
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	wl "github.com/colespringer/waxlabel"
+	"github.com/colespringer/waxlabel/internal/core"
 )
 
 // The grading-critical chapter capability fields (MaxItems and ChapterLoss) must be equal across
@@ -107,5 +109,25 @@ func TestChapterWriteInvariant(t *testing.T) {
 			}
 			assertChapters(t, "after clear", mustParseBytes(t, applyToBytes(t, chaptered, clearPlan)).Chapters(), nil)
 		})
+	}
+}
+
+// Every fixture's chapters pass assertChapterTimes, as those of every input FuzzParse accepts do.
+func TestReadChapterTimesAreValid(t *testing.T) {
+	paths, err := filepath.Glob("../testdata/*")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("glob testdata: %v (%d files)", err, len(paths))
+	}
+	for _, path := range paths {
+		assertChapterTimes(t, filepath.Base(path), mustParseFile(t, path).Chapters())
+	}
+}
+
+// assertChapterTimes fails t for a chapter of chs, read from what, that no writer stores as given
+// ([core.ChapterTimesReason]): the rule an edit's list and Transfer.SetChapters' are held to.
+func assertChapterTimes(t *testing.T, what string, chs []wl.Chapter) {
+	t.Helper()
+	if reason := core.ChapterTimesReason(chs); reason != "" {
+		t.Errorf("%s: %s", what, reason)
 	}
 }

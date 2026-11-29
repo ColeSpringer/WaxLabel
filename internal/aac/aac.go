@@ -13,6 +13,7 @@
 package aac
 
 import (
+	"bytes"
 	"context"
 	"time"
 
@@ -45,9 +46,20 @@ func (Codec) Sniff(header []byte) bool {
 }
 
 // Resync finds the first ADTS frame in window followed, at its frame length and inside window, by a
-// second header agreeing on object type, rate index and channel config ([core.Resyncer]).
+// second header agreeing on object type, rate index and channel config ([core.Resyncer]). The scan
+// skips to each 0xFF, and decodes a header only where the syncword is.
 func (Codec) Resync(window []byte) (int, bool) {
 	for i := 0; i+adtsHeaderSize <= len(window); i++ {
+		if window[i] != 0xFF {
+			j := bytes.IndexByte(window[i:len(window)-adtsHeaderSize+1], 0xFF)
+			if j < 0 {
+				break
+			}
+			i += j
+		}
+		if !adtsSyncs(window[i:]) {
+			continue
+		}
 		h, ok := decodeADTS(window[i:])
 		if !ok || i+h.frameLength+adtsHeaderSize > len(window) {
 			continue
@@ -57,6 +69,27 @@ func (Codec) Resync(window []byte) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// UnitLen is the length of the ADTS frame window opens with ([core.Chainer]).
+func (Codec) UnitLen(window []byte) (int, bool) {
+	h, ok := decodeADTS(window)
+	return h.frameLength, ok
+}
+
+// Fits reports whether an ADTS frame of the stream prev opens with could be n bytes long: its
+// 13-bit length field states any length that holds a header ([core.UnitFitter]).
+func (Codec) Fits(prev []byte, n int) bool {
+	_, ok := decodeADTS(prev)
+	return ok && n >= adtsHeaderSize && n < 1<<13
+}
+
+// SameStream reports whether the ADTS frames a and b open with agree on object type, rate and
+// channels ([core.Chainer]).
+func (Codec) SameStream(a, b []byte) bool {
+	f, okA := decodeADTS(a)
+	h, okB := decodeADTS(b)
+	return okA && okB && sameConfig(f, h)
 }
 
 // Parse reads metadata from src into a Media.
@@ -89,10 +122,18 @@ func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabiliti
 	version := id3.WriteVersionFor(m, core.FormatAAC)
 	perField := id3.PerFieldCapabilities(version, opts.NumericGenre, true)
 	// Front-tag padding reuses the region (ReuseOrTarget), same as MP3.
-	return core.NewCapabilities(core.FormatAAC, false, fields, pictures, chapters, core.AccessPartial, perField).
+	// ReadOnly from the same refusal Plan meets on every rewrite.
+	var refusal error
+	if m != nil {
+		if d, ok := m.Native.(*doc); ok && d != nil {
+			refusal = id3.CheckRewrite(d.id3, d.moved)
+		}
+	}
+	return core.NewCapabilities(core.FormatAAC, refusal != nil, fields, pictures, chapters, core.AccessPartial, perField).
 		WithSyncedLyrics(id3.SyncedLyricsCapability()).
 		WithTextQualifiers(core.TextLossNone, id3.DefaultLanguage).
-		WithRenderedFields(id3.TransferRendering(version, id3.WriteOptsOf(opts)))
+		WithRenderedFields(id3.TransferRendering(version, id3.WriteOptsOf(opts))).
+		WithReadOnlyReason(refusal)
 }
 
 // ID3Tag returns the parsed front ID3 tag, or nil when absent.

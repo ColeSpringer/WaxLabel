@@ -23,20 +23,33 @@ type Transfer struct {
 func (d *Document) Transfer() *Transfer { return &Transfer{doc: d} }
 
 // SetChapters replaces chapters carried (sorted by start). Empty list clears dest
-// chapters; a source with none leaves dest alone. Their times are checked at Plan and Prepare.
+// chapters; a source with none leaves dest alone. Plan and Prepare judge the list where it
+// would be written. Text no writer stores as given grades it dropped, with or without
+// [WithAllowUnwritableDrop]: a source file can hold such text, so every copy grades it. A time
+// no writer stores (a start before zero, an end before its start) is only ever the caller's, so
+// it is refused with [waxerr.ErrInvalidData] unless that option is set, which grades the list
+// dropped for it.
 func (t *Transfer) SetChapters(chs ...Chapter) *Transfer {
 	t.chapters = normalizeChapters(chs)
 	t.chaptersSet = true
 	return t
 }
 
-// checkChapters refuses chapters set on the transfer that the source does not hold and no
-// writer could store as given ([checkChapterTimes]), where the list is written.
-func (t *Transfer) checkChapters(written bool) error {
-	if !written {
-		return nil
+// checkChapters judges the times of the chapters set on the transfer ([core.ChapterTimesReason])
+// where proj writes the list: it is refused, or under the drop option graded dropped and left
+// unwritten.
+func (t *Transfer) checkChapters(proj core.TransferProjection, wo core.WriteOptions) (core.TransferProjection, error) {
+	if !proj.SetChapters {
+		return proj, nil
 	}
-	return checkChapterTimes(t.chapters, t.doc.media.Chapters)
+	reason := core.ChapterTimesReason(t.chapters)
+	switch {
+	case reason == "":
+		return proj, nil
+	case wo.AllowUnwritableDrop:
+		return proj.WithChaptersDropped(reason), nil
+	}
+	return proj, fmt.Errorf("%w: %s", waxerr.ErrInvalidData, reason)
 }
 
 // SetSyncedLyrics replaces synced lyrics carried. Empty clears dest; source with none leaves dest alone.
@@ -109,10 +122,11 @@ func (t *Transfer) Plan(dst Format, opts ...WriteOption) (TransferReport, error)
 	if !ok {
 		return TransferReport{}, fmt.Errorf("%w: %s", waxerr.ErrUnsupportedFormat, dst)
 	}
-	caps := codec.Capabilities(nil, resolveWriteOptions(opts))
+	wo := resolveWriteOptions(opts)
+	caps := codec.Capabilities(nil, wo)
 	m := t.source(caps, nil)
-	proj := core.ProjectTransferOnto(m, nil, caps)
-	if err := t.checkChapters(proj.SetChapters); err != nil {
+	proj, err := t.checkChapters(core.ProjectTransferOnto(m, nil, caps), wo)
+	if err != nil {
 		return TransferReport{}, err
 	}
 	return TransferReport{Source: m.Format, Dest: dst, Items: proj.Items}, nil
@@ -137,9 +151,11 @@ func (t *Transfer) Prepare(dst *Document, opts ...WriteOption) (*Plan, TransferR
 	if caps.ReadOnly && report.HasDropped() {
 		return nil, report, readOnlyRefusal(caps)
 	}
-	if err := t.checkChapters(proj.SetChapters); err != nil {
+	proj, err := t.checkChapters(proj, resolveWriteOptions(opts))
+	if err != nil {
 		return nil, report, err
 	}
+	report.Items = proj.Items
 
 	// What the write turns out to store nothing of is left unwritten and the plan made again,
 	// so an item reported dropped leaves the destination as it was: the value it held under

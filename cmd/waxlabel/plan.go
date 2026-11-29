@@ -136,17 +136,13 @@ func toJSONChanges(changes []tag.Change) []jsonChange {
 
 func toJSONReport(path string, plan *wl.Plan) jsonReport {
 	r := plan.Report()
-	var warnings []jsonWarning
-	for _, x := range r.Warnings {
-		warnings = append(warnings, jsonWarning{Code: x.Code.String(), Message: x.Message})
-	}
 	// No-op plans stamp Operations with a "no changes" sentinel for the human line;
 	// JSON operations must be [] (structural write list), not that sentinel.
 	operations := r.Operations
 	if plan.IsNoOp() {
 		operations = nil
 	}
-	// nonNil so collections serialize as [] (never null) for clean plans too.
+	// nonNil so operations serialize as [] (never null) for clean plans too.
 	return jsonReport{
 		SchemaVersion: schemaVersion,
 		File:          jsonFileName(path),
@@ -156,6 +152,6 @@ func toJSONReport(path string, plan *wl.Plan) jsonReport {
 		BytesBefore:   r.BytesBefore,
 		BytesAfter:    r.BytesAfter,
 		PaddingAfter:  r.PaddingAfter,
-		Warnings:      nonNil(warnings),
+		Warnings:      toJSONWarnings(r.Warnings),
 	}
 }

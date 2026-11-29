@@ -1,9 +1,12 @@
 package wavpack
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 
+	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/tail"
 )
@@ -29,15 +32,84 @@ func (Codec) Sniff(header []byte) bool {
 }
 
 // Resync finds the first "wvpk" in window that opens a valid block header ([core.Resyncer]).
-func (c Codec) Resync(window []byte) (int, bool) {
-	for i := range window {
-		if b := window[i:]; c.Sniff(b) {
-			if _, err := parseBlockHeader(b, 0); err == nil {
-				return i, true
-			}
+func (Codec) Resync(window []byte) (int, bool) {
+	for i := 0; ; i++ {
+		j := bytes.Index(window[i:], []byte(blockMagic))
+		if j < 0 {
+			return 0, false
+		}
+		i += j
+		if _, err := parseBlockHeader(window[i:], 0); err == nil {
+			return i, true
 		}
 	}
-	return 0, false
+}
+
+// UnitLen is the length of the block window opens with ([core.Chainer]).
+func (Codec) UnitLen(window []byte) (int, bool) {
+	h, err := parseBlockHeader(window, 0)
+	return int(h.totalLen()), err == nil
+}
+
+// SameStream reports whether a and b open with blocks ([core.Chainer]). Every block's header is
+// confirmed on its own, so none is cut off from the stream by a damaged successor.
+func (c Codec) SameStream(a, b []byte) bool {
+	_, okA := c.UnitLen(a)
+	_, okB := c.UnitLen(b)
+	return okA && okB
+}
+
+// damagedBlockAhead says why a strip of what lies ahead of the stream at streamAt, whose first block
+// is first, would drop a block of it: a block there whose marker is damaged, found by a stated
+// length that lands on streamAt ([Codec.StatedLen]) or, whatever its size, by the rest of its
+// header ([blockHeader.ahead]), as when the stream's first block is damaged behind a tag whose last
+// frame runs on into it. It is "" when no such block lies within the 1 MiB ahead of streamAt.
+func damagedBlockAhead(src core.ReaderAtSized, streamAt int64, first blockHeader, limit int64) (string, error) {
+	n := min(streamAt, 1<<20)
+	if limit > 0 {
+		n = min(n, limit)
+	}
+	if n < blockHeaderLen {
+		return "", nil
+	}
+	from := streamAt - n
+	window, err := bits.ReadSlice(src, from, n, n)
+	if err != nil {
+		return "", err
+	}
+	// Both tests read a version this reader supports, whose high byte every supported version
+	// shares, so a block is looked for only where that byte lies.
+	for k := 9; k < len(window); k++ {
+		i := bytes.IndexByte(window[k:], byte(minVersion>>8))
+		if i < 0 {
+			break
+		}
+		k += i
+		p := k - 9
+		if p+blockHeaderLen > len(window) {
+			break
+		}
+		if string(window[p:p+4]) == blockMagic {
+			continue
+		}
+		if size, ok := (Codec{}).StatedLen(window[p:]); ok && from+int64(p+size) == streamAt || first.ahead(window[p:]) {
+			return fmt.Sprintf("a WavPack block whose marker is damaged lies %d bytes in, ahead of the stream, inside the bytes a strip of the leading ID3v2 tag would drop", from+int64(p)), nil
+		}
+	}
+	return "", nil
+}
+
+// StatedLen is the length the block window opens with states past its marker, damaged or not
+// ([core.UnitStater]): its version must be one this reader supports and its size cover its header.
+func (Codec) StatedLen(window []byte) (int, bool) {
+	if len(window) < blockHeaderLen {
+		return 0, false
+	}
+	size, version := binary.LittleEndian.Uint32(window[4:8]), binary.LittleEndian.Uint16(window[8:10])
+	if version < minVersion || version > maxVersion || size < blockHeaderLen-8 || size > 1<<30 {
+		return 0, false
+	}
+	return int(size) + 8, true
 }
 
 // Parse reads metadata from src into a Media.

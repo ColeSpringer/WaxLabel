@@ -698,3 +698,26 @@ func TestTagPatchClears(t *testing.T) {
 		t.Errorf("Clears: COMMENT %v, TITLE %v, LYRICS %v; want true, false, false", p.Clears(Comment), p.Clears(Title), p.Clears(Lyrics))
 	}
 }
+
+// TestTagPatchWithout: every operation on the keys is gone, the rest keep their order, and the
+// patch it was made from is as it was.
+func TestTagPatchWithout(t *testing.T) {
+	var p TagPatch
+	p.Set(Title, "t").Clear(Comment).Add(Artist, "a").Add(Comment, "c").Set(Title, "u")
+	got := p.Without(Comment, Lyrics)
+	if got.Touches(Comment) || got.Len() != 3 || !slices.Equal(got.Keys(), []Key{Title, Artist}) {
+		t.Errorf("Without(COMMENT, LYRICS): %d operations on %v, want the three on TITLE and ARTIST", got.Len(), got.Keys())
+	}
+	base := NewTagSet()
+	base.Set(Comment, "held")
+	if applied := got.Apply(base); !slices.Equal(applied.Keys(), []Key{Comment, Title, Artist}) || applied.ValueCount(Comment) != 1 {
+		t.Errorf("applied keys = %v, want the held COMMENT kept beside TITLE and ARTIST", applied.Keys())
+	}
+	got.Set(Genre, "g")
+	if p.Len() != 5 || !p.Clears(Comment) || p.Touches(Genre) {
+		t.Errorf("the patch changed: %d operations on %v", p.Len(), p.Keys())
+	}
+	if same := p.Without(); same.Len() != 5 {
+		t.Errorf("Without() holds %d operations, want all 5", same.Len())
+	}
+}

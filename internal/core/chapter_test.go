@@ -75,3 +75,27 @@ func TestChapterLossFlagsOnly(t *testing.T) {
 		t.Errorf("message %q claims ends or language are dropped; this store keeps them", msg)
 	}
 }
+
+// A chapter that starts before zero or ends before it starts has a reason; an end at the start is
+// the open end.
+func TestChapterTimesReason(t *testing.T) {
+	s := time.Second
+	for _, c := range []struct {
+		ch   Chapter
+		want string
+	}{
+		{Chapter{Start: s}, ""},
+		{Chapter{Start: s, End: s}, ""},
+		{Chapter{Start: s, End: 2 * s}, ""},
+		{Chapter{Start: -5 * s}, "a chapter starts at -5s, before the start of the file"},
+		{Chapter{Start: 2 * s, End: s}, "the chapter at 2s ends at 1s, before it starts"},
+		{Chapter{Start: 0, End: -s}, "the chapter at 0s ends at -1s, before it starts"},
+	} {
+		if got := ChapterTimesReason([]Chapter{{Title: "first"}, c.ch}); got != c.want {
+			t.Errorf("ChapterTimesReason(%+v) = %q, want %q", c.ch, got, c.want)
+		}
+	}
+	if got := ChapterTimesReason(nil); got != "" {
+		t.Errorf("no chapters: %q", got)
+	}
+}

@@ -201,8 +201,23 @@ func wantsJSON(args []string) bool {
 
 // jsonWarning is the JSON form of a parse/plan warning.
 type jsonWarning struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Code        string   `json:"code"`
+	Message     string   `json:"message"`
+	Keys        []string `json:"keys,omitempty"`
+	NativeNames []string `json:"nativeNames,omitempty"`
+}
+
+// toJSONWarnings is every command's JSON warning list: never nil, so none serializes as [].
+func toJSONWarnings(ws []wl.Warning) []jsonWarning {
+	out := make([]jsonWarning, 0, len(ws))
+	for _, w := range ws {
+		jw := jsonWarning{Code: w.Code.String(), Message: w.Message, NativeNames: jsonTexts(w.NativeNames)}
+		for _, k := range w.Keys {
+			jw.Keys = append(jw.Keys, string(k))
+		}
+		out = append(out, jw)
+	}
+	return out
 }
 
 // jsonErrBody is code, message, and hint for terminal and per-file JSON errors.

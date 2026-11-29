@@ -8,9 +8,10 @@ import (
 
 // Matroska SimpleTag-name <-> canonical mapping. A name reads through the shared alias table
 // ([tag.AliasKey]), which holds the spec's and ffmpeg's spellings, then [tag.ParseKey];
-// matroskaNames holds the spellings written. Structured trkn/disk handled in codec.
+// matroskaNames holds the spellings written. matroskaAlbumLevel and matroskaInfo hold what reads
+// otherwise at album level and in the Segment Info.
 
-// technicalTags are structural/statistics names, not projected (like RIFF ISFT handling).
+// technicalTags are structural and statistics names, which read as no key.
 var technicalTags = map[string]bool{
 	"DURATION":                      true,
 	"BPS":                           true,
@@ -79,16 +80,19 @@ func MatroskaTagName(key tag.Key) string {
 // the album.
 func MatroskaAlbumLevel(level int) bool { return level >= 50 && level < 60 }
 
+// matroskaAlbumLevel is the table of [MatroskaLevelKey].
+var matroskaAlbumLevel = map[tag.Key]tag.Key{
+	tag.Title:  tag.Album,
+	tag.Artist: tag.AlbumArtist,
+}
+
 // MatroskaLevelKey returns the key a SimpleTag that reads as key stands for at a target level.
 // In a file tagged by level (convention) the TITLE and ARTIST at album level are the album's
 // title and artist.
 func MatroskaLevelKey(key tag.Key, level int, convention bool) tag.Key {
 	if convention && MatroskaAlbumLevel(level) {
-		switch key {
-		case tag.Title:
-			return tag.Album
-		case tag.Artist:
-			return tag.AlbumArtist
+		if k, ok := matroskaAlbumLevel[key]; ok {
+			return k
 		}
 	}
 	return key
@@ -99,12 +103,20 @@ func MatroskaLevelKey(key tag.Key, level int, convention bool) tag.Key {
 // at album level as TITLE and ARTIST.
 func MatroskaTagNameForLevel(key tag.Key, level int, convention bool) string {
 	if convention && MatroskaAlbumLevel(level) {
-		switch key {
-		case tag.Album:
-			return "TITLE"
-		case tag.AlbumArtist:
-			return "ARTIST"
+		for k, album := range matroskaAlbumLevel {
+			if album == key {
+				return MatroskaTagName(k)
+			}
 		}
 	}
 	return MatroskaTagName(key)
+}
+
+// matroskaInfo maps the Segment Info elements read as tags to their keys.
+var matroskaInfo = map[string]tag.Key{"Title": tag.Title}
+
+// MatroskaInfoKey returns the key a Segment Info element reads as.
+func MatroskaInfoKey(name string) (tag.Key, bool) {
+	k, ok := matroskaInfo[name]
+	return k, ok
 }

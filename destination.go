@@ -416,13 +416,6 @@ func (r *readErrors) ReadAt(p []byte, off int64) (int, error) {
 
 func (p *Plan) checkOutput(ctx context.Context, out core.ReaderAtSized, srcEssence []byte) (*Document, error) {
 	format := p.doc.media.Format
-	codec, ok, err := detectCodec(out)
-	if err != nil {
-		return nil, err
-	}
-	if !ok {
-		return nil, fmt.Errorf("%w: the output would no longer be recognizable as %s", waxerr.ErrInvalidData, format)
-	}
 	// Floored at the defaults, so an edit that outgrows a tight caller limit still reads back. The
 	// returned Document keeps these limits.
 	def, lim := bits.DefaultLimits, p.doc.limits
@@ -431,7 +424,14 @@ func (p *Plan) checkOutput(ctx context.Context, out core.ReaderAtSized, srcEssen
 		MaxDepth:      max(lim.MaxDepth, def.MaxDepth),
 		MaxElements:   max(lim.MaxElements, def.MaxElements),
 	}
-	written, err := parseWith(ctx, codec, out, core.ParseOptions{Limits: limits})
+	codec, leading, ok, err := detectCodec(out, limits)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: the output would no longer be recognizable as %s", waxerr.ErrInvalidData, format)
+	}
+	written, err := parseWith(ctx, codec, out, core.ParseOptions{Limits: limits, Leading: leading})
 	if err != nil {
 		return nil, fmt.Errorf("%w: the output would not parse back cleanly (%v)", waxerr.ErrInvalidData, err)
 	}

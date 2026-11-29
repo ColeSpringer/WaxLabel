@@ -390,6 +390,11 @@ func parityInputs(t *testing.T) []parityInput {
 	// Lyrics3 block and stacked ID3v1 tags.
 	pastEnd := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Cut"))
 	copy(pastEnd[6:10], testfile.Syncsafe(1<<20)) // declares more bytes than any input holds
+	// A frame behind pastEnd's own that declares 100 bytes it lacks, and a tag declaring 5000 bytes
+	// more than it holds.
+	overrun := slices.Concat([]byte("TALB"), testfile.BE32(100), []byte{0, 0})
+	overstated := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Overstated"))
+	copy(overstated[6:10], testfile.Syncsafe(len(overstated)-10+5000))
 	dupTag, err := ape.Render([]ape.Item{{Key: "Composer", Value: "Only In The Duplicate"}}, 2000, true, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -476,7 +481,7 @@ func parityInputs(t *testing.T) []parityInput {
 	damaged[bytes.LastIndex(oga, []byte("OggS"))+len(gap)-1] ^= 0x01
 	// MP4 atoms a file holds more than one of, the first read; a final mdat declared open-ended, which
 	// a chapter write sizes; tables that place no chunk in any mdat; and bytes after the last atom,
-	// which a chapter mdat goes ahead of.
+	// which a chapter mdat goes ahead of, as it does where the chunk offset lies past them.
 	chpl := func(titles ...string) []byte {
 		body := []byte{1, 0, 0, 0, 0, 0, 0, 0, byte(len(titles))}
 		for i, title := range titles {
@@ -517,6 +522,9 @@ func parityInputs(t *testing.T) []parityInput {
 	}
 	strayStco := slices.Concat(testfile.MP4Ftyp(), testfile.MP4MoovStsd(nil, 4, nil, nil, testfile.MP4StsdAudio(), 44100),
 		testfile.MP4Atom("mdat", bytes.Repeat([]byte{0xA7}, 120)))
+	strayTailPastChunk := slices.Concat(testfile.MP4Ftyp(),
+		testfile.MP4MoovStsd(testfile.MP4Atom("udta", mp4Tags), uint32(len(mp4Tagged)+100), nil, nil, testfile.MP4StsdAudio(), 44100),
+		testfile.MP4Atom("mdat", bytes.Repeat([]byte{0xA7}, 120)), []byte{0, 0, 0, 5})
 	threeThenOne := chaps("three", setChapters(ch(0, "Opening"), ch(sec(3), "Middle"), ch(sec(7.5), "Closing")),
 		chaps("one", setChapters(ch(0, "Only")), parityEdit{kind: "clear chapters", name: "cleared", edit: clearChapters}))
 	return append(inputs,
@@ -533,6 +541,7 @@ func parityInputs(t *testing.T) []parityInput {
 			chaps("two", setChapters(ch(0, "A"), ch(sec(3), "B")), longTitle(70000))}},
 		parityInput{name: "id3v1-tail.m4a", data: slices.Concat(mp4Tagged, v1a), edits: []parityEdit{longTitle(70000), threeThenOne}},
 		parityInput{name: "stray-tail.m4a", data: slices.Concat(mp4Tagged, []byte{0, 0, 0, 5}), edits: []parityEdit{threeThenOne}},
+		parityInput{name: "stray-tail-past-chunk.m4a", data: strayTailPastChunk, edits: []parityEdit{threeThenOne}},
 		// Titles that end at a NUL, in a list read as Windows-1252 and a track beside it.
 		parityInput{name: "nul-titles.m4a", data: testfile.MP4QTFile([]int{0, 3000}, []string{"Intro\x00", "Caf\xe9\x00\x00"},
 			chpl("Intro\x00", "Caf\xe9\x00\x00"))},
@@ -808,10 +817,36 @@ func parityInputs(t *testing.T) []parityInput {
 			testfile.ID3v2(3, testfile.ID3Frame(3, "POPM", []byte("me@example.com\x00\xC8"))), fixture["notags.mp3"])},
 		parityInput{name: "nine-tags.mp3", data: slices.Concat(v2Title, v2Title, v2Title, v2Title, v2Title, v2Title, v2Title, v2Title, v2Title,
 			fixture["notags.mp3"])},
-		// Front tags the frame walk reads in part or not at all: one past the end of the file, one of a
-		// version no specification defines, a lowercase frame ID, a control byte in an ID, a header the
-		// tag ends inside; and ones it reads whole: plain v2.4 sizes, grouped and status-flagged frames.
+		// Front tags whose declared size is not believed. One declaring more than the file holds is read
+		// up to where its frames end ahead of the stream: kept, a duplicate, or a stray tag. With a frame
+		// running on into the stream it is its header alone. One overstating inside the file ends so too.
 		parityInput{name: "past-end-tag.mp3", data: slices.Concat(pastEnd, fixture["notags.mp3"])},
+		parityInput{name: "past-end-tag.aac", data: slices.Concat(pastEnd, fixture["notags.aac"])},
+		parityInput{name: "past-end-dup.mp3", data: slices.Concat(v2Title, pastEnd, fixture["notags.mp3"])},
+		parityInput{name: "past-end-header.mp3", data: slices.Concat(pastEnd, overrun, fixture["notags.mp3"], v1a),
+			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
+		parityInput{name: "past-end-header.aac", data: slices.Concat(pastEnd, overrun, fixture["notags.aac"])},
+		parityInput{name: "overstated-tag.mp3", data: slices.Concat(overstated, fixture["notags.mp3"])},
+		// Bytes between such a tag's frames and the stream: the tag ends at its frames.
+		parityInput{name: "overstated-gap.mp3", data: slices.Concat(overstated, gap, fixture["notags.mp3"], v1a),
+			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
+		parityInput{name: "past-end-gap.aac", data: slices.Concat(pastEnd, gap, fixture["notags.aac"])},
+		parityInput{name: "past-end-gap.flac", data: slices.Concat(pastEnd, gap, fixture["sample.flac"]),
+			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
+		parityInput{name: "overstated-tag.aac", data: slices.Concat(overstated, fixture["notags.aac"])},
+		parityInput{name: "past-end-tag.flac", data: slices.Concat(pastEnd, fixture["sample.flac"]),
+			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
+		parityInput{name: "past-end-tag.wv", data: slices.Concat(pastEnd, fixture["sample.wv"]),
+			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
+		parityInput{name: "past-end-header.wv", data: slices.Concat(pastEnd, overrun, fixture["sample.wv"]),
+			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
+		parityInput{name: "overstated-tag.ogg", data: slices.Concat(overstated, fixture["sample.ogg"]),
+			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
+		parityInput{name: "overstated-tag.ape", data: slices.Concat(overstated, fixture["sample.ape"]),
+			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
+		// Front tags the frame walk reads in part or not at all: one of a version no specification
+		// defines, a lowercase frame ID, a control byte in an ID, a header the tag ends inside; and ones
+		// it reads whole: plain v2.4 sizes, grouped and status-flagged frames.
 		parityInput{name: "v25-tag.mp3", data: slices.Concat(testfile.ID3v2(5, testfile.TextFrame(4, "TIT2", "Future")), fixture["notags.mp3"])},
 		parityInput{name: "v25-tag.aac", data: slices.Concat(testfile.ID3v2(5, testfile.TextFrame(4, "TIT2", "Future")), fixture["notags.aac"])},
 		parityInput{name: "lowercase-id.mp3", data: slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "Tlow", "odd"),

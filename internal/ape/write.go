@@ -204,8 +204,8 @@ func RebuildWarnings(prior []core.Warning, info RebuildInfo) []core.Warning {
 	for _, name := range info.MalformedCoversReplaced {
 		// Write destruction => WarnMalformedTagEntryDropped (not WarnInvalidPicture:
 		// --force covers warn invalid-picture at plan; escalating that would refuse).
-		prior = core.Warn(prior, core.WarnMalformedTagEntryDropped,
-			fmt.Sprintf("an undecodable %s item was replaced by this picture edit", name))
+		prior = core.WarnNamed(prior, core.WarnMalformedTagEntryDropped,
+			fmt.Sprintf("an undecodable %s item was replaced by this picture edit", name), []string{name})
 	}
 	for _, k := range info.NonTextReplaced {
 		// Key goes in Keys (--strict prefixes); match Matroska emitter shape.
@@ -462,15 +462,24 @@ func Render(items []Item, version int, hasHeader bool, extraFlags uint32) ([]byt
 		return nil, err
 	}
 	// Pre-size for cover payloads.
+	itemLen := func(it Item) int { return 8 + len(it.Key) + 1 + len(it.Payload()) }
 	total := footerLen
 	for _, it := range items {
-		total += 8 + len(it.Key) + 1 + len(it.Payload())
+		total += itemLen(it)
 	}
 	tagSize := total // items + footer, per the specification
 	if tagSize > maxTagBytes {
+		// The refusal is classed by what is too large: a cover no tag holds even alone is the
+		// picture, anything else the tag.
+		class := waxerr.ErrContentTooLarge
+		if slices.ContainsFunc(items, func(it Item) bool {
+			return it.NonText() && IsCoverKey(it.Key) && footerLen+itemLen(it) > maxTagBytes
+		}) {
+			class = waxerr.ErrPictureTooLarge
+		}
 		got, max := bits.SizeOverLimit(int64(tagSize), maxTagBytes)
 		return nil, fmt.Errorf("%w: APE tag is %s, max %s (readers refuse a larger tag outright, losing every item)",
-			waxerr.ErrPictureTooLarge, got, max)
+			class, got, max)
 	}
 	if hasHeader {
 		total += footerLen
@@ -498,16 +507,17 @@ func Render(items []Item, version int, hasHeader bool, extraFlags uint32) ([]byt
 	return append(out, record{version: version, size: int64(tagSize), count: uint32(len(items)), flags: footerFlags}.encode()...), nil
 }
 
-// checkRenderLimits: refuse lists past reader/field limits.
+// checkRenderLimits: refuse lists past reader/field limits. A write's limits, so content too
+// large: ErrSizeTooLarge is a parse's, for a size a file declares.
 func checkRenderLimits(items []Item) error {
 	if len(items) > maxItems {
-		return fmt.Errorf("%w: %d APE items exceeds the %d readers accept", waxerr.ErrSizeTooLarge, len(items), maxItems)
+		return fmt.Errorf("%w: %d APE items exceeds the %d readers accept", waxerr.ErrContentTooLarge, len(items), maxItems)
 	}
 	for _, it := range items {
 		if n := len(it.Payload()); int64(n) > maxItemBytes {
 			got, max := bits.SizeOverLimit(int64(n), maxItemBytes)
 			return fmt.Errorf("%w: APE item %q is %s, past the %s of the 32-bit item-length field",
-				waxerr.ErrSizeTooLarge, it.Key, got, max)
+				waxerr.ErrContentTooLarge, it.Key, got, max)
 		}
 	}
 	return nil

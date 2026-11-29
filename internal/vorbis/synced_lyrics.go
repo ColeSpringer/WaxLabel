@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/mapping"
 )
 
 // Synced lyrics: one SYNCEDLYRICS comment with an LRC document (foobar2000;
@@ -12,7 +13,7 @@ import (
 // or of its name removes it (owned.go). LRC has no language/descriptor.
 
 // syncedLyricsName is the comment name owning the LRC document.
-const syncedLyricsName = "SYNCEDLYRICS"
+const syncedLyricsName = mapping.VorbisSyncedLyricsName
 
 // isSyncedLyricsComment reports whether a comment name is the owned synced-lyrics comment,
 // so [Project] can exclude it from the generic tag view and [Rebuild] can drop it on a

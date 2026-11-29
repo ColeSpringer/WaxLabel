@@ -100,3 +100,13 @@ func TestWarningTextElidesItsKeys(t *testing.T) {
 		t.Errorf("Text changed a message with no long key: %q", short.Text())
 	}
 }
+
+// A clone's keys and native names are its own.
+func TestCloneWarningsDetachesSlices(t *testing.T) {
+	ws := []Warning{{Code: WarnInvalidTagKey, Keys: []tag.Key{tag.Title}, NativeNames: []string{"title"}}}
+	c := CloneWarnings(ws)
+	c[0].Keys[0], c[0].NativeNames[0] = tag.Album, "album"
+	if ws[0].Keys[0] != tag.Title || ws[0].NativeNames[0] != "title" {
+		t.Errorf("the clone shares the original's slices: %+v", ws[0])
+	}
+}

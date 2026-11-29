@@ -101,6 +101,9 @@ type ParseOptions struct {
 	SourceName string
 	// MaxSourceBytes caps stream buffering for OpenSource/stdin. >0 enforces; <=0 unbounded.
 	MaxSourceBytes int64
+	// Leading is the chain of tags detection resolved from the source parsed, under these limits,
+	// for its parser to take rather than walk again; nil resolves it.
+	Leading *LeadingChain
 }
 
 // DefaultParseOptions returns parse options with conservative limits.
@@ -136,8 +139,12 @@ type WriteOptions struct {
 	WebMSubset bool
 	// Carried: transfer/copy write; suppresses author conveniences (e.g. SYLT language fallback).
 	Carried bool
-	// AllowUnsupportedDrop drops unstorable structural edits with warning; --strict fails.
+	// AllowUnsupportedDrop drops an edit of a kind the format has nowhere to put, with a
+	// warning; --strict fails.
 	AllowUnsupportedDrop bool
+	// AllowUnwritableDrop drops each item of an authored edit that no writer stores as given,
+	// of a kind the format does store, with a warning. Read by the editor and the transfer.
+	AllowUnwritableDrop bool
 	// KeepR128Gains leaves R128_* tags unrebased when output gain changes.
 	KeepR128Gains bool
 	// SyncedLyricsCleared: skip SYLT language/descriptor fallback after explicit clear. In

@@ -773,7 +773,7 @@ func TestWavPackRefusedEditBesideAStripCopiesTheTag(t *testing.T) {
 }
 
 // A tag the element limit cut short: a legacy strip copies it whole, the items that were not read
-// with it, and an edit of it is refused.
+// with it, and an edit of it is refused, under the drop options too.
 func TestWavPackStripCopiesATagTheElementLimitCut(t *testing.T) {
 	tagBytes := headedAPETag(t, "Title", "T", "Artist", "A", "Album", "B")
 	stream := bareWV(t)
@@ -789,7 +789,9 @@ func TestWavPackStripCopiesATagTheElementLimitCut(t *testing.T) {
 	if out := applyToBytes(t, src, plan); !bytes.Equal(out, slices.Concat(stream, tagBytes)) {
 		t.Errorf("output is %d bytes, want the stream and the whole tag (%d)", len(out), len(stream)+len(tagBytes))
 	}
-	if _, err := doc.Edit().Set(tag.Genre, "Rock").Prepare(); !errors.Is(err, waxerr.ErrSizeTooLarge) {
-		t.Errorf("an edit of the tag: err = %v, want ErrSizeTooLarge", err)
+	for _, opts := range [][]wl.WriteOption{nil, {wl.WithAllowUnwritableDrop(), wl.WithAllowUnsupportedDrop()}} {
+		if _, err := doc.Edit().Set(tag.Genre, "Rock").Prepare(opts...); !errors.Is(err, waxerr.ErrSizeTooLarge) {
+			t.Errorf("an edit of the tag, %d option(s): err = %v, want ErrSizeTooLarge", len(opts), err)
+		}
 	}
 }

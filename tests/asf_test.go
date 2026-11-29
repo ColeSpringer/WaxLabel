@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -80,9 +82,11 @@ const (
 	guidContentDescHex = "3326b2758e66cf11a6d900aa0062ce6c"
 	guidExtContentHex  = "40a4d0d207e3d21197f000a0c95ea850"
 	guidMetadataHex    = "eacbf8c5af5b77488467aa8c44fa4cca"
+	guidLibraryHex     = "941c23449894d149a1411d134e457054"
 	guidAudioMediaHex  = "409e69f84d5bcf11a8fd00805f5c442b"
 	guidNoErrCorrHex   = "00000000000000000000000000000000"
 	guidDataHex        = "3626b2758e66cf11a6d900aa0062ce6c"
+	guidPaddingHex     = "74d40618dfca0945a4ba9aabcb96aae8"
 )
 
 // asfFileProperties builds a File Properties object with the given play duration and
@@ -175,6 +179,12 @@ func asfExtContentDescription(ds ...asfDescriptor) []byte {
 // asfHeaderExtension nests a Metadata object inside a Header Extension, the only
 // place the Metadata and Metadata Library records can appear.
 func asfHeaderExtension(ds ...asfDescriptor) []byte {
+	return asfHeaderExtensionOf(asfMetadata(guidMetadataHex, ds...))
+}
+
+// asfMetadata builds a Metadata or Metadata Library object, as guidHex says, one record per
+// descriptor: the two lay their records out alike.
+func asfMetadata(guidHex string, ds ...asfDescriptor) []byte {
 	recs := binary.LittleEndian.AppendUint16(nil, uint16(len(ds)))
 	for _, d := range ds {
 		n := asfUTF16(d.name)
@@ -186,12 +196,17 @@ func asfHeaderExtension(ds ...asfDescriptor) []byte {
 		recs = append(recs, n...)
 		recs = append(recs, d.value...)
 	}
-	meta := asfObject(guidMetadataHex, recs)
+	return asfObject(guidHex, recs)
+}
 
+// asfHeaderExtensionOf nests objects in a Header Extension, behind a reserved GUID and word and the
+// size of the objects.
+func asfHeaderExtensionOf(objects ...[]byte) []byte {
+	nested := slices.Concat(objects...)
 	g, _ := hexBytes(guidNoErrCorrHex)
 	b := append(slices.Clone(g), 6, 0) // reserved GUID + reserved word
-	b = binary.LittleEndian.AppendUint32(b, uint32(len(meta)))
-	return asfObject(guidHeaderExtHex, append(b, meta...))
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(nested)))
+	return asfObject(guidHeaderExtHex, append(b, nested...))
 }
 
 // asfFile assembles a whole ASF file: the Header Object wrapping the given child
@@ -223,6 +238,22 @@ func asfFileWithData(data []byte, children ...[]byte) []byte {
 	full := asfFile(children...)
 	headerLen := int(binary.LittleEndian.Uint64(full[16:24]))
 	return append(slices.Clone(full[:headerLen]), data...)
+}
+
+// asfCounted restates a file's Header Object child count.
+func asfCounted(b []byte, count uint32) []byte {
+	out := slices.Clone(b)
+	binary.LittleEndian.PutUint32(out[24:28], count)
+	return out
+}
+
+// nativeKinds lists the kinds of a document's native view, in order.
+func nativeKinds(doc *wl.Document) []string {
+	var kinds []string
+	for _, e := range doc.Native().Describe() {
+		kinds = append(kinds, e.Kind)
+	}
+	return kinds
 }
 
 // asfPictureValue builds a WM/Picture descriptor value: the type byte, the image
@@ -272,18 +303,26 @@ func TestWMAWriteRefused(t *testing.T) {
 }
 
 // The refusal sits after the no-op fast path, so a verbatim copy of a WMA still produces a whole
-// file.
+// file. Nothing rewrites a header, so a child count one short is copied as stored.
 func TestWMAUnchangedCopyStillWorks(t *testing.T) {
-	src := readFixture(t, sampleWMA)
-	plan, err := mustParseBytes(t, src).Edit().Prepare()
-	if err != nil {
-		t.Fatalf("an unedited prepare must not be refused: %v", err)
-	}
-	if !plan.IsNoOp() {
-		t.Error("an unedited WMA plan should be a no-op")
-	}
-	if out := applyToBytes(t, src, plan); !bytes.Equal(out, src) {
-		t.Errorf("verbatim copy differs from the source (%d bytes vs %d)", len(out), len(src))
+	marked := asfFileWithData(asfDataObject(bytes.Repeat([]byte{0xA5}, 128)), asfFileProperties(time.Minute, 0),
+		asfStreamProperties(0x0161, 2, 44100, 16), asfMarkers("", asfMarker{at: time.Second, desc: "One"}))
+	for name, src := range map[string][]byte{
+		"fixture":               readFixture(t, sampleWMA),
+		"child count one short": asfCounted(marked, 2),
+	} {
+		t.Run(name, func(t *testing.T) {
+			plan, err := mustParseBytes(t, src).Edit().Prepare()
+			if err != nil {
+				t.Fatalf("an unedited prepare must not be refused: %v", err)
+			}
+			if !plan.IsNoOp() {
+				t.Error("an unedited WMA plan should be a no-op")
+			}
+			if out := applyToBytes(t, src, plan); !bytes.Equal(out, src) {
+				t.Errorf("verbatim copy differs from the source (%d bytes vs %d)", len(out), len(src))
+			}
+		})
 	}
 }
 
@@ -555,8 +594,6 @@ func TestWMAOverlongLengthsRejected(t *testing.T) {
 	ext := asfHeaderExtension(asfDescriptor{"WM/AlbumTitle", 0, asfUTF16("Album")})
 	const extDataLenAt = objectHeader + 16 + 2
 	const metaValueLenAt = extDataLenAt + 4 + objectHeader + 2 + 8
-	nested := uint32(len(ext) - (extDataLenAt + 4))
-	overlongExt := asfPatchU32(t, ext, extDataLenAt, nested, nearMaxInt32)
 	overlongRecord := asfPatchU32(t, ext, metaValueLenAt, uint32(len(asfUTF16("Album"))), nearMaxInt32)
 
 	// The stream description is dropped whole, since its length is what says where the
@@ -568,14 +605,6 @@ func TestWMAOverlongLengthsRejected(t *testing.T) {
 		}
 		if got := doc.Fields().Title; got != "T" {
 			t.Errorf("title = %q, want T: the rest of the header must still read", got)
-		}
-	})
-	// An overlong Header Extension is clamped to what is present rather than dropped, so
-	// the record nested in it still reads.
-	t.Run("header extension data length", func(t *testing.T) {
-		doc := mustParseBytes(t, asfFile(overlongExt))
-		if got := doc.Fields().Album; got != "Album" {
-			t.Errorf("album = %q, want Album: the nested records are still in the buffer", got)
 		}
 	})
 	// A record whose value runs past the object ends the walk, so the descriptor is gone.
@@ -622,6 +651,178 @@ func TestWMATruncatedHeaderRejected(t *testing.T) {
 	_, err := wl.Parse(context.Background(), wl.BytesSource(append(g, 0, 0, 0)))
 	if !errors.Is(err, waxerr.ErrInvalidData) {
 		t.Errorf("err = %v, want ErrInvalidData", err)
+	}
+}
+
+// The Header Object's children are walked by its size, whatever its child count says: a count one
+// short loses none of them, whichever is last, and neither does a count of zero or too large.
+func TestWMAHeaderChildrenWalkedBySize(t *testing.T) {
+	marker := asfMarkers("", asfMarker{at: 3 * time.Second, desc: "One"}, asfMarker{at: 33 * time.Second, desc: "Two"})
+	stream := asfStreamProperties(0x0161, 2, 44100, 16)
+	ext := asfExtContentDescription(asfDescriptor{"WM/AlbumTitle", 0, asfUTF16("The Album")})
+	const n = 4 // File Properties, then each case's three
+	for _, c := range []struct {
+		last     string
+		children [][]byte
+	}{
+		{"Marker", [][]byte{stream, ext, marker}},
+		{"Stream Properties", [][]byte{ext, marker, stream}},
+		{"Extended Content Description", [][]byte{marker, stream, ext}},
+	} {
+		file := asfFile(append([][]byte{asfFileProperties(time.Minute+3*time.Second, 3000)}, c.children...)...)
+		for _, cnt := range []struct {
+			name  string
+			count uint32
+		}{{"one short", n - 1}, {"zero", 0}, {"one too many", n + 1}, {"the largest", math.MaxUint32}} {
+			t.Run(c.last+" last, count "+cnt.name, func(t *testing.T) {
+				doc := mustParseBytes(t, asfCounted(file, cnt.count))
+				if got := doc.Fields().Album; got != "The Album" {
+					t.Errorf("album = %q, want The Album", got)
+				}
+				if chs := doc.Chapters(); len(chs) != 2 || chs[1].Start != 30*time.Second || chs[1].Title != "Two" {
+					t.Errorf("chapters = %+v, want two, the second at 30s titled Two", chs)
+				}
+				if tr := doc.Properties().First(); tr.Codec != "WMA v2" || tr.SampleRate != 44100 || tr.Channels != 2 {
+					t.Errorf("track = %+v, want WMA v2 44100 Hz stereo", tr)
+				}
+				if kinds := nativeKinds(doc); len(kinds) != n+1 || kinds[n-1] != c.last {
+					t.Errorf("native view = %v, want the %d children, %s last, then the data", kinds, n, c.last)
+				}
+			})
+		}
+	}
+}
+
+// A header size past the end of the file is read up to a fixed window, which reaches the Data
+// Object. The walk stops there whatever the child count, and whether the window holds the whole
+// Data Object or it declares a size past the file: the Data Object is never a header child, so it
+// is not listed or reported as damage in the header.
+func TestWMAHeaderSizePastTheFileStopsAtTheData(t *testing.T) {
+	fits := asfFileWithData(asfDataObject(bytes.Repeat([]byte{0xA5}, 128)),
+		asfFileProperties(time.Second, 0), asfStreamProperties(0x0161, 2, 44100, 16), asfContentDescription("The Title", "", "", "", ""))
+	dataAt := int(binary.LittleEndian.Uint64(fits[16:24]))
+	binary.LittleEndian.PutUint64(fits[16:24], uint64(len(fits))+1)
+	past := slices.Clone(fits)
+	binary.LittleEndian.PutUint64(past[dataAt+16:], math.MaxUint64)
+	for _, c := range []struct {
+		name string
+		data []byte
+	}{{"a Data Object the window holds", fits}, {"a Data Object size past the file", past}} {
+		for _, count := range []uint32{3, 0} {
+			t.Run(fmt.Sprintf("%s, count %d", c.name, count), func(t *testing.T) {
+				doc := mustParseBytes(t, asfCounted(c.data, count))
+				if want, kinds := []string{"File Properties", "Stream Properties", "Content Description", "data"}, nativeKinds(doc); !slices.Equal(kinds, want) {
+					t.Errorf("native view = %v, want %v", kinds, want)
+				}
+				if got := doc.Fields().Title; got != "The Title" {
+					t.Errorf("title = %q, want The Title", got)
+				}
+				if hasWarning(doc, wl.WarnMalformedTagEntry) {
+					t.Errorf("warnings = %+v, want no damage reported", doc.Warnings())
+				}
+			})
+		}
+	}
+}
+
+// A Header Extension's nested objects are walked to its own end by their sizes. The size it declares
+// for them is not read, as ffmpeg does not read it, so a size short of them or past them loses no
+// record and is not damage.
+func TestWMAHeaderExtensionDataSizeNotRead(t *testing.T) {
+	ext := asfHeaderExtension(asfDescriptor{"WM/AlbumTitle", 0, asfUTF16("The Album")})
+	const sizeAt = 24 + 16 + 2 // past the object header and the reserved GUID and word
+	nested := uint32(len(ext) - (sizeAt + 4))
+	for _, size := range []uint32{0, 10, 0x7FFFFFFF} {
+		t.Run(fmt.Sprintf("size %d", size), func(t *testing.T) {
+			doc := mustParseBytes(t, asfFile(asfFileProperties(time.Second, 0), asfPatchU32(t, ext, sizeAt, nested, size)))
+			if got := doc.Fields().Album; got != "The Album" {
+				t.Errorf("album = %q, want The Album", got)
+			}
+			if hasWarning(doc, wl.WarnMalformedTagEntry) {
+				t.Errorf("warnings = %+v, want no damage reported", doc.Warnings())
+			}
+		})
+	}
+}
+
+// Bytes no object could be read from are one warning for each kind of object holding them, their
+// counts summed over the parse however many objects hold them. A Header Extension too short for the
+// 22 bytes ahead of its objects counts all of its body.
+func TestWMAObjectDamageWarnsOncePerKind(t *testing.T) {
+	const n = 1000
+	stray := asfHeaderExtensionOf([]byte{0}) // one byte that is no object
+	short := asfObject(guidHeaderExtHex, make([]byte, 10))
+	doc := mustParseBytes(t, asfFile(bytes.Repeat(stray, n), short, make([]byte, 5)))
+	var damage []string
+	for _, w := range doc.Warnings() {
+		if w.Code == wl.WarnMalformedTagEntry {
+			damage = append(damage, w.Message)
+		}
+	}
+	want := []string{
+		"5 byte(s) of the Header Object could not be read as objects",
+		fmt.Sprintf("%d byte(s) of the Header Extension Object could not be read as objects", n+10),
+	}
+	if !slices.Equal(damage, want) {
+		t.Errorf("%d malformed-tag-entry warnings, the first %q; want %q", len(damage), damage[:min(len(damage), 2)], want)
+	}
+}
+
+// A child whose size runs past the end of its parent, or is under its own 24-byte prefix, ends the
+// walk with a warning, as do bytes too few for a prefix: the children before it are read, and
+// neither it nor any after it. A Header Extension's children are walked the same way.
+func TestWMAHeaderChildOverrunEndsTheWalk(t *testing.T) {
+	props, desc := asfFileProperties(time.Second, 0), asfContentDescription("The Title", "", "", "", "")
+	ext := asfExtContentDescription(asfDescriptor{"WM/AlbumTitle", 0, asfUTF16("The Album")})
+	stream := asfStreamProperties(0x0161, 2, 44100, 16)
+	file := asfFile(props, desc, ext, stream)
+	headerLen := int(binary.LittleEndian.Uint64(file[16:24]))
+	extSized := func(size uint64) []byte {
+		b := slices.Clone(file)
+		binary.LittleEndian.PutUint64(b[30+len(props)+len(desc)+16:], size)
+		return b
+	}
+	// The Metadata object of a Header Extension follows the extension's object header, reserved GUID
+	// and word, and nested size: 46 bytes.
+	nested := asfHeaderExtension(asfDescriptor{"WM/AlbumTitle", 0, asfUTF16("The Album")})
+	binary.LittleEndian.PutUint64(nested[46+16:], uint64(len(nested)-46+1))
+	for _, c := range []struct {
+		name   string
+		data   []byte
+		kinds  []string // the native view, short of its data row
+		album  string
+		parent string // the object whose walk stops
+		unread int    // the bytes it leaves
+	}{
+		{"cut by the end of the file", file[:headerLen-10], []string{"File Properties", "Content Description", "Extended Content Description"},
+			"The Album", "Header", len(stream) - 10},
+		{"a size past the header", extSized(uint64(len(ext) + len(stream) + 1)), []string{"File Properties", "Content Description"},
+			"", "Header", len(ext) + len(stream)},
+		{"a size under the prefix", extSized(23), []string{"File Properties", "Content Description"},
+			"", "Header", len(ext) + len(stream)},
+		{"bytes too few for a prefix", asfFile(props, desc, ext, stream, make([]byte, 10)), []string{"File Properties", "Content Description", "Extended Content Description", "Stream Properties"},
+			"The Album", "Header", 10},
+		{"a Header Extension child past its parent", asfFile(props, desc, nested, stream), []string{"File Properties", "Content Description", "Header Extension", "Stream Properties"},
+			"", "Header Extension", len(nested) - 46},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, c.data)
+			if kinds, want := nativeKinds(doc), append(c.kinds, "data"); !slices.Equal(kinds, want) {
+				t.Errorf("native view = %v, want %v", kinds, want)
+			}
+			if f := doc.Fields(); f.Title != "The Title" || f.Album != c.album {
+				t.Errorf("title %q, album %q; want The Title, %q", f.Title, f.Album, c.album)
+			}
+			var damage []string
+			for _, w := range doc.Warnings() {
+				if w.Code == wl.WarnMalformedTagEntry {
+					damage = append(damage, w.Message)
+				}
+			}
+			if want := fmt.Sprintf("%d byte(s) of the %s Object could not be read as objects", c.unread, c.parent); !slices.Equal(damage, []string{want}) {
+				t.Errorf("malformed-tag-entry warnings = %q, want [%q]", damage, want)
+			}
+		})
 	}
 }
 
@@ -778,4 +979,112 @@ func TestWMAHeaderOverTheLimitRefused(t *testing.T) {
 	if got := mustParseLimited(t, data, wl.Limits{MaxAllocBytes: headerLen}).Fields().Title; got != "Behind The Limit" {
 		t.Errorf("limit at the header: title = %q, want the whole header read", got)
 	}
+}
+
+// Descriptors and Metadata records past the element limit are not read, with a warning, as markers
+// are. Their counts are 16-bit, below the default limit, so the limit is lowered.
+func TestWMADescriptorElementCap(t *testing.T) {
+	ds := []asfDescriptor{
+		{"WM/AlbumTitle", 0, asfUTF16("The Album")},
+		{"WM/Genre", 0, asfUTF16("Rock")},
+		{"WM/Composer", 0, asfUTF16("The Composer")},
+	}
+	for _, c := range []struct {
+		object, elements string
+		child            []byte
+	}{
+		{"Extended Content Description", "descriptors", asfExtContentDescription(ds...)},
+		{"Metadata", "records", asfHeaderExtension(ds...)},
+		{"Metadata Library", "records", asfHeaderExtensionOf(asfMetadata(guidLibraryHex, ds...))},
+	} {
+		t.Run(c.object, func(t *testing.T) {
+			doc := mustParseLimited(t, asfFile(asfStreamProperties(0x0161, 2, 44100, 16), c.child), wl.Limits{MaxElements: 2})
+			if f := doc.Fields(); f.Album != "The Album" || !slices.Equal(f.Genres, []string{"Rock"}) || len(f.Composers) != 0 {
+				t.Errorf("album %q, genres %v, composers %v; want the first two read and the third not", f.Album, f.Genres, f.Composers)
+			}
+			var capped []string
+			for _, w := range doc.Warnings() {
+				if w.Code == wl.WarnElementCap {
+					capped = append(capped, w.Message)
+				}
+			}
+			want := "the " + c.object + " Object has more " + c.elements + " than the element limit allows; the rest are not read"
+			if !slices.Equal(capped, []string{want}) {
+				t.Errorf("element-cap warnings = %q, want [%q]", capped, want)
+			}
+		})
+	}
+}
+
+// The walks of the Header Object's children and of a Header Extension's stop at the element limit
+// with a warning, as the reader's other walks do.
+func TestWMAHeaderObjectElementCap(t *testing.T) {
+	pad := asfObject(guidPaddingHex, nil)
+	album := asfDescriptor{"WM/AlbumTitle", 0, asfUTF16("The Album")}
+	for _, c := range []struct {
+		parent string
+		data   []byte
+		kinds  []string
+	}{
+		{"Header", asfFile(asfFileProperties(time.Second, 0), pad, asfExtContentDescription(album)), []string{"File Properties", "header object", "data"}},
+		{"Header Extension", asfFile(asfHeaderExtensionOf(pad, pad, asfMetadata(guidMetadataHex, album))), []string{"Header Extension", "data"}},
+	} {
+		t.Run(c.parent, func(t *testing.T) {
+			doc := mustParseLimited(t, c.data, wl.Limits{MaxElements: 2})
+			if got := doc.Fields().Album; got != "" {
+				t.Errorf("album = %q, want the object past the limit unread", got)
+			}
+			if kinds := nativeKinds(doc); !slices.Equal(kinds, c.kinds) {
+				t.Errorf("native view = %v, want %v", kinds, c.kinds)
+			}
+			var capped []string
+			for _, w := range doc.Warnings() {
+				if w.Code == wl.WarnElementCap {
+					capped = append(capped, w.Message)
+				}
+			}
+			if want := "the " + c.parent + " Object has more objects than the element limit allows; the rest are not read"; !slices.Equal(capped, []string{want}) {
+				t.Errorf("element-cap warnings = %q, want [%q]", capped, want)
+			}
+		})
+	}
+}
+
+// A header packed with empty Padding Objects, at the default limits, takes memory for its own bytes
+// and for each child it keeps up to the element limit, and none for an object past the limit or one
+// nested in a Header Extension.
+func TestWMAHeaderFloodMemoryIsBounded(t *testing.T) {
+	const limit = 100000 // the default element limit
+	pad := asfObject(guidPaddingHex, nil)
+	for _, c := range []struct {
+		name         string
+		build        func(n int) []byte
+		small, large int
+	}{
+		{"padding objects", func(n int) []byte { return asfFile(bytes.Repeat(pad, n)) }, 2 * limit, 8 * limit},
+		{"Header Extensions of padding objects", func(n int) []byte {
+			return asfFile(bytes.Repeat(asfHeaderExtensionOf(bytes.Repeat(pad, limit/2)), n))
+		}, 4, 16},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			small, large := c.build(c.small), c.build(c.large)
+			grown, header := int64(parseAllocs(t, large))-int64(parseAllocs(t, small)), int64(len(large)-len(small))
+			if grown > 2*header {
+				t.Errorf("%d more header bytes allocate %d more bytes, want at most twice as many", header, grown)
+			}
+		})
+	}
+}
+
+// parseAllocs is the bytes a parse of data allocates.
+func parseAllocs(t *testing.T, data []byte) uint64 {
+	t.Helper()
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	_, err := wl.Parse(context.Background(), wl.BytesSource(data))
+	runtime.ReadMemStats(&after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return after.TotalAlloc - before.TotalAlloc
 }

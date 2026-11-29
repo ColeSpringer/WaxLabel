@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"slices"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/testfile"
 	"github.com/colespringer/waxlabel/tag"
+	"github.com/colespringer/waxlabel/waxerr"
 )
 
 // wavFmtChunk renders a minimal 16-byte PCM "fmt " chunk.
@@ -149,5 +151,14 @@ func TestWAVTrailerSurvivesEditByteForByte(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestAssembleRefusesAChunkPast4GiB: a chunk the write would size past what a RIFF chunk's 32-bit
+// size field holds is a write the file cannot take, refused as content too large.
+func TestAssembleRefusesAChunkPast4GiB(t *testing.T) {
+	_, _, err := assemble(&doc{}, []outChunk{{id: [4]byte{'d', 'a', 't', 'a'}, bodyLen: 1 << 32}})
+	if !errors.Is(err, waxerr.ErrContentTooLarge) {
+		t.Errorf("a data chunk of 4 GiB: err = %v, want ErrContentTooLarge", err)
 	}
 }

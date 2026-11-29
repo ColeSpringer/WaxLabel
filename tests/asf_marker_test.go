@@ -3,6 +3,7 @@ package waxlabel_test
 import (
 	"context"
 	"encoding/binary"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -171,16 +172,25 @@ func TestWMAMarkerEntryShapes(t *testing.T) {
 	}
 }
 
+// The limit admits the header's three children, so it is the four markers that meet it.
 func TestWMAMarkerElementCap(t *testing.T) {
-	doc, err := wl.Parse(context.Background(), wl.BytesSource(asfMarked()), wl.WithLimits(wl.Limits{MaxElements: 2}))
+	data := asfMarkedWith(asfMarker{at: 3 * time.Second, desc: "One"}, asfMarker{at: 4 * time.Second, desc: "Two"},
+		asfMarker{at: 5 * time.Second, desc: "Three"}, asfMarker{at: 6 * time.Second, desc: "Four"})
+	doc, err := wl.Parse(context.Background(), wl.BytesSource(data), wl.WithLimits(wl.Limits{MaxElements: 3}))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := len(doc.Chapters()); n != 2 {
-		t.Errorf("got %d chapters under a cap of 2", n)
+	if n := len(doc.Chapters()); n != 3 {
+		t.Errorf("got %d chapters under a cap of 3", n)
 	}
-	if !hasWarning(doc, wl.WarnElementCap) {
-		t.Error("expected an element-cap warning")
+	var capped []string
+	for _, w := range doc.Warnings() {
+		if w.Code == wl.WarnElementCap {
+			capped = append(capped, w.Message)
+		}
+	}
+	if want := "the Marker Object has more markers than the element limit allows; the rest are not read"; !slices.Equal(capped, []string{want}) {
+		t.Errorf("element-cap warnings = %q, want [%q]", capped, want)
 	}
 }
 
@@ -207,11 +217,46 @@ func TestWMAMarkersTransfer(t *testing.T) {
 }
 
 func TestWMANativeNamesMarkerObject(t *testing.T) {
-	var kinds []string
-	for _, e := range mustParseBytes(t, asfMarked()).Native().Describe() {
-		kinds = append(kinds, e.Kind)
-	}
-	if !slices.Contains(kinds, "Marker") {
+	if kinds := nativeKinds(mustParseBytes(t, asfMarked())); !slices.Contains(kinds, "Marker") {
 		t.Errorf("native view = %v, want a Marker entry", strings.Join(kinds, ", "))
+	}
+}
+
+// ffmpeg leaves its Marker Object out of the Header Object's child count, so the last child it
+// writes, the Codec List, is past the count; the header's size still holds it. Should ffmpeg count
+// every child, the count is made one short here, so the file stays a witness. The chapters are read
+// as ffprobe reads them, which also shows the file has its Marker Object.
+func TestWMADifferentialFFmpegChapteredHeader(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	requireTool(t, "ffprobe")
+	meta := writeTempFile(t, "chapters.txt", []byte(";FFMETADATA1\n"+
+		"[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=400\ntitle=One\n"+
+		"[CHAPTER]\nTIMEBASE=1/1000\nSTART=400\nEND=1000\ntitle=Two\n"))
+	path := ffmpegEncode(t, filepath.Join(t.TempDir(), "chaptered.wma"), "-f", "lavfi", "-i", "sine=frequency=1000:duration=1",
+		"-f", "ffmetadata", "-i", meta, "-map", "0:a", "-map_chapters", "1", "-c:a", "wmav2")
+	src := readFixture(t, path)
+	doc := mustParseBytes(t, src)
+	kinds := nativeKinds(doc)
+	if !slices.Contains(kinds, "Codec List") {
+		t.Errorf("native view = %v, want a Codec List entry", strings.Join(kinds, ", "))
+	}
+	children := uint32(len(kinds) - 1) // all but the data row: the file holds no picture
+	if count := binary.LittleEndian.Uint32(src[24:28]); count < children {
+		t.Logf("ffmpeg's child count, %d, is short of the %d children", count, children)
+	} else {
+		t.Logf("ffmpeg counts all %d children; the count is made one short", children)
+		if got := nativeKinds(mustParseBytes(t, asfCounted(src, children-1))); !slices.Equal(got, kinds) {
+			t.Errorf("with the count one short, native view = %v, want %v", got, kinds)
+		}
+	}
+	want, _ := ffprobeChapters(t, path)
+	got := doc.Chapters()
+	if len(want) != 2 || len(got) != len(want) {
+		t.Fatalf("chapters = %+v, ffprobe reads %+v; want the two muxed", got, want)
+	}
+	for i, w := range want {
+		if got[i].Start != w.Start || got[i].Title != w.Title {
+			t.Errorf("chapter %d = %v %q, ffprobe reads %v %q", i, got[i].Start, got[i].Title, w.Start, w.Title)
+		}
 	}
 }

@@ -39,10 +39,10 @@ func jsonFileName(path string) string {
 	return jsonText(path)
 }
 
-// jsonText is a file name, or a message that holds one, as JSON carries it: each byte that is
-// not UTF-8 as \xNN, the way text output shows it. The encoder would turn such a byte into
-// U+FFFD, and the name would no longer lead back to the file. Valid text is unchanged (no
-// SanitizeLine: JSON escapes controls itself).
+// jsonText is a file name, a native field name, or a message that holds a file name, as JSON
+// carries it: each byte that is not UTF-8 as \xNN, the way text output shows it, where the
+// encoder would write U+FFFD for every such byte. It is a display form: a literal backslash is
+// not escaped. Valid text is unchanged (no SanitizeLine: JSON escapes controls itself).
 func jsonText(s string) string {
 	if utf8.ValidString(s) {
 		return s
@@ -58,6 +58,18 @@ func jsonText(s string) string {
 		i += size
 	}
 	return b.String()
+}
+
+// jsonTexts is [jsonText] of each of ss, nil for none.
+func jsonTexts(ss []string) []string {
+	if len(ss) == 0 {
+		return nil
+	}
+	out := make([]string, len(ss))
+	for i, s := range ss {
+		out[i] = jsonText(s)
+	}
+	return out
 }
 
 // renderDocument writes the human-readable view of a parsed file.
@@ -193,17 +205,8 @@ func tagNotesOf(doc *wl.Document) tagNotes {
 		suffixes := make([]string, len(items))
 		any := false
 		for i, it := range items {
-			var parts []string
-			if it.Language != "" {
-				parts = append(parts, core.WarnSnippet(it.Language))
-			}
-			if it.Description != "" {
-				// %q escapes the description; SanitizeLine would escape it twice.
-				parts = append(parts, fmt.Sprintf("%q", tag.ElideValue(it.Description)))
-			}
-			if len(parts) > 0 {
-				suffixes[i], any = "  ("+strings.Join(parts, ", ")+")", true
-			}
+			suffixes[i] = textItemSuffix(it)
+			any = any || suffixes[i] != ""
 		}
 		if any {
 			notes.suffixes[key] = suffixes
@@ -212,6 +215,23 @@ func tagNotesOf(doc *wl.Document) tagNotes {
 	add(tag.Comment, core.TextItemsAs[core.TextItem](doc.Comments()))
 	add(tag.Lyrics, notes.lyrics)
 	return notes
+}
+
+// textItemSuffix names a comment's or lyric's language and description, as (eng, "My Desc"); ""
+// for neither.
+func textItemSuffix(it core.TextItem) string {
+	var parts []string
+	if it.Language != "" {
+		parts = append(parts, core.WarnSnippet(it.Language))
+	}
+	if it.Description != "" {
+		// %q escapes the description; SanitizeLine would escape it twice.
+		parts = append(parts, fmt.Sprintf("%q", tag.ElideValue(it.Description)))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "  (" + strings.Join(parts, ", ") + ")"
 }
 
 // renderTags prints tags: one value per line, key repeated for multi-valued fields.
@@ -299,7 +319,7 @@ func writeWrappedSuffix(w io.Writer, col int, value, suffix string) {
 	}
 }
 
-// pictureRow formats type, MIME, dimensions, and size on one line (shared by dump and plan C4a).
+// pictureRow formats type, MIME, dimensions, and size on one line (shared by dump and plan).
 func pictureRow(p wl.Picture) string {
 	dim := "--"
 	if p.Width > 0 && p.Height > 0 {
@@ -317,7 +337,8 @@ func pictureRow(p wl.Picture) string {
 	return fmt.Sprintf("%-12s %-22s %-9s %s", tag.SanitizeLine(p.Type.String()), tag.SanitizeLine(p.MIME), dim, size)
 }
 
-// renderPictures lists pictures 1-based (matches --remove-picture index and doc.Pictures order).
+// renderPictures lists pictures 1-based. The file's own are numbered as --remove-picture and
+// doc.Pictures count them; a legacy container's, which neither reaches, from 1 again under it.
 func renderPictures(w io.Writer, pics []wl.Picture) {
 	if len(pics) == 0 {
 		return
@@ -437,7 +458,8 @@ func renderWarnings(w io.Writer, ws []wl.Warning) {
 	}
 }
 
-// renderNative prints the native block summary and the per-source view.
+// renderNative prints the native block summary, the per-source view and what each legacy container
+// holds beside its values.
 func renderNative(w io.Writer, doc *wl.Document) {
 	if nd := doc.Native(); nd != nil {
 		if entries := nd.Describe(); len(entries) > 0 {
@@ -465,6 +487,40 @@ func renderNative(w io.Writer, doc *wl.Document) {
 			fmt.Fprintf(w, "    %-20s %-8s %s%s\n", tag.SanitizeLine(tag.ElideKey(f.Key)), f.Family, tag.ElideValues(f.Values, ", "), flag)
 		}
 	}
+	if legacy := doc.LegacyContent(); len(legacy) > 0 {
+		fmt.Fprintf(w, "  legacy content (%s):\n", pluralUnit(len(legacy), "container"))
+		for _, l := range legacy {
+			fmt.Fprintf(w, "    %s:\n", l.Family)
+			// The renderers of the file's own content, indented under the container.
+			var b strings.Builder
+			renderPictures(&b, l.Pictures)
+			renderChapters(&b, l.Chapters)
+			renderSyncedLyrics(&b, l.SyncedLyrics)
+			renderTextItems(&b, "comments", l.Comments)
+			renderTextItems(&b, "lyrics", l.Lyrics)
+			for line := range strings.Lines(b.String()) {
+				fmt.Fprint(w, "    "+line)
+			}
+		}
+	}
+}
+
+// renderTextItems lists comment or lyrics items under heading, each text as the tag listing shows
+// the value, its qualifiers after it.
+func renderTextItems[T ~struct{ Text, Description, Language string }](w io.Writer, heading string, items []T) {
+	if len(items) == 0 {
+		return
+	}
+	fmt.Fprintf(w, "  %s (%d):\n", heading, len(items))
+	for _, it := range core.TextItemsAs[core.TextItem](items) {
+		suffix := textItemSuffix(it)
+		fmt.Fprint(w, "    ")
+		if it.Text == "" {
+			fmt.Fprintln(w, "(empty value)"+suffix)
+			continue
+		}
+		writeWrappedSuffix(w, 4, tag.ElideValue(it.Text), suffix)
+	}
 }
 
 // nativeSize formats size as "N unit", bytes, blank, or "0 B" for empty PADDING.
@@ -490,7 +546,7 @@ func renderNoChanges(w io.Writer, path, headline string, warnings []wl.Warning) 
 	}
 }
 
-// renderReport prints a write plan. addedPics detail picture adds under the count change (C4a).
+// renderReport prints a write plan. addedPics detail picture adds under the count change.
 func renderReport(w io.Writer, path string, plan *wl.Plan, addedPics []wl.Picture) {
 	r := plan.Report()
 	name := displayName(path)
@@ -537,7 +593,7 @@ func isCountChange(k tag.Key) bool {
 	return k == picturesCountKey || k == chaptersCountKey || k == syncedLyricsCountKey
 }
 
-// renderChanges prints field diffs; lists addedPics under picture count changes (C4a).
+// renderChanges prints field diffs; lists addedPics under picture count changes.
 func renderChanges(w io.Writer, changes []tag.Change, addedPics []wl.Picture) {
 	if len(changes) == 0 {
 		return

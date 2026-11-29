@@ -88,8 +88,8 @@ func TestRenumberPerPageMatchesWhatAPageTakes(t *testing.T) {
 }
 
 // TestRenumberRefusedOverTheWriteLimit: renumbering takes memory for every audio page, which the
-// write's allocation limit bounds like any allocation; an edit that moves no page number is not
-// held to it.
+// write's allocation limit bounds like any allocation, refusing a write past it as one the limit
+// has no room for; an edit that moves no page number is not held to it.
 func TestRenumberRefusedOverTheWriteLimit(t *testing.T) {
 	const pages = 2000
 	src := manyPageOpus(pages)
@@ -110,8 +110,8 @@ func TestRenumberRefusedOverTheWriteLimit(t *testing.T) {
 		t.Fatalf("a limit that covers the renumber: %v", err)
 	}
 	err = plan(pages*renumberPerPage-1, long)
-	if !errors.Is(err, waxerr.ErrSizeTooLarge) || !strings.Contains(err.Error(), "Limits.MaxAllocBytes") {
-		t.Errorf("one byte under: err = %v, want ErrSizeTooLarge naming Limits.MaxAllocBytes", err)
+	if !errors.Is(err, waxerr.ErrContentTooLarge) || errors.Is(err, waxerr.ErrSizeTooLarge) || !strings.Contains(err.Error(), "Limits.MaxAllocBytes") {
+		t.Errorf("one byte under: err = %v, want ErrContentTooLarge naming Limits.MaxAllocBytes", err)
 	}
 	if err := plan(pages*renumberPerPage-1, "short"); err != nil {
 		t.Errorf("an edit that renumbers nothing: %v", err)

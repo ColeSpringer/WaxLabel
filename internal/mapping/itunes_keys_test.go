@@ -6,7 +6,7 @@ import (
 	"github.com/colespringer/waxlabel/tag"
 )
 
-// TBPM and MVNM text frames; MVIN is a pair frame in internal/id3.
+// TBPM and MVNM text frames; MVIN is a pair frame, read by a rule of its own.
 func TestID3ITunesFrames(t *testing.T) {
 	cases := []struct {
 		id  string
@@ -24,7 +24,7 @@ func TestID3ITunesFrames(t *testing.T) {
 		}
 	}
 	if _, ok := ID3FrameKey("MVIN"); ok {
-		t.Error("MVIN is a pair frame handled by the id3 codec, not the text-frame table")
+		t.Error("MVIN is a pair frame read by a rule of its own, not a text frame")
 	}
 	// WORK has no text frame; Picard uses TXXX:WORK. TIT1 stays Grouping.
 	if id, ok := ID3KeyFrame(tag.Work); ok {

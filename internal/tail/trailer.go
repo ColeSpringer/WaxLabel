@@ -52,14 +52,25 @@ func (t Trailer) Warnings(subject string) []core.Warning {
 	if s == nil {
 		return ws
 	}
-	if s.Truncated {
-		ws = core.Warn(ws, core.WarnElementCap,
-			"the APE tag has more items than the element limit allows; the rest are not read, and an edit of the tag is refused")
+	return unreadWarnings(ws, s, true)
+}
+
+// unreadWarnings appends what reading t left unread: items past the element limit, and item bytes
+// past the items read. For the store it adds what an edit of the tag does with them; a legacy tag
+// is kept or stripped whole, so no edit refuses or drops anything there.
+func unreadWarnings(ws []core.Warning, t *ape.Tag, store bool) []core.Warning {
+	capped, unread := "", ""
+	if store {
+		capped, unread = ", and an edit of the tag is refused", ", and an edit of the tag drops them"
 	}
-	if s.UnreadTail > 0 {
+	if t.Truncated {
+		ws = core.Warn(ws, core.WarnElementCap,
+			"the APE tag has more items than the element limit allows; the rest are not read"+capped)
+	}
+	if t.UnreadTail > 0 {
 		ws = core.Warn(ws, core.WarnMalformedTagEntry, fmt.Sprintf(
-			"the APE tag holds %d byte(s) past the %d item(s) read: its footer counts fewer items than it holds, or an item does not parse; they are not read, and an edit of the tag drops them",
-			s.UnreadTail, len(s.Items)))
+			"the APE tag holds %d byte(s) past the %d item(s) read: its footer counts fewer items than it holds, or an item does not parse; they are not read",
+			t.UnreadTail, len(t.Items))+unread)
 	}
 	return ws
 }
@@ -73,22 +84,23 @@ func LegacyFamilies(auth tag.TagSet, t Trailer) ([]core.FamilyValue, bool) {
 }
 
 // Project fills m from t, the leading ID3v2 tag kept ahead of the stream at streamAt and the bytes
-// between them: the essence, the store's tags and pictures, and the family view, where the ID3
-// containers are legacy only. It returns the store's warnings, how many bytes the essence covers,
-// the figure an average bitrate counts, and how many bytes of the leading tag could not be read,
-// for [Trailer.Describe].
-func (t Trailer) Project(m *core.Media, leading []byte, streamAt int64, maxElements int) (ws []core.Warning, audioLen, leadingUnread int64) {
+// between them: the essence, the store's tags and pictures, the family view, where the ID3
+// containers are legacy only, and the leading tag's legacy content, the only legacy container
+// that holds any. It returns the store's warnings and the leading tag's, how many bytes the essence
+// covers, the figure an average bitrate counts, and how many bytes of the leading tag could not be
+// read, for [Trailer.Describe].
+func (t Trailer) Project(m *core.Media, leading id3.Stray, streamAt int64, maxElements int) (ws []core.Warning, audioLen, leadingUnread int64) {
 	audioLen = t.SetEssence(m, streamAt)
 	store := t.Tag()
 	proj := ape.Project(store)
 	m.Tags, m.Pictures = proj.Tags, proj.Pictures
-	ws = slices.Concat(proj.Warnings, ape.EncoderNoise(t.Items()), ape.InvalidUTF8Warnings(store), ape.InvalidKeyWarnings(store),
-		ape.ItemNameWarnings(store))
+	ws = slices.Concat(proj.Warnings, ape.EncoderNoise(t.Items()), ape.ItemWarnings(store))
 	trailing, trailingOpaque := LegacyFamilies(m.Tags, t)
-	lead, leadOpaque, leadingUnread := id3.LegacyV2Families(m.Tags, leading, maxElements)
-	m.Families = slices.Concat(proj.Families, trailing, lead)
-	m.LegacyOpaqueContent = trailingOpaque || leadOpaque || streamAt > int64(len(leading))
-	return ws, audioLen, leadingUnread
+	lead := id3.LegacyV2Families(m.Tags, leading, maxElements)
+	m.Families = slices.Concat(proj.Families, trailing, lead.Families)
+	m.Legacy = lead.Content
+	m.LegacyOpaqueContent = trailingOpaque || lead.Opaque || streamAt > int64(len(leading.Raw))
+	return append(ws, lead.Warnings...), audioLen, lead.Unread
 }
 
 // Describe lists t for the native view: the leading ID3v2 tag if any, leadingUnread of its bytes

@@ -502,6 +502,27 @@ func TestDecodeCHAPTruncated(t *testing.T) {
 	}
 }
 
+// TestDecodeCHAPEnd checks the end a CHAP's end-time field reads as: one before the start reads
+// open, as the unused sentinel does, and one at the start is kept.
+func TestDecodeCHAPEnd(t *testing.T) {
+	const startMs = 2000
+	for _, tc := range []struct {
+		name  string
+		endMs uint32
+		want  time.Duration
+	}{
+		{"an end before the start", 1000, 0},
+		{"an end at the start", startMs, 2 * time.Second},
+		{"the unused sentinel", chapFieldUnused, 0},
+	} {
+		body := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32([]byte("a\x00"), startMs), tc.endMs)
+		body = append(body, bytes.Repeat([]byte{0xFF}, 8)...) // byte offsets: unused
+		if _, ch, _, ok := decodeCHAP(body, 4); !ok || ch.Start != 2*time.Second || ch.End != tc.want {
+			t.Errorf("%s: decodeCHAP = %+v, ok %v; want End %v", tc.name, ch, ok, tc.want)
+		}
+	}
+}
+
 // TestChapterTitleInvalidUTF8Sanitized checks a decoded UTF-8 title with an invalid byte
 // is sanitized through the read path (no raw invalid sequence reaches the model).
 func TestChapterTitleInvalidUTF8Sanitized(t *testing.T) {

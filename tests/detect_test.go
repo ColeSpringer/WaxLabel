@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	wl "github.com/colespringer/waxlabel" // also registers the codecs (populates core's registry)
+	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/id3"
 	"github.com/colespringer/waxlabel/internal/testfile"
@@ -24,7 +25,7 @@ import (
 // stands for unsupported.
 func detect(t *testing.T, data []byte) core.Format {
 	t.Helper()
-	c, ok, err := core.DetectLeading(core.BytesSource(data), id3.TagSize)
+	c, _, ok, err := core.DetectLeading(core.BytesSource(data), id3.Leading(bits.DefaultLimits))
 	if err != nil {
 		t.Fatalf("detection over bytes in memory: %v", err)
 	}
@@ -75,7 +76,7 @@ func TestDetectionReadFailures(t *testing.T) {
 		{"a device error in the resync window", &testfile.Faulty{Src: wl.BytesSource(gap), Fails: testfile.Covering(int64(len(tag) + 2000))}, syscall.EIO, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			_, _, err := core.DetectLeading(c.src, id3.TagSize)
+			_, _, _, err := core.DetectLeading(c.src, id3.Leading(bits.DefaultLimits))
 			if !errors.Is(err, c.cause) || errors.Is(err, waxerr.ErrInvalidData) != c.invalid {
 				t.Errorf("detection: err = %v, want %v, invalid data %v", err, c.cause, c.invalid)
 			}
@@ -87,10 +88,10 @@ func TestDetectionReadFailures(t *testing.T) {
 	}
 	// A failed read is the window's failure even where reading the bytes again would succeed.
 	once := &testfile.Faulty{Src: wl.BytesSource(behind), Fails: testfile.Nth(1, testfile.Covering(int64(len(tag)+100)))}
-	if _, _, err := core.DetectLeading(once, id3.TagSize); !errors.Is(err, syscall.EIO) {
+	if _, _, _, err := core.DetectLeading(once, id3.Leading(bits.DefaultLimits)); !errors.Is(err, syscall.EIO) {
 		t.Errorf("a device error once in the window after a leading tag: err = %v, want it", err)
 	}
-	if c, ok, err := core.DetectLeading(core.BytesSource([]byte("matches no format at all")), id3.TagSize); ok || err != nil {
+	if c, _, ok, err := core.DetectLeading(core.BytesSource([]byte("matches no format at all")), id3.Leading(bits.DefaultLimits)); ok || err != nil {
 		t.Errorf("an unrecognized file: %v, %v, %v; want no codec and no error", c, ok, err)
 	}
 }
@@ -153,7 +154,8 @@ func TestSkipsLeadingID3Set(t *testing.T) {
 // sniffer, the nearest stream that a codec skipping leading ID3 confirms within the resync window
 // wins, else the file stays MP3; a format that does not skip leading ID3 stays unsupported behind
 // one. A candidate confirms only by its second frame, or by the check after its marker, inside the
-// window.
+// window. A tag whose size is not believed ends where its frames do when a stream is confirmed
+// there or found behind them, and is its header otherwise.
 func TestDetectsPastLeadingTagsAndGaps(t *testing.T) {
 	lead := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"))
 	tags := func(n int) []byte { return bytes.Repeat(lead, n) }
@@ -177,7 +179,15 @@ func TestDetectsPastLeadingTagsAndGaps(t *testing.T) {
 		{"one tag too many", slices.Concat(tags(core.MaxLeadingTags+1), flac), core.FormatMP3},
 		{"a second tag past the resync window", slices.Concat(lead, big, flac), core.FormatFLAC},
 		{"a second tag past the resync window, then a gap", slices.Concat(lead, big, gap, flac), core.FormatFLAC},
-		{"a second tag running past the end", slices.Concat(lead, past, flac), core.FormatMP3},
+		{"a second tag running past the end", slices.Concat(lead, past, flac), core.FormatFLAC},
+		{"a tag running past the end, then a gap", slices.Concat(past, gap, flac), core.FormatFLAC},
+		{"a tag running past the end over the resync window", slices.Concat(declaring(big, 1<<20), flac), core.FormatFLAC},
+		{"a tag running past the end, nothing confirmed behind it", slices.Concat(past, []byte("plain text, not audio")), core.FormatMP3},
+		{"a tag overstating inside the file", slices.Concat(declaring(lead, 100), flac), core.FormatFLAC},
+		// The tag's resolution finds the ADTS stream behind the lone MPEG header where its frames
+		// end, which confirms nothing, and detection takes the stream the resolution found.
+		{"a tag running past the end, then a lone MPEG header", slices.Concat(past, []byte{0xFF, 0xFB, 0x90, 0x00}, adts), core.FormatAAC},
+		{"a tag running past the end, bytes, then ADTS", slices.Concat(past, gap, adts), core.FormatAAC},
 		{"two tags then Ogg", slices.Concat(tags(2), readFixture(t, sampleOgg)), core.FormatOggVorbis},
 		{"two tags then MP4", slices.Concat(tags(2), readFixture(t, sampleMP4)), core.FormatUnknown},
 

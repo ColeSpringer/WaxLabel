@@ -1,6 +1,7 @@
 package mp4
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/binary"
@@ -136,25 +137,30 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if err := collectOffsetTables(ctx, src, moov, d, limit); err != nil {
 		return nil, err
 	}
-	// Bytes behind the last whole atom that a table names cannot move unpatched, so a new atom
-	// goes after them. Where a size field that forms no atom stopped the walk there, they are
-	// media the walk never reached, not a tail.
-	if d.appendAt < size && tablesReach(d.appendAt, d.offTables, d.auxTables) {
-		if size-last.end() >= 8 {
-			return nil, fmt.Errorf("%w: the bytes at %d form no atom, and the chunk offsets point behind them",
-				waxerr.ErrInvalidData, last.end())
-		}
-		d.appendAt = size
+	// Bytes behind the last whole atom that a table names, where a size field that forms no atom
+	// stopped the walk, are media the walk never reached, not a tail.
+	stray := size-last.end() >= 8
+	if stray && tablesReach(last.end(), func(t offsetTable) bool { return !t.external }, d.offTables, d.auxTables) {
+		return nil, strayChunks(last.end())
 	}
 	d.hasIloc = hasIlocBox(top, moov)
 	tracks, err := readTracks(src, moov, limit)
 	if err != nil {
 		return nil, err
 	}
+	// The chapter track counts as this file whatever its dref says, so its tables answer to the rule
+	// above too, once the track is known.
+	if stray && tracks.text >= 0 {
+		chap := tracks.traks[tracks.text]
+		within := func(t offsetTable) bool { return t.external && t.offset >= chap.offset && t.offset < chap.end() }
+		if tablesReach(last.end(), within, d.offTables, d.auxTables) {
+			return nil, strayChunks(last.end())
+		}
+	}
 	if err := parseProperties(src, moov, tracks, d, limit); err != nil {
 		return nil, err
 	}
-	audioBytes, err := readSoundChunks(src, moov, tracks, d, limit)
+	audioBytes, counted, err := readSoundChunks(src, moov, tracks, d, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +294,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	setEssence(d, media)
 	// Average bitrate from the track's sample bytes and its duration. Without readable sample
 	// tables the essence is all there is to count.
-	if !d.sampleExtent {
+	if !counted {
 		for _, r := range media.EssenceRanges() {
 			audioBytes += r[1] - r[0]
 		}
@@ -326,18 +332,19 @@ func duplicateWarnings(d *doc) []core.Warning {
 		ws = core.Warn(ws, core.WarnDuplicateTagBlock,
 			"more than one chpl atom; the first holding chapters, else the first, is authoritative and a chapter edit drops the rest")
 	}
-	var names []string
+	var labels, names []string
 	var keys []tag.Key
 	for _, u := range d.udtaTexts {
 		if len(u.dups) > 0 {
-			names = append(names, itemLabel(u.name))
+			labels = append(labels, itemLabel(u.name))
+			names = append(names, string(u.name[:]))
 			keys = append(keys, u.key)
 		}
 	}
 	if len(names) > 0 {
-		ws = core.WarnKeyed(ws, core.WarnDuplicateTagBlock, fmt.Sprintf(
+		ws = core.WarnNamed(ws, core.WarnDuplicateTagBlock, fmt.Sprintf(
 			"more than one moov.udta text atom named %s; the first holding a value, else the first, is authoritative and an edit of it drops the rest",
-			strings.Join(names, ", ")), keys...)
+			strings.Join(labels, ", ")), names, keys...)
 	}
 	return ws
 }
@@ -354,14 +361,16 @@ func nodesNamed(list []node, name string) []node {
 	return out
 }
 
-// sampleTables returns every sample table in moov, resolved along the spec path moov >
-// trak > mdia > minf > stbl rather than by a name search.
-func sampleTables(moov node) []node {
-	var out []node
+// sampleTables returns every sample table in moov with the minf it lies in, resolved along the
+// spec path moov > trak > mdia > minf > stbl rather than by a name search.
+func sampleTables(moov node) [][2]node {
+	var out [][2]node
 	for _, trak := range nodesNamed(moov.children, "trak") {
 		for _, mdia := range nodesNamed(trak.children, "mdia") {
 			for _, minf := range nodesNamed(mdia.children, "minf") {
-				out = append(out, nodesNamed(minf.children, "stbl")...)
+				for _, stbl := range nodesNamed(minf.children, "stbl") {
+					out = append(out, [2]node{minf, stbl})
+				}
 			}
 		}
 	}
@@ -370,9 +379,12 @@ func sampleTables(moov node) []node {
 
 // collectOffsetTables parses the offset tables in moov into the doc, so the writer can
 // shift them on a metadata resize without re-reading the source: stco/co64 chunk offsets
-// into d.offTables and saio sample-auxiliary offsets into d.auxTables.
+// into d.offTables and saio sample-auxiliary offsets into d.auxTables, each marked external
+// where its track's samples lie in another file.
 func collectOffsetTables(ctx context.Context, src core.ReaderAtSized, moov node, d *doc, limit int64) error {
-	for _, stbl := range sampleTables(moov) {
+	for _, in := range sampleTables(moov) {
+		minf, stbl := in[0], in[1]
+		external := dataElsewhere(src, minf, stbl, limit)
 		for _, a := range stbl.children {
 			switch a.id() {
 			case "stco", "co64", "saio":
@@ -387,6 +399,7 @@ func collectOffsetTables(ctx context.Context, src core.ReaderAtSized, moov node,
 				}
 				return err
 			}
+			t.external = external
 			if a.id() == "saio" {
 				d.auxTables = append(d.auxTables, t)
 				continue
@@ -398,6 +411,106 @@ func collectOffsetTables(ctx context.Context, src core.ReaderAtSized, moov node,
 		return err
 	}
 	return nil
+}
+
+// dataElsewhere reports whether a track's samples lie in another file: every sample description of
+// its stsd names an entry of its dref that references one, as refersElsewhere has it. A dref or stsd
+// that is missing, cannot be read or does not hold what it declares says this file, as does a
+// description naming an entry the dref lacks.
+func dataElsewhere(src core.ReaderAtSized, minf, stbl node, limit int64) bool {
+	dinf, ok := minf.find("dinf")
+	if !ok {
+		return false
+	}
+	self, ok := dataRefs(src, dinf, limit)
+	if !ok || !slices.Contains(self, false) {
+		return false
+	}
+	stsd, ok := stbl.find("stsd")
+	if !ok {
+		return false
+	}
+	b, err := readPayloadWhole(src, stsd, maxMetaChunk, limit)
+	if err != nil || len(b) < 8 {
+		return false
+	}
+	n, entries := binary.BigEndian.Uint32(b[4:8]), b[8:]
+	if n == 0 {
+		return false
+	}
+	for range n {
+		if len(entries) < 16 {
+			return false
+		}
+		size := int64(binary.BigEndian.Uint32(entries[0:4]))
+		ref := int(binary.BigEndian.Uint16(entries[14:16]))
+		if size < 16 || size > int64(len(entries)) || ref == 0 || ref > len(self) || self[ref-1] {
+			return false
+		}
+		entries = entries[size:]
+	}
+	return true
+}
+
+// dataRefs reads the dref of a dinf: for each entry, whether it is this file, as every entry but a
+// whole reference to another file is. ok is false for a dinf with no dref, or one whose entries are
+// not the ones it declares.
+func dataRefs(src core.ReaderAtSized, dinf node, limit int64) (self []bool, ok bool) {
+	b, err := readPayloadWhole(src, dinf, maxMetaChunk, limit)
+	if err != nil {
+		return nil, false
+	}
+	for len(b) >= 8 && string(b[4:8]) != "dref" {
+		size := int64(binary.BigEndian.Uint32(b[0:4]))
+		if size < 8 || size > int64(len(b)) {
+			return nil, false
+		}
+		b = b[size:]
+	}
+	if len(b) < 16 {
+		return nil, false
+	}
+	size := int64(binary.BigEndian.Uint32(b[0:4]))
+	if size < 16 || size > int64(len(b)) {
+		return nil, false
+	}
+	n, entries := int64(binary.BigEndian.Uint32(b[12:16])), b[16:size]
+	if n == 0 || n > int64(len(entries))/12 {
+		return nil, false
+	}
+	for range n {
+		if len(entries) < 12 {
+			return nil, false
+		}
+		size := int64(binary.BigEndian.Uint32(entries[0:4]))
+		if size < 12 || size > int64(len(entries)) {
+			return nil, false
+		}
+		self = append(self, !refersElsewhere(string(entries[4:8]), entries[11], entries[12:size]))
+		entries = entries[size:]
+	}
+	if len(entries) > 0 {
+		return nil, false
+	}
+	return self, true
+}
+
+// refersElsewhere reports whether a dref entry of a kind, flags and data is a whole reference to
+// another file: a url or urn without the self-contained flag whose strings, the first not empty, each
+// end inside the entry, or an alis without the flag that holds its alias.
+func refersElsewhere(kind string, flags byte, data []byte) bool {
+	if flags&1 != 0 {
+		return false
+	}
+	switch kind {
+	case "url ", "urn ":
+		// A url's first string is its location; a urn's is its name, which is the reference, its
+		// location being optional.
+		return bytes.IndexByte(data, 0) > 0 && data[len(data)-1] == 0
+	case "alis":
+		return len(data) > 0
+	}
+	return false
 }
 
 // hasIlocBox reports whether a meta box carries an iloc item-location box. Only the three
@@ -706,42 +819,81 @@ func sampleTableOf(trak node) (node, bool) {
 
 // readSoundChunks sets the audio essence from the sample tables of moov's sound tracks: the bytes
 // of each chunk, as the sizes of its samples sum. It returns the summed sample size of the first
-// sound track, which the bitrate is of. A table that cannot be read, or tables that place nothing
-// in the file, leave the essence to the mdats.
-func readSoundChunks(src core.ReaderAtSized, moov node, tr movieTracks, d *doc, limit int64) (int64, error) {
+// sound track, which the bitrate is of, and whether it counted one: the essence's bytes count where
+// it did not. A table that cannot be read, or tables that place nothing in the file, leave the
+// essence to the mdats. A track whose samples lie in another file places none of its chunks here and
+// needs none placed; the first sound track's sizes count all the same. It keeps the chunk lengths a
+// write checks as well: past what the essence needs, the tables are read for those alone, and a read
+// that fails there fails nothing but leaves the lengths it does not reach unknown.
+func readSoundChunks(src core.ReaderAtSized, moov node, tr movieTracks, d *doc, limit int64) (int64, bool, error) {
 	var ranges [][2]int64
 	var first int64
+	// The first sound track's samples lie in another file, and its tables were read through.
+	audioElsewhere, read := false, false
+	placed := true
 	for i, trak := range tr.traks {
 		if tr.handlers[i] != "soun" || !ownTrak(moov, trak) {
 			continue
 		}
 		stbl, ok := sampleTableOf(trak)
 		if !ok {
-			return 0, nil
+			placed = false
+			continue
 		}
-		chunks, total, ok, err := trackChunks(src, stbl, d, limit)
-		if err != nil || !ok {
-			return 0, err
+		at, ok := d.chunkTableAt(stbl)
+		if !ok {
+			placed = false
+			continue
 		}
-		if i == tr.audio {
+		table := &d.offTables[at]
+		table.sound = true
+		if sampleSized(stbl) {
+			table.lengths = slices.Repeat([]int64{unknownLength}, len(table.entries))
+		}
+		if table.external {
+			if i == tr.audio {
+				_, first, _, _ = trackChunks(src, stbl, d, table, limit, false)
+				audioElsewhere, read = true, table.lengths != nil && !slices.Contains(table.lengths, unknownLength)
+			}
+			continue
+		}
+		chunks, total, ok, err := trackChunks(src, stbl, d, table, limit, placed)
+		if err != nil {
+			return 0, false, err
+		}
+		if placed = placed && ok; placed && i == tr.audio {
 			first = total
 		}
 		ranges = append(ranges, chunks...)
 	}
-	if ranges = mergeRanges(ranges); len(ranges) == 0 {
-		return 0, nil
+	if ranges = mergeRanges(ranges); placed && len(ranges) > 0 {
+		d.soundChunks, d.sampleExtent = ranges, true
 	}
-	d.soundChunks, d.sampleExtent = ranges, true
-	return first, nil
+	if audioElsewhere && read || !audioElsewhere && d.sampleExtent {
+		return first, true, nil
+	}
+	return 0, false, nil
 }
 
-// trackChunks returns the byte range of each chunk of a track, cut to the file, and the summed size
-// of its samples. ok is false when a table is missing or does not hold what it declares.
-func trackChunks(src core.ReaderAtSized, stbl node, d *doc, limit int64) (ranges [][2]int64, total int64, ok bool, err error) {
-	table, found := d.chunkTable(stbl)
-	if !found {
-		return nil, 0, false, nil
-	}
+// sampleSized reports whether a sample table has the stsc and stsz that give its chunks bytes.
+func sampleSized(stbl node) bool {
+	_, runs := stbl.find("stsc")
+	_, sizes := stbl.find("stsz")
+	return runs && sizes
+}
+
+// trackChunks reads a sound track's sample tables, setting each chunk's length on table, and
+// returns the total its samples size. While placing, it returns the bytes each chunk holds in the
+// mdat it starts in as well; ok is false where the tables do not place the track's audio in the file.
+// Past that point, a chunk that starts in no mdat, or from the start when placing is false, it reads
+// for the lengths alone: a read that fails then fails nothing, and the lengths it does not reach stay
+// unknown.
+func trackChunks(src core.ReaderAtSized, stbl node, d *doc, table *offsetTable, limit int64, placing bool) (ranges [][2]int64, total int64, ok bool, err error) {
+	defer func() {
+		if !placing {
+			ranges, ok, err = nil, false, nil
+		}
+	}()
 	runs, ok, err := openChunkRuns(src, stbl, limit)
 	if err != nil || !ok {
 		return nil, 0, false, err
@@ -769,7 +921,7 @@ func trackChunks(src core.ReaderAtSized, stbl node, d *doc, limit int64) (ranges
 	}
 	size := src.Size()
 	next := int64(0) // the first sample of the chunk
-	for c := range table.entries {
+	for c, e := range table.entries {
 		n, ok, err := runs.samples(c + 1)
 		if err != nil || !ok {
 			return nil, 0, false, err
@@ -789,14 +941,16 @@ func trackChunks(src core.ReaderAtSized, stbl node, d *doc, limit int64) (ranges
 		if total += length; total < 0 {
 			total = math.MaxInt64
 		}
-		if e := table.entries[c]; e < uint64(size) && length > 0 {
+		table.lengths[c] = length
+		if placing && e < uint64(size) && length > 0 {
 			// A chunk lies in an mdat and ends with it, whatever its sizes say: past it are
 			// bytes a write may move or change. One that starts in none places no audio this
 			// can vouch for.
 			start := int64(e)
 			i := mdatAt(d.mdats, start)
 			if i < 0 {
-				return nil, 0, false, nil
+				placing = false
+				continue
 			}
 			ranges = append(ranges, [2]int64{start, start + min(length, d.mdats[i][0]+d.mdats[i][1]-start)})
 		}
@@ -1284,9 +1438,11 @@ func setEssence(d *doc, media *core.Media) {
 
 // essenceMdats returns the mdat ranges that hold media essence, as [start, end): each mdat from
 // the first chunk a media table places in it. When the tables place none anywhere, as damaged ones
-// do, every mdat counts whole but those chapter samples fill.
+// do, every mdat counts whole but those chapter samples fill; when every media table is of a track
+// whose samples lie in another file, none counts, as the file holds no media of its own.
 func essenceMdats(d *doc) [][2]int64 {
-	first := chunkStarts(d.mdats, nonChapterTables(d))
+	tables := nonChapterTables(d)
+	first := chunkStarts(d.mdats, tables)
 	var out, whole [][2]int64
 	for i, m := range d.mdats {
 		end := m[0] + m[1]
@@ -1296,6 +1452,11 @@ func essenceMdats(d *doc) [][2]int64 {
 		if !d.chapterMdat(m[0]) {
 			whole = append(whole, [2]int64{m[0], end})
 		}
+	}
+	if len(out) == 0 && len(tables) == 0 && slices.ContainsFunc(d.offTables, func(t offsetTable) bool {
+		return t.external && !withinChapTrak(d, t) && len(t.entries) > 0
+	}) {
+		return nil
 	}
 	if len(out) == 0 {
 		return whole
@@ -1325,6 +1486,14 @@ func chunkStarts(mdats [][2]int64, tables []offsetTable) []int64 {
 	return first
 }
 
+// strayChunks is the refusal of a file whose chunk offsets point behind the bytes at off, which form
+// no atom. A table of a track whose samples lie in another file places none there, unless the track is
+// the chapter track, which counts as this file's.
+func strayChunks(off int64) error {
+	return fmt.Errorf("%w: the bytes at %d form no atom, and the chunk offsets point behind them",
+		waxerr.ErrInvalidData, off)
+}
+
 // mdatAt returns the index of the mdat payload (offset, length; in file order) holding off, or -1.
 func mdatAt(mdats [][2]int64, off int64) int {
 	i := sort.Search(len(mdats), func(i int) bool { return mdats[i][0]+mdats[i][1] > off })
@@ -1334,11 +1503,11 @@ func mdatAt(mdats [][2]int64, off int64) int {
 	return -1
 }
 
-// tablesReach reports whether any table places a chunk at or past off.
-func tablesReach(off int64, groups ...[]offsetTable) bool {
+// tablesReach reports whether a table that counts places a chunk at or past off.
+func tablesReach(off int64, counts func(offsetTable) bool, groups ...[]offsetTable) bool {
 	for _, g := range groups {
 		for _, t := range g {
-			if slices.ContainsFunc(t.entries, func(e uint64) bool { return e >= uint64(off) }) {
+			if counts(t) && slices.ContainsFunc(t.entries, func(e uint64) bool { return e >= uint64(off) }) {
 				return true
 			}
 		}
@@ -1347,11 +1516,12 @@ func tablesReach(off int64, groups ...[]offsetTable) bool {
 }
 
 // nonChapterTables returns non-empty offset tables outside the chapter text track being
-// rewritten. Their chunks mark an mdat as media essence rather than chapter samples.
+// rewritten, but those of a track whose samples lie in another file. Their chunks mark an mdat as
+// media essence rather than chapter samples.
 func nonChapterTables(d *doc) []offsetTable {
 	var out []offsetTable
 	for _, t := range d.offTables {
-		if !withinChapTrak(d, t) && len(t.entries) > 0 {
+		if !withinChapTrak(d, t) && !t.external && len(t.entries) > 0 {
 			out = append(out, t)
 		}
 	}

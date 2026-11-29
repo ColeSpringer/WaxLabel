@@ -3,10 +3,12 @@ package waxlabel_test
 import (
 	"context"
 	"errors"
+	"strconv"
 	"testing"
 
 	wl "github.com/colespringer/waxlabel"
 	"github.com/colespringer/waxlabel/internal/testfile"
+	"github.com/colespringer/waxlabel/tag"
 	"github.com/colespringer/waxlabel/waxerr"
 )
 
@@ -169,5 +171,20 @@ func TestMatroskaManyClustersParseUncapped(t *testing.T) {
 
 	if _, err := wl.Parse(context.Background(), wl.BytesSource(data)); err != nil {
 		t.Fatalf("Parse of %d-cluster Matroska: %v (the element cap must not apply to clusters)", n, err)
+	}
+}
+
+// An edit that asks for more ID3v2 frames than a reader takes is a write the format's limit
+// refuses, in each format that writes an ID3v2 tag: content too large, not the declared-size
+// refusal of a parse, which reads as a damaged file.
+func TestID3WritersRefuseFramesOverTheCapAsContent(t *testing.T) {
+	for _, path := range []string{notagsMP3, notagsAAC, notagsWAV, notagsAIFF} {
+		ed := mustParseFile(t, path).Edit()
+		for i := range overCap {
+			ed.Set(tag.Key("K"+strconv.Itoa(i)), "v")
+		}
+		if _, err := ed.Prepare(); !errors.Is(err, waxerr.ErrContentTooLarge) || errors.Is(err, waxerr.ErrSizeTooLarge) {
+			t.Errorf("%s: err = %v, want content too large", path, err)
+		}
 	}
 }

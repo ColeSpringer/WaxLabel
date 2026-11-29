@@ -19,13 +19,15 @@ var (
 	// ErrUnsupportedTag means a tag exists that this version cannot model.
 	ErrUnsupportedTag = errors.New("unsupported tag")
 	// ErrPictureTooLarge means write content exceeded a configured or
-	// format-imposed size limit (FLAC PICTURE, MP4 covr, ID3 APIC, or a whole
-	// Ogg comment header that holds base64 cover art). The input file is
-	// well-formed; only the write is refused. Distinct from ErrInvalidData.
+	// format-imposed size limit (FLAC PICTURE, MP4 covr, ID3 APIC, an APEv2 cover
+	// item no tag holds, or a whole Ogg comment header that holds base64 cover
+	// art). The input file is well-formed; only the write is refused. Distinct
+	// from ErrInvalidData.
 	ErrPictureTooLarge = errors.New("picture too large")
-	// ErrContentTooLarge means a write would exceed a format's structural limit for
-	// non-picture content (a comment count or block size, an APEv2 tag, an MP4 item).
-	// Writer-only: a parser reports an oversized declared length as ErrSizeTooLarge.
+	// ErrContentTooLarge means a write would exceed a configured or format-imposed limit
+	// for non-picture content (a comment count or block size, an APEv2 tag, an MP4 item,
+	// a WAV, AIFF or MP4 file past what its 32-bit sizes and offsets reach). Writer-only:
+	// a parser reports an oversized declared length as ErrSizeTooLarge.
 	ErrContentTooLarge = errors.New("content too large")
 	// ErrSizeTooLarge means a declared length would exceed the bounded
 	// allocation limit for untrusted input.

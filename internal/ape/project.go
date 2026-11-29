@@ -48,7 +48,7 @@ func Project(t *Tag) Projection {
 				p, err := DecodeCover(it.Key, it.Data)
 				if err != nil {
 					// Warn and skip; item stays in native list for verbatim re-emit.
-					warnings = core.Warn(warnings, core.WarnInvalidPicture, err.Error())
+					warnings = core.WarnNamed(warnings, core.WarnInvalidPicture, err.Error(), []string{it.Key})
 					continue
 				}
 				pics = append(pics, p)
@@ -75,6 +75,13 @@ func Project(t *Tag) Projection {
 	}
 }
 
+// ItemWarnings is what reading t's items raises beside [Project]'s covers: values that are not
+// UTF-8, names no key takes, and names the specification does not allow. A store raises them, and
+// so does a tag that is legacy, as the store of it would.
+func ItemWarnings(t *Tag) []core.Warning {
+	return slices.Concat(InvalidUTF8Warnings(t), InvalidKeyWarnings(t), ItemNameWarnings(t))
+}
+
 // InvalidKeyWarnings: text items whose name is unprojectable (APE printable ASCII
 // vs canonical max 0x7D). Mirrors [Project]'s drop set. Binary/cover skipped;
 // reserved names still project on read.
@@ -95,19 +102,18 @@ func InvalidKeyWarnings(t *Tag) []core.Warning {
 	return ws
 }
 
-// ItemNameWarnings reports, in one warning, the items of t whose names the specification does not
-// allow ([InvalidItemName]), keyed by the tags that read them. A text item [InvalidKeyWarnings]
-// reports is left to it. An edit that leaves such an item alone keeps it as it is; an edit of its
-// key writes a name inside the specification where the file or the key has one, and is refused
-// where neither has; a cover item goes with its picture.
+// ItemNameWarnings reports, in one warning naming them all, the items of t whose names the
+// specification does not allow ([InvalidItemName]), keyed by the tags that read them. A text item
+// [InvalidKeyWarnings] reports is left to it. An edit that leaves such an item alone keeps it as it
+// is; an edit of its key writes a name inside the specification where the file or the key has one,
+// and is refused where neither has; a cover item goes with its picture.
 func ItemNameWarnings(t *Tag) []core.Warning {
 	if t == nil {
 		return nil
 	}
-	var first string
+	var names []string
 	var keys []tag.Key
 	listed := map[tag.Key]bool{}
-	n := 0
 	for _, it := range t.Items {
 		if _, bad := InvalidItemName(it.Key); !bad {
 			continue
@@ -121,21 +127,20 @@ func ItemNameWarnings(t *Tag) []core.Warning {
 			listed[key] = true
 			keys = append(keys, key)
 		}
-		if n++; n == 1 {
-			first = it.Key
-		}
+		names = append(names, it.Key)
 	}
-	if n == 0 {
+	if len(names) == 0 {
 		return nil
 	}
-	msg := `APE item name "` + core.WarnSnippet(first) + `" is not the 2 to 255 characters of printable ASCII the specification allows; preserved`
-	if n > 1 {
-		msg += fmt.Sprintf(" (and %d more)", n-1)
+	msg := `APE item name "` + core.WarnSnippet(names[0]) + `" is not the 2 to 255 characters of printable ASCII the specification allows; preserved`
+	if len(names) > 1 {
+		msg += fmt.Sprintf(" (and %d more)", len(names)-1)
 	}
-	return core.WarnKeyed(nil, core.WarnMalformedTagEntry, msg, keys...)
+	return core.WarnNamed(nil, core.WarnMalformedTagEntry, msg, names, keys...)
 }
 
-// InvalidUTF8Warnings: non-UTF-8 text (read as Latin-1; worth reporting).
+// InvalidUTF8Warnings: non-UTF-8 text (read as Latin-1; worth reporting), keyed by the field the
+// item reads as where it reads as one.
 func InvalidUTF8Warnings(t *Tag) []core.Warning {
 	if t == nil {
 		return nil
@@ -145,8 +150,12 @@ func InvalidUTF8Warnings(t *Tag) []core.Warning {
 		if it.NonText() || utf8.Valid(it.Data) {
 			continue
 		}
-		ws = core.Warn(ws, core.WarnInvalidText,
-			fmt.Sprintf("APE item %q is not valid UTF-8; read as Latin-1", it.Key))
+		var keys []tag.Key
+		if key, ok := mapping.CanonicalAPE(it.Key); ok {
+			keys = append(keys, key)
+		}
+		ws = core.WarnNamed(ws, core.WarnInvalidText,
+			`APE item "`+core.WarnSnippet(it.Key)+`" is not valid UTF-8; read as Latin-1`, []string{it.Key}, keys...)
 	}
 	return ws
 }

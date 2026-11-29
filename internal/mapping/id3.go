@@ -6,10 +6,11 @@ import (
 	"github.com/colespringer/waxlabel/tag"
 )
 
-// ID3v2 <-> canonical mapping. Simple text frames and TXXX descriptions here; TCON, TRCK/TPOS,
-// dates, UFID, COMM/USLT handled in internal/id3. Frame ids are v2.3/v2.4 four-char form.
+// ID3v2 <-> canonical mapping: the keys of text frames, of the frames internal/id3 decodes by a
+// rule of their own, of TXXX descriptions, involved-people functions and UFID owners. Frame ids
+// are v2.3/v2.4 four-char form.
 
-// id3TextFrames maps text frame ids to canonical keys. Unlisted frames pass through as custom keys.
+// id3TextFrames maps text frame ids to canonical keys. Unlisted T frames pass through as custom keys.
 var id3TextFrames = map[string]tag.Key{
 	"TIT2": tag.Title,
 	"TPE1": tag.Artist,
@@ -35,12 +36,36 @@ var id3TextFrames = map[string]tag.Key{
 	"TSOC": tag.ComposerSort,
 	"TCMP": tag.Compilation,
 	"TBPM": tag.BPM,
-	// MVNM is not T-prefixed; id3 read handles it separately.
+	// Apple's movement name: a text frame, though not T-prefixed.
 	"MVNM": tag.MovementName,
 }
 
 // id3KeyFrames is the inverse of id3TextFrames, built at init.
 var id3KeyFrames = map[tag.Key]string{}
+
+// id3RuleFrames maps the frames internal/id3 decodes by a rule of their own to the keys they read
+// as: a number with its total, a genre list, a comment or lyrics, a date. TDAT and TIME are parts
+// of the date TYER holds.
+var id3RuleFrames = map[string][]tag.Key{
+	"TRCK": {tag.TrackNumber, tag.TrackTotal},
+	"TPOS": {tag.DiscNumber, tag.DiscTotal},
+	"MVIN": {tag.Movement, tag.MovementTotal},
+	"TCON": {tag.Genre},
+	"COMM": {tag.Comment},
+	"USLT": {tag.Lyrics},
+	"TYER": {tag.RecordingDate},
+	"TDAT": {tag.RecordingDate},
+	"TIME": {tag.RecordingDate},
+	"TDRC": {tag.RecordingDate},
+	"TDRL": {tag.ReleaseDate},
+	"TORY": {tag.OriginalDate},
+	"TDOR": {tag.OriginalDate},
+}
+
+// id3UFIDOwners maps a UFID owner to the key the frame's identifier reads as.
+var id3UFIDOwners = map[string]tag.Key{
+	"http://musicbrainz.org": tag.MBRecordingID,
+}
 
 // txxxAliases maps uppercased TXXX descriptions to canonical keys: the spellings [tag.AliasKey]
 // lacks, which ID3TXXXKey consults next.
@@ -133,6 +158,19 @@ func ID3FrameKey(id string) (tag.Key, bool) {
 func ID3KeyFrame(key tag.Key) (string, bool) {
 	id, ok := id3KeyFrames[key]
 	return id, ok
+}
+
+// ID3RuleFrameKeys returns the keys a frame decoded by a rule of its own reads as. Shared slice; do
+// not mutate.
+func ID3RuleFrameKeys(id string) ([]tag.Key, bool) {
+	keys, ok := id3RuleFrames[id]
+	return keys, ok
+}
+
+// ID3UFIDKey returns the key a UFID frame of owner holds the identifier of.
+func ID3UFIDKey(owner string) (tag.Key, bool) {
+	k, ok := id3UFIDOwners[owner]
+	return k, ok
 }
 
 // ID3TXXXKey maps a TXXX description to its canonical key via txxxAliases, tag.AliasKey, then

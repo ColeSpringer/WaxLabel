@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"reflect"
@@ -453,6 +454,27 @@ func mp3LAMEStream(frames, delay, padding int) []byte {
 	return s
 }
 
+// mp3InfoStream is n MPEG-1 Layer III frames at 44.1 kHz, of 128 kbps (417 bytes) or 192 (626), behind
+// an Info frame of that bitrate, as LAME writes one for a constant bitrate: it counts the n frames
+// and the stream's bytes, its own frame's among them, and states the encoder's delay and padding.
+func mp3InfoStream(n, kbps, delay, padding int) []byte {
+	size, rate := 417, byte(0x90)
+	if kbps == 192 {
+		size, rate = 626, 0xB0
+	}
+	frame := make([]byte, size)
+	frame[0], frame[1], frame[2] = 0xFF, 0xFB, rate
+	head := slices.Clone(frame)
+	copy(head[36:], "Info") // after the 32-byte MPEG-1-stereo side information
+	head[43] = 3            // flags: frame count and byte count present
+	binary.BigEndian.PutUint32(head[44:], uint32(n))
+	binary.BigEndian.PutUint32(head[48:], uint32((n+1)*size))
+	copy(head[52:], "LAME3.100")
+	v := delay<<12 | padding
+	head[73], head[74], head[75] = byte(v>>16), byte(v>>8), byte(v) // 21 bytes into the extension
+	return slices.Concat(head, bytes.Repeat(frame, n))
+}
+
 // mp3MixedStream is n MPEG-1 Layer III frames at 44.1 kHz, alternately 128 kbps (417 bytes) and
 // 192 kbps (626 bytes), with no VBR header: nothing but the frames says how long it plays.
 func mp3MixedStream(n int) []byte {
@@ -509,15 +531,26 @@ func TestMP3HeaderWithoutAFrameCountIsWalkedAndTrimmed(t *testing.T) {
 		f[0], f[1], f[2] = 0xFF, 0xFB, 0xB0
 		audio = append(audio, f...)
 	}
-	tr := mustParseBytes(t, slices.Concat(head, audio)).Properties().First()
-	if want := uint64(frames*1152 - 576 - 1080); tr.TotalSamples != want {
+	want := uint64(frames*1152 - 576 - 1080)
+	if tr := mustParseBytes(t, slices.Concat(head, audio)).Properties().First(); tr.TotalSamples != want {
 		t.Errorf("TotalSamples %d, want %d: %d frames less the delay and padding", tr.TotalSamples, want, frames)
+	}
+	// Frames of the header's own bitrate are counted too: an estimate would count its frame and trim
+	// nothing.
+	if tr := mustParseBytes(t, slices.Concat(head, mp3Frames(frames))).Properties().First(); tr.TotalSamples != want {
+		t.Errorf("frames of the header's bitrate: TotalSamples %d, want %d", tr.TotalSamples, want)
+	}
+	// With no whole frame behind it the header's stream has no length: its own frame is not estimated
+	// as one.
+	if tr := mustParseBytes(t, slices.Concat(head, mp3Frames(1)[:200])).Properties().First(); tr.TotalSamples != 0 || tr.Duration != 0 {
+		t.Errorf("a cut frame alone behind the header: %d samples, %v; want no length", tr.TotalSamples, tr.Duration)
 	}
 }
 
 // A stream of mixed bitrates with no VBR header reports the length and average bitrate of the frames
 // it holds, past the first 64 KiB and whatever tags surround it, where one bitrate's estimate would
-// be far off. A stream of one bitrate is not walked: its bytes say the same.
+// be far off, and so does one whose first 64 KiB hold one bitrate, as the frames before the tags
+// show the others. A stream of one bitrate is not walked: its bytes say the same.
 func TestMP3HeaderlessVBRReportsItsWalkedLength(t *testing.T) {
 	const frames = 400 // 208 KiB
 	stream := mp3MixedStream(frames)
@@ -536,9 +569,37 @@ func TestMP3HeaderlessVBRReportsItsWalkedLength(t *testing.T) {
 			t.Errorf("%s: bitrate %d, want the average %d", name, tr.Bitrate, avg)
 		}
 	}
+	late := slices.Concat(mp3Frames(frames/2), mp3MixedStream(frames/2))
+	if tr, avg := mustParseBytes(t, late).Properties().First(), int(float64(len(late))*8/wantDur.Seconds()); tr.TotalSamples != frames*1152 || tr.Bitrate != avg {
+		t.Errorf("one bitrate for the first 64 KiB: TotalSamples %d, bitrate %d; want %d and %d", tr.TotalSamples, tr.Bitrate, frames*1152, avg)
+	}
 	src := &countingSource{ReaderAtSized: wl.BytesSource(mp3Frames(10000))}
 	if _, err := wl.Parse(context.Background(), src); err != nil || src.reads > 16 {
 		t.Errorf("a stream of one bitrate: %d reads (err %v), want a handful, not a walk", src.reads, err)
+	}
+}
+
+// A stream whose first header is free-format, its frame length unstated, and whose frames after it
+// state a bitrate gives no bitrate to estimate by: those frames, each of another bitrate than the
+// first, are walked and counted, at the bitrate they share, and the free-format one is none of them. A stream free-format
+// throughout holds no frame of a stated length, so it still reads no length and is not walked.
+func TestMP3FramesBehindAFreeFormatHeaderAreWalked(t *testing.T) {
+	free := slices.Concat([]byte{0xFF, 0xFB, 0x00, 0x00}, make([]byte, 400)) // bitrate index 0
+	n := 300
+	samples := uint64(n * 1152)
+	want := time.Duration(float64(samples) / 44100 * float64(time.Second))
+	if tr := mustParseBytes(t, slices.Concat(free, mp3Frames(n))).Properties().First(); tr.TotalSamples != samples || tr.Duration != want ||
+		tr.Bitrate != 128000 {
+		t.Errorf("free-format, then frames: %d samples, %v, bitrate %d; want %d, %v, the frames' 128000", tr.TotalSamples, tr.Duration, tr.Bitrate, samples, want)
+	}
+	src := &byteCounter{ReaderAtSized: wl.BytesSource(bytes.Repeat(free, 10000))}
+	doc, err := wl.Parse(context.Background(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr := doc.Properties().First(); tr.TotalSamples != 0 || tr.Duration != 0 || tr.Bitrate != 0 || src.n > 4*64<<10 {
+		t.Errorf("free-format throughout: %d samples, %v, bitrate %d after %d bytes read; want no length, and no walk", tr.TotalSamples,
+			tr.Duration, tr.Bitrate, src.n)
 	}
 }
 
@@ -863,50 +924,462 @@ func TestMP3ByteCountOffByAByte(t *testing.T) {
 	}
 }
 
-// A VBR header whose byte count ends where the same stream goes on, as a stream joined after it does,
-// counts only part of the stream, so it gives no duration either: the frames are counted (the
-// header's frame is of another bitrate than the rest), however the tags sit between them, the joined
-// file's own tag included, and the header still takes its own frame and the delay and padding it
-// states off that count. That is no truncation.
-func TestMP3JoinedStreamGivesNoHeaderDuration(t *testing.T) {
-	audio := mp3Audio(t)
+// A file of streams joined end to end holds the audio of each, so its length is the sum of what the
+// streams read alone: the frames a header counts less the delay and padding it states, its own frame
+// no audio, and a headerless stream's frames. The tags the joined files bring change nothing, a tag
+// between two streams whose size is wrong hides no frame behind it, and a join is no truncation.
+func TestMP3JoinedStreamsAddUp(t *testing.T) {
+	audio := mp3Audio(t) // an Info frame of another bitrate than the frames it counts
 	if string(audio[21:25]) != "Info" {
 		t.Fatal("setup: notags.mp3 should carry an Info header 21 bytes in")
 	}
-	blank := func(b []byte, at int) []byte {
-		b = slices.Clone(b)
-		copy(b[at:at+4], make([]byte, 4))
-		return b
+	samples := func(b []byte) uint64 { return mustParseBytes(t, b).Properties().First().TotalSamples }
+	a, b, third := mp3InfoStream(300, 128, 576, 1080), mp3InfoStream(200, 128, 1105, 700), mp3InfoStream(250, 128, 576, 0)
+	other := mp3InfoStream(150, 192, 576, 1000)
+	bare := mp3Frames(180)
+	if got := []uint64{samples(a), samples(other), samples(bare)}; !slices.Equal(got, []uint64{300*1152 - 576 - 1080, 150*1152 - 576 - 1000, 180 * 1152}) {
+		t.Fatalf("setup: the streams alone read %d samples; want their frames less the delay and padding", got)
 	}
 	ape := headedAPETag(t, "Title", "Coda")
-	lead := ffmpegTag()
-	// What the header takes off a count of every frame, its own included.
-	header := mustParseBytes(t, blank(audio, 21)).Properties().First().TotalSamples - mustParseBytes(t, audio).Properties().First().TotalSamples
-	if header <= 1152 {
-		t.Fatalf("setup: the header takes %d samples off, want its frame and a delay", header)
+	lead, v1 := ffmpegTag(), testfile.ID3v1("V1", "", "", "", "", 255)
+	long := testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", strings.Repeat("t", 2000)))
+	tiny := mp3InfoStream(2, 128, 576, 700)
+	// An ID3v2 tag of 100 bytes whose header declares 1000 more, which end inside a frame, or 60
+	// fewer, or 10 MiB, more than the file holds.
+	over, under, huge := testfile.ID3v2(4, make([]byte, 90)), testfile.ID3v2(4, make([]byte, 90)), testfile.ID3v2(4, make([]byte, 90))
+	copy(over[6:10], testfile.Syncsafe(1090))
+	copy(under[6:10], testfile.Syncsafe(30))
+	copy(huge[6:10], testfile.Syncsafe(10<<20))
+	// One that declares a byte more than the file holds behind it.
+	past := slices.Clone(huge)
+	copy(past[6:10], testfile.Syncsafe(90+len(b)+1))
+	// A tag whose body spells frames: searched for frames, it would count as 400 of them.
+	framed := testfile.ID3v2(4, mp3Frames(400))
+	// A free-format stream, its Info frame free-format too: 500 frames of 60 bytes, shorter than
+	// any bitrate a header can state gives.
+	short := slices.Concat([]byte{0xFF, 0xFB, 0x00, 0x00}, make([]byte, 56))
+	free := slices.Concat(short, make([]byte, 140), bytes.Repeat(short, 500))
+	copy(free[36:], "Info")
+	free[43] = 3
+	binary.BigEndian.PutUint32(free[44:], 500)
+	binary.BigEndian.PutUint32(free[48:], uint32(len(free)))
+	if got := samples(free); got != 500*1152 {
+		t.Fatalf("setup: the free-format stream alone reads %d samples, want the 500 frames its header counts", got)
 	}
 	for _, c := range []struct {
-		name       string
-		data       []byte
-		headerless []byte // the same bytes with the first stream's Info header blanked
+		name  string
+		parts [][]byte
+		data  []byte
 	}{
-		{"two streams", slices.Concat(audio, audio), blank(slices.Concat(audio, audio), 21)},
-		{"two streams, a tag between", slices.Concat(audio, ape, audio, testfile.ID3v1("V1", "", "", "", "", 255)),
-			blank(slices.Concat(audio, audio), 21)},
-		{"two ffmpeg-made files", slices.Concat(lead, audio, lead, audio),
-			blank(slices.Concat(lead, audio, lead, audio), len(lead)+21)},
+		{"two streams", [][]byte{audio, audio}, slices.Concat(audio, audio)},
+		{"two streams, a tag between", [][]byte{audio, audio}, slices.Concat(audio, ape, audio, v1)},
+		{"two ffmpeg-made files", [][]byte{audio, audio}, slices.Concat(lead, audio, lead, audio)},
+		{"one bitrate", [][]byte{a, b}, slices.Concat(a, b)},
+		{"one bitrate, each file's tags kept", [][]byte{a, b}, slices.Concat(lead, a, v1, lead, b, v1)},
+		{"three streams", [][]byte{a, b, third}, slices.Concat(a, b, third)},
+		{"three streams, tags between", [][]byte{a, b, third}, slices.Concat(a, v1, lead, b, lead, third)},
+		{"a stream of another bitrate after", [][]byte{a, other}, slices.Concat(a, other)},
+		{"a headerless stream after a headed one", [][]byte{a, bare}, slices.Concat(a, bare)},
+		{"a headerless stream ahead of a headed one of another bitrate, behind a headed one", [][]byte{a, bare, other}, slices.Concat(a, bare, other)},
+		{"a headerless stream before a headed one of another bitrate", [][]byte{bare, other}, slices.Concat(bare, other)},
+		// The frames counted lie past an APE tag the audio is read without.
+		{"a headerless stream behind an APE tag", [][]byte{a, bare}, slices.Concat(a, ape, bare, v1)},
+		{"APE tags around a headerless stream between headed ones", [][]byte{a, bare, other}, slices.Concat(lead, a, v1, ape, lead, bare, ape, other)},
+		// A tag or other bytes among the last frames of a headerless stream, where an estimate would
+		// count them as frames.
+		{"headerless streams around a tag", [][]byte{bare, bare[:100*417]}, slices.Concat(bare, long, bare[:100*417])},
+		{"a headerless stream, then a tag and a headed one of its bitrate", [][]byte{bare, tiny}, slices.Concat(bare, long, tiny)},
+		{"headerless streams around bytes that are no frame", [][]byte{bare, bare[:100*417]}, slices.Concat(bare, trailerJunk(2000), bare[:100*417])},
+		{"a tag whose size overstates", [][]byte{a, b}, slices.Concat(a, over, b)},
+		{"a tag whose size overstates, between the last two of three", [][]byte{a, b, third}, slices.Concat(a, b, over, third)},
+		{"a tag whose size understates", [][]byte{a, b}, slices.Concat(a, under, b)},
+		{"a tag whose size overstates, behind a headerless stream", [][]byte{bare, other}, slices.Concat(bare, over, other)},
+		{"a tag that declares more than the file holds", [][]byte{a, b}, slices.Concat(a, huge, b)},
+		{"a tag that declares a byte more than the file holds", [][]byte{a, b}, slices.Concat(a, past, b)},
+		{"a tag that declares more than the file holds, a tag after the last stream", [][]byte{a, b}, slices.Concat(a, huge, b, v1)},
+		{"a tag that declares more than the file holds, ahead of two streams", [][]byte{a, b, third}, slices.Concat(a, huge, b, third)},
+		{"a tag that declares more than the file holds, between the last two of three", [][]byte{a, b, third}, slices.Concat(a, b, huge, third)},
+		{"a tag that declares more than the file holds, behind a headerless stream", [][]byte{bare, other}, slices.Concat(bare, huge, other)},
+		{"true tags behind a tag whose size overstates", [][]byte{a, b}, slices.Concat(a, over, v1, framed, b)},
+		{"a free-format stream ahead of one that states its bitrate", [][]byte{free, b}, slices.Concat(free, b)},
 	} {
+		var want uint64
+		for _, p := range c.parts {
+			want += samples(p)
+		}
 		doc := mustParseBytes(t, c.data)
-		if got, all := doc.Properties().First().TotalSamples, mustParseBytes(t, c.headerless).Properties().First().TotalSamples; got != all-header {
-			t.Errorf("%s: %d samples, want the header-less stream's %d less the header's %d", c.name, got, all, header)
+		if tr := doc.Properties().First(); tr.TotalSamples != want || tr.Duration != time.Duration(float64(want)/44100*float64(time.Second)) {
+			t.Errorf("%s: %d samples, %v; want the %d its streams hold alone", c.name, tr.TotalSamples, tr.Duration, want)
 		}
 		if hasWarning(doc, wl.WarnTruncatedAudio) {
 			t.Errorf("%s: a joined stream reads as truncated", c.name)
 		}
 	}
-	if one := mustParseBytes(t, audio).Properties().First(); one.TotalSamples == 0 ||
-		one.Duration >= mustParseBytes(t, slices.Concat(audio, audio)).Properties().First().Duration {
-		t.Errorf("one stream: %+v, want the Info header's duration, shorter than the joined stream's", one)
+	// The bitrate of streams their headers count is the audio frames' bytes over their length as
+	// encoded, whatever measures the streams behind them.
+	for name, data := range map[string][]byte{"their headers": slices.Concat(a, b), "a header, then its bytes": slices.Concat(a, bare),
+		"a header, then its frames": slices.Concat(a, bare, trailerJunk(2000), bare[:100*417])} {
+		if got, want := mustParseBytes(t, data).Properties().First().Bitrate, 417*8*44100/1152; got != want {
+			t.Errorf("streams measured by %s: bitrate %d, want the frames' %d", name, got, want)
+		}
+	}
+	// Past the streams measured by their headers the frames are counted, to the same sum.
+	if got, want := samples(bytes.Repeat(tiny, 1100)), 1100*samples(tiny); got != want || want != 1100*(2*1152-576-700) {
+		t.Errorf("1100 streams: %d samples, want %d", got, want)
+	}
+	// Nothing shows the join without reading the file when a stream has no header and the next
+	// one's is of its bitrate: the two read as one stream, the header's frame among its frames,
+	// at the head of the file as behind a headed stream.
+	if got, want := samples(slices.Concat(bare, a)), uint64((180+1+300)*1152); got != want {
+		t.Errorf("a headerless stream before a headed one of its bitrate: %d samples, want one stream's %d", got, want)
+	}
+	if got, want := samples(slices.Concat(a, bare, b)), samples(a)+(180+1+200)*1152; got != want {
+		t.Errorf("the same behind a headed stream: %d samples, want %d", got, want)
+	}
+}
+
+// Headed streams, the last of them or a headerless one behind them, add up wherever the joints fall
+// among the bytes a parse reads: streams of either bitrate, between them the joined files' tags or a
+// tag of a wrong size.
+func TestMP3JoinsBehindAHeadedStreamAddUp(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 9))
+	samples := func(b []byte) uint64 { return mustParseBytes(t, b).Properties().First().TotalSamples }
+	lead, v1 := ffmpegTag(), testfile.ID3v1("V1", "", "", "", "", 255)
+	over, under := testfile.ID3v2(4, make([]byte, 90)), testfile.ID3v2(4, make([]byte, 90))
+	copy(over[6:10], testfile.Syncsafe(1090)) // ends inside the third frame after it
+	copy(under[6:10], testfile.Syncsafe(30))
+	between := [][]byte{nil, nil, v1, lead, slices.Concat(v1, lead), over, slices.Concat(v1, under)}
+	for range 300 {
+		var data []byte
+		var want uint64
+		var shape []string
+		for i, streams := 0, 2+rng.IntN(4); i < streams; i++ {
+			n, kbps, headed := 3+rng.IntN(400), 128+64*rng.IntN(2), i < streams-1 || rng.IntN(2) == 0
+			stream := mp3InfoStream(n, kbps, rng.IntN(1200), rng.IntN(1200))
+			if !headed {
+				stream = stream[len(stream)/(n+1):] // without the Info frame
+			}
+			if i > 0 {
+				data = append(data, between[rng.IntN(len(between))]...)
+			}
+			data, want = append(data, stream...), want+samples(stream)
+			shape = append(shape, fmt.Sprintf("%d frames at %d, headed %v, from %d", n, kbps, headed, len(data)-len(stream)))
+		}
+		if got := samples(data); got != want {
+			t.Fatalf("%d samples, want the streams' %d: %s", got, want, strings.Join(shape, "; "))
+		}
+	}
+}
+
+// A tag between joined streams whose size overstates by whole frames of the headed stream behind
+// it, so that it ends on one of them, ends where its padding does, where that stream's header frame
+// opens, as it would at the head of the file: the stream counts whole, its header frame and first
+// frames too. The streams are measured by their headers, or counted frame by frame behind a
+// headerless one, the tag inside the bytes the walk reads at a time or running on past them.
+func TestMP3JointTagOverstatingByWholeFramesHidesNone(t *testing.T) {
+	samples := func(b []byte) uint64 { return mustParseBytes(t, b).Properties().First().TotalSamples }
+	a, b, small := mp3InfoStream(300, 128, 576, 1080), mp3InfoStream(200, 128, 1105, 700), mp3InfoStream(20, 128, 1105, 700)
+	for _, k := range []int{1, 3, 10} {
+		over := testfile.ID3v2(4, make([]byte, 90))
+		copy(over[6:10], testfile.Syncsafe(90+417*k))
+		for _, c := range []struct {
+			name          string
+			ahead, behind []byte
+		}{
+			{"by their headers", a, b},
+			{"frame by frame", mp3Frames(20), small},
+			// The tag opens 1318 bytes short of the end of the walk's first 64 KiB.
+			{"frame by frame, the tag running on past a read", mp3Frames(154), small},
+		} {
+			if got, want := samples(slices.Concat(c.ahead, over, c.behind)), samples(c.ahead)+samples(c.behind); got != want {
+				t.Errorf("%s, the tag %d frames over: %d samples, want %d", c.name, k, got, want)
+			}
+		}
+	}
+}
+
+// A v2.4 tag between joined streams that reads two ways is as long as it declares where either
+// reading reaches that, as a leading tag is, though the likelier ends at a header frame: a title
+// whose size reads 128 sync-safe, stepping on over an album to an Info frame in the tag's own body,
+// and 256 plain, whose end that frame's zeros pad on to the headerless stream behind the tag. The
+// Info frame opens no stream.
+func TestMP3JointTagReadTwoWaysReachingItsSizeIsWhole(t *testing.T) {
+	samples := func(b []byte) uint64 { return mustParseBytes(t, b).Properties().First().TotalSamples }
+	a, bare := mp3InfoStream(300, 128, 576, 1080), mp3Frames(100)
+	title := slices.Concat([]byte("TIT2"), []byte{0, 0, 1, 0, 0, 0, 3}, bytes.Repeat([]byte("x"), 127))
+	tg := testfile.ID3v2(4, title, testfile.ID3Frame(4, "TALB", []byte("\x03Tag Album")), mp3InfoStream(100, 128, 576, 1080)[:417])
+	if got, want := samples(slices.Concat(a, tg, bare)), samples(a)+samples(bare); got != want {
+		t.Errorf("%d samples, want %d", got, want)
+	}
+}
+
+// A stream of one bitrate reports that bitrate however its length is found: from its bytes, or from
+// its frames, counted because bytes among its last ones are no frame. Only frames of more than one
+// bitrate report their bytes over their length.
+func TestMP3CountedFramesOfOneBitrateReportIt(t *testing.T) {
+	for name, data := range map[string][]byte{
+		"frames alone":                     mp3Frames(400),
+		"bytes that are no frame":          slices.Concat(mp3Frames(300), trailerJunk(2000), mp3Frames(100)),
+		"a tag among the frames":           slices.Concat(mp3Frames(300), ffmpegTag(), mp3Frames(100)),
+		"behind a header that counts none": slices.Concat(mp3InfoStream(0, 192, 0, 0), mp3Frames(400)),
+	} {
+		if tr := mustParseBytes(t, data).Properties().First(); tr.TotalSamples != 400*1152 || tr.Bitrate != 128000 {
+			t.Errorf("%s: %d samples at %d bps; want %d at the frames' 128000", name, tr.TotalSamples, tr.Bitrate, 400*1152)
+		}
+	}
+	mixed := slices.Concat(mp3Frames(300), trailerJunk(2000), mp3MixedStream(100))
+	if tr, avg := mustParseBytes(t, mixed).Properties().First(), int(int64(len(mixed)-2000)*8*44100/(400*1152)); tr.TotalSamples != 400*1152 || tr.Bitrate != avg {
+		t.Errorf("frames of two bitrates: %d samples at %d bps; want %d at their average %d", tr.TotalSamples, tr.Bitrate, 400*1152, avg)
+	}
+}
+
+// A headerless stream joined behind headed ones is measured as it is alone: at one bitrate with
+// nothing but frames at its head and end, by its bytes, a few reads however long it is.
+func TestMP3HeaderlessStreamBehindHeadedOnesIsNotReadWhole(t *testing.T) {
+	const n = 10000
+	headed := mp3InfoStream(300, 128, 576, 1080)
+	lead, v1 := ffmpegTag(), testfile.ID3v1("V1", "", "", "", "", 255)
+	for _, bare := range [][]byte{mp3Frames(n), mp3PaddedFrames(n)} { // counted at the unpadded length, and at the nominal one
+		for _, c := range []struct {
+			name   string
+			headed int
+			data   []byte
+		}{
+			{"one headed stream", 1, slices.Concat(headed, bare)},
+			{"each file's tags kept", 1, slices.Concat(lead, headed, v1, lead, bare, v1)},
+			{"two headed streams", 2, slices.Concat(headed, headed, bare)},
+			{"a cut last frame", 1, slices.Concat(headed, bare, mp3Frames(1)[:200], v1)},
+			{"bytes that are no tag last", 1, slices.Concat(headed, v1, bare, trailerJunk(500))},
+		} {
+			src := &byteCounter{ReaderAtSized: wl.BytesSource(c.data)}
+			doc, err := wl.Parse(context.Background(), src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := uint64(c.headed*(300*1152-576-1080) + n*1152)
+			if got := doc.Properties().First().TotalSamples; got != want {
+				t.Errorf("%s, %d bytes headerless: %d samples, want %d", c.name, len(bare), got, want)
+			}
+			if bound := int64(6 * 64 << 10); src.n > bound {
+				t.Errorf("%s, %d bytes headerless: read %d bytes of a %d-byte file, want at most %d", c.name, len(bare), src.n, src.Size(), bound)
+			}
+		}
+	}
+	// Its frames are counted at the nominal length when one at its own head or end is padded, as
+	// alone: two frames run into junk ahead of padded ones, and padded ones ahead of 160 that are not.
+	padded := mp3PaddedFrames(1000)
+	for name, c := range map[string]struct {
+		bare   []byte
+		frames int
+	}{
+		"padded where only its end shows it":  {slices.Concat(mp3Frames(2), trailerJunk(50), padded), 1002},
+		"padded where only its head shows it": {slices.Concat(padded, mp3Frames(160)), 1160},
+	} {
+		if got, want := mustParseBytes(t, slices.Concat(headed, c.bare)).Properties().First().TotalSamples, uint64(300*1152-576-1080+c.frames*1152); got != want {
+			t.Errorf("%s: %d samples, want %d", name, got, want)
+		}
+	}
+	// Frames of another bitrate among its first or last ones, as a stream alone shows them, are counted.
+	for name, bare := range map[string][]byte{"first": slices.Concat(mp3MixedStream(100), mp3Frames(n)), "last": slices.Concat(mp3Frames(n), mp3MixedStream(100))} {
+		if got, want := mustParseBytes(t, slices.Concat(headed, bare)).Properties().First().TotalSamples, uint64(300*1152-576-1080+(n+100)*1152); got != want {
+			t.Errorf("another bitrate among the %s frames: %d samples, want %d", name, got, want)
+		}
+	}
+}
+
+// Every ID3 tag between joined streams is reported, at whichever joint it lies and however the
+// streams on either side of it are measured.
+func TestMP3TagsBetweenJoinedStreamsAreAllCounted(t *testing.T) {
+	a, b, third := mp3InfoStream(300, 128, 576, 1080), mp3InfoStream(200, 128, 1105, 700), mp3InfoStream(250, 128, 576, 0)
+	other, bare := mp3InfoStream(150, 192, 576, 1000), mp3Frames(180)
+	lead, v1 := ffmpegTag(), testfile.ID3v1("V1", "", "", "", "", 255)
+	for _, c := range []struct {
+		name string
+		data []byte
+		tags int
+	}{
+		{"streams measured by their headers", slices.Concat(lead, a, v1, lead, b, v1, lead, third, v1), 4},
+		{"the last one by its bytes", slices.Concat(a, v1, lead, b, lead, bare), 3},
+		{"streams counted frame by frame", slices.Concat(bare, lead, other, v1, lead, other), 3},
+		{"the last ones counted frame by frame", slices.Concat(a, lead, b, v1, lead, bare, lead, other), 4},
+	} {
+		var got []string
+		for _, w := range mustParseBytes(t, c.data).Warnings() {
+			if strings.Contains(w.Message, "between joined MPEG streams") {
+				got = append(got, w.Message)
+			}
+		}
+		if want := fmt.Sprintf("%d ID3 tag(s) between joined MPEG streams", c.tags); len(got) != 1 || !strings.HasPrefix(got[0], want) {
+			t.Errorf("%s: warnings %q, want one that begins %q", c.name, got, want)
+		}
+	}
+}
+
+// A header whose byte count is too small for the frames it states with it does not say where its
+// stream ends: the frames past the count are that stream's own, not a stream joined to it, so they
+// are counted with it, once. A count that can hold them leads on, whatever bitrate the header's own
+// frame is of and whether its frames share one.
+func TestMP3ByteCountTooSmallForItsFramesIsNoJoin(t *testing.T) {
+	samples := func(b []byte) uint64 { return mustParseBytes(t, b).Properties().First().TotalSamples }
+	const n, held = 300, 300*1152 - 576 - 1080
+	short := mp3InfoStream(n, 128, 576, 1080)
+	binary.BigEndian.PutUint32(short[48:], uint32((n+1-20)*417)) // 20 frames short of the stream
+	b := mp3InfoStream(200, 128, 1105, 700)
+	for name, c := range map[string]struct {
+		data []byte
+		want uint64
+	}{
+		"alone":                 {short, held},
+		"ahead of an ID3v1 tag": {slices.Concat(short, testfile.ID3v1("V1", "", "", "", "", 255)), held},
+		"ahead of a stream":     {slices.Concat(short, b), held + samples(b)},
+		"behind a stream":       {slices.Concat(b, short), samples(b) + held},
+	} {
+		if got := samples(c.data); got != c.want {
+			t.Errorf("a byte count 20 frames short, %s: %d samples, want %d", name, got, c.want)
+		}
+	}
+	// A stream that pads is held to the length its frames average, not to their unpadded one, which
+	// an hour of them outruns by 317 frames.
+	const hour = 3600 * 44100 / 1152
+	padded := slices.Concat(mp3InfoStream(0, 128, 576, 1080), mp3PaddedFrames(hour))
+	count := 417
+	for range hour - 20 {
+		count += 417 + int(padded[count+2]>>1&1)
+	}
+	binary.BigEndian.PutUint32(padded[44:], hour)
+	binary.BigEndian.PutUint32(padded[48:], uint32(count))
+	if got, want := samples(padded), uint64(hour*1152-576-1080); got != want {
+		t.Errorf("an hour of frames that pad, the byte count 20 frames short: %d samples, want %d", got, want)
+	}
+	// True headers: an Info frame of a higher bitrate than the frames it counts, as ffmpeg writes
+	// one below 64 kbps, a Xing frame over frames of two bitrates, and an Info frame over frames
+	// that pad. Each leads to the next stream, so a join of them is not read whole.
+	const long = 5000
+	info := slices.Concat(mp3InfoStream(0, 192, 576, 1080), mp3Frames(long))
+	binary.BigEndian.PutUint32(info[44:], long)
+	binary.BigEndian.PutUint32(info[48:], uint32(len(info)))
+	xing := slices.Concat(mp3InfoStream(0, 128, 576, 1080), mp3MixedStream(long))
+	copy(xing[36:], "Xing")
+	binary.BigEndian.PutUint32(xing[44:], long)
+	binary.BigEndian.PutUint32(xing[48:], uint32(len(xing)))
+	pads := slices.Concat(mp3InfoStream(0, 128, 576, 1080), mp3PaddedFrames(long))
+	binary.BigEndian.PutUint32(pads[44:], long)
+	binary.BigEndian.PutUint32(pads[48:], uint32(len(pads)))
+	for name, stream := range map[string][]byte{"an Info frame of a higher bitrate": info, "a Xing frame over two bitrates": xing, "an Info frame over frames that pad": pads} {
+		src := &byteCounter{ReaderAtSized: wl.BytesSource(slices.Concat(stream, stream, stream))}
+		doc, err := wl.Parse(context.Background(), src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := doc.Properties().First().TotalSamples; got != 3*(long*1152-576-1080) {
+			t.Errorf("%s: %d samples, want %d", name, got, 3*(long*1152-576-1080))
+		}
+		if bound := int64(5 * 64 << 10); src.n > bound {
+			t.Errorf("%s: read %d bytes of a %d-byte file, want at most %d", name, src.n, src.Size(), bound)
+		}
+	}
+}
+
+// A join whose frames are counted steps over every tag between its streams, however many there are
+// and though each ends outside the bytes held: looking where tags land is paid for out of the bytes
+// walked, and those grow with the tags.
+func TestMP3CountedJoinStepsOverEveryTag(t *testing.T) {
+	const n = 150
+	part := mp3InfoStream(40, 128, 576, 1080)
+	// A size nothing bears out at the first joint, so no header leads past the first stream.
+	over := testfile.ID3v2(4, make([]byte, 90))
+	copy(over[6:10], testfile.Syncsafe(1090))
+	// A tag longer than a read, whose body spells frames: searched, it would count as 170 of them.
+	tags := slices.Concat(testfile.ID3v1("V1", "", "", "", "", 255), testfile.ID3v2(4, mp3Frames(170)))
+	data := slices.Concat(part, over, part, bytes.Repeat(slices.Concat(tags, part), n-2))
+	if got, want := mustParseBytes(t, data).Properties().First().TotalSamples, uint64(n*(40*1152-576-1080)); got != want {
+		t.Errorf("%d streams, %d bytes of tags between each two: %d samples, want %d", n, len(tags), got, want)
+	}
+}
+
+// A join of headed streams is measured from header to header, a few reads a stream however long the
+// streams are, where counting its frames would read the file.
+func TestMP3JoinedHeadedStreamsAreNotReadWhole(t *testing.T) {
+	// An Info frame at 128 kbps that counts frames at 192: ffmpeg's header frame need not be of the
+	// audio's bitrate, and counting such a stream's frames read all of it.
+	const n = 10000
+	stream := slices.Concat(mp3InfoStream(0, 128, 576, 1080), bytes.Repeat(mp3InfoStream(1, 192, 0, 0)[626:], n))
+	binary.BigEndian.PutUint32(stream[44:], n)
+	binary.BigEndian.PutUint32(stream[48:], uint32(len(stream)))
+	one := mustParseBytes(t, stream).Properties().First().TotalSamples
+	if one != n*1152-576-1080 {
+		t.Fatalf("setup: one stream reads %d samples", one)
+	}
+	lead, v1 := ffmpegTag(), testfile.ID3v1("V1", "", "", "", "", 255)
+	// Bytes that are no tag after the last stream leave its ID3v1 tag unpeeled: the audio ends before
+	// both, where the last header's byte count does.
+	for _, after := range [][]byte{nil, trailerJunk(500)} {
+		var reads [5]int
+		for streams := 2; streams <= 4; streams++ {
+			bytesRead := &byteCounter{ReaderAtSized: wl.BytesSource(slices.Concat(bytes.Repeat(slices.Concat(lead, stream, v1), streams), after))}
+			src := &countingSource{ReaderAtSized: bytesRead}
+			doc, err := wl.Parse(context.Background(), src)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := doc.Properties().First().TotalSamples; got != uint64(streams)*one {
+				t.Errorf("%d streams, %d bytes after: %d samples, want %d", streams, len(after), got, uint64(streams)*one)
+			}
+			if bound := int64(4*64<<10 + streams*4<<10); bytesRead.n > bound {
+				t.Errorf("%d streams, %d bytes after: read %d bytes of a %d-byte file, want at most %d", streams, len(after), bytesRead.n, src.Size(), bound)
+			}
+			// A stream more costs the headers of the two tags before it, the bytes after them and its
+			// first frames.
+			reads[streams] = src.reads
+			if more := reads[streams] - reads[streams-1]; streams > 2 && more > 4 {
+				t.Errorf("%d streams, %d bytes after: %d reads more than for one fewer, want 4", streams, len(after), more)
+			}
+		}
+	}
+}
+
+// A joined file's length is the audio it holds. A decoder that trims by the first header alone plays
+// on past it, each later header's frame and the delay and padding between the streams as sound, and a
+// chapter that starts in that margin starts past the end: setting it warns, lint reports it in the
+// written file, and the ID3 writer ends it where it starts, which reads back open. A last chapter
+// that starts before the end ends at the length the streams add up to.
+func TestMP3ChaptersAgainstAJoinedLength(t *testing.T) {
+	const frames, delay, padding = 300, 576, 1080
+	stream := mp3InfoStream(frames, 128, delay, padding)
+	src := slices.Concat(stream, stream, stream)
+	doc := mustParseBytes(t, src)
+	seconds := func(samples int) time.Duration { return time.Duration(float64(samples) / 44100 * float64(time.Second)) }
+	held := seconds(3 * (frames*1152 - delay - padding))
+	if got := doc.Properties().Duration(); got != held {
+		t.Fatalf("duration %v, want the %v the three streams hold", got, held)
+	}
+	played := seconds(3*frames*1152 + 2*1152 - delay - padding)
+	late := (held + (played-held)/2).Truncate(time.Millisecond)
+	plan, err := doc.Edit().SetChapters(wl.Chapter{Start: 0, Title: "A"}, wl.Chapter{Start: late, Title: "B"}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reportHasWarning(plan.Report().Warnings, wl.WarnChapterPastDuration) {
+		t.Errorf("a chapter at %v of %v held, %v played by the first header: warnings %v, want chapter-past-duration", late, held, played,
+			plan.Report().Warnings)
+	}
+	written := mustParseBytes(t, applyToBytes(t, src, plan))
+	if chs := written.Chapters(); len(chs) != 2 || chs[1].Start != late || chs[1].End != 0 {
+		t.Errorf("chapters %+v, want the last to start at %v and read back open", chs, late)
+	}
+	if !slices.ContainsFunc(written.Lint(), func(f wl.Finding) bool { return f.Code == "chapter-past-duration" }) {
+		t.Errorf("lint findings %v, want chapter-past-duration", written.Lint())
+	}
+
+	plan, err = doc.Edit().SetChapters(wl.Chapter{Start: 0, Title: "A"}, wl.Chapter{Start: time.Second, Title: "B"}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reportHasWarning(plan.Report().Warnings, wl.WarnChapterPastDuration) {
+		t.Errorf("a chapter a second in: warnings %v, want none past the end", plan.Report().Warnings)
+	}
+	if chs := mustParseBytes(t, applyToBytes(t, src, plan)).Chapters(); len(chs) != 2 || chs[1].End != held.Truncate(time.Millisecond) {
+		t.Errorf("chapters %+v, want the last to end at the %v the streams hold", chs, held.Truncate(time.Millisecond))
 	}
 }
 
@@ -1297,6 +1770,22 @@ func mp3Frames(n int) []byte {
 	return bytes.Repeat(slices.Concat([]byte{0xFF, 0xFB, 0x90, 0x00}, make([]byte, 413)), n)
 }
 
+// mp3PaddedFrames is mp3Frames padded as LAME pads them, a frame one byte longer wherever that keeps
+// the stream within a byte of 417.96 bytes a frame, the first frame unpadded.
+func mp3PaddedFrames(n int) []byte {
+	const owed = 144 * 128000 % 44100 // of a byte a frame owes past 417, in 44100ths
+	var out []byte
+	for i, lag := 0, owed; i < n; i++ {
+		if lag -= owed; lag < 0 {
+			lag += 44100
+			out = append(out, slices.Concat([]byte{0xFF, 0xFB, 0x92, 0x00}, make([]byte, 414))...)
+			continue
+		}
+		out = append(out, mp3Frames(1)...)
+	}
+	return out
+}
+
 // byteCounter counts the bytes a parse reads from its source.
 type byteCounter struct {
 	wl.ReaderAtSized
@@ -1333,13 +1822,57 @@ func TestMP3CutLastFrameStaysAudio(t *testing.T) {
 	}
 }
 
+// A headerless stream whose last frame is cut plays the whole frames before it, however much of the
+// cut one is left and whether or not a tag follows: its bytes from its first frame at the stream's
+// bitrate, counted in frames of the nominal length when a frame at its head or end is padded, and of
+// their unpadded length when none is.
+func TestMP3HeaderlessCutStreamPlaysItsWholeFrames(t *testing.T) {
+	const n = 1000
+	padded := mp3PaddedFrames(n)
+	last := mpegFrameStarts(padded)[n-1]
+	// Two frames run into junk, so the head of the stream shows no padding; its end does.
+	lead := slices.Concat(mp3Frames(2), trailerJunk(50))
+	// The stream opens with a header no frame follows, then junk: no frame until the first one another
+	// confirms.
+	unfollowed := slices.Concat(mp3Frames(1)[:4], trailerJunk(400))
+	for _, c := range []struct {
+		name   string
+		stream []byte
+		last   int // where the last frame starts
+		frames int // the whole frames ahead of it
+	}{
+		{"never padded", mp3Frames(n), (n - 1) * 417, n - 1},
+		{"padded", padded, last, n - 1},
+		{"padded where only its end shows it", slices.Concat(lead, padded), len(lead) + last, n + 1},
+		// Its last 160 frames are unpadded: they fill the window before the tags, so only its head
+		// shows padding, and are too few for the nominal length to miscount them.
+		{"padded where only its head shows it", slices.Concat(padded, mp3Frames(160)), len(padded) + 159*417, n + 159},
+		{"behind a header no frame follows", slices.Concat(unfollowed, mp3Frames(n)), len(unfollowed) + (n-1)*417, n - 1},
+	} {
+		for _, keep := range []int{1, 3, 4, 200, len(c.stream) - c.last - 1} {
+			for _, tag := range [][]byte{nil, testfile.ID3v1("V1", "", "", "", "", 255)} {
+				tr := mustParseBytes(t, slices.Concat(c.stream[:c.last+keep], tag)).Properties().First()
+				want := uint64(c.frames * 1152)
+				if tr.TotalSamples != want || tr.Duration != time.Duration(float64(want)/44100*float64(time.Second)) {
+					t.Errorf("%s, %d bytes of the last frame left, tagged %v: %d samples, %v; want %d", c.name, keep, tag != nil,
+						tr.TotalSamples, tr.Duration, want)
+				}
+			}
+		}
+	}
+}
+
 // Junk after an APE tag behind a stream whose end is unknown stays in the essence, so stripping the
-// tags, which leaves the junk right after the frames, keeps the digest.
+// tags, which leaves the junk right after the frames, keeps the digest. It holds no frame, so it adds
+// nothing to the length: with no frame before the tags to end the audio, the frames are counted.
 func TestMP3JunkAfterATagWithAnUnknownEnd(t *testing.T) {
 	stream := slices.Concat(mp3Frames(40), trailerJunk(70000)) // no frame chain before the tags
 	src := slices.Concat(stream, apeTag(map[string]string{"Title": "APE Title"}), trailerJunk(300),
 		testfile.ID3v1("V1", "", "", "", "", 255))
 	doc := mustParseBytes(t, src)
+	if tr := doc.Properties().First(); tr.TotalSamples != 40*1152 {
+		t.Errorf("TotalSamples %d, want the 40 frames' %d", tr.TotalSamples, 40*1152)
+	}
 	w, ok := docWarning(doc, wl.WarnTrailingBytes)
 	if !ok || !strings.Contains(w.Message, "stay in the audio essence") || !hasWarning(doc, wl.WarnLegacyAPE) {
 		t.Errorf("warnings %v; want the APE tag and the junk after it, kept in the essence", doc.Warnings())
@@ -1816,41 +2349,32 @@ func TestMP3UnknownID3Version(t *testing.T) {
 // An ignored front tag is no tag a rewrite updates: when it writes a tag the operations say one is
 // created and the warning says the ignored tag is replaced, and when it writes none (all that held
 // values was an ID3v1 tag a strip removes) the operations say the ID3v2 tag is removed and so does
-// the warning. A tag declaring more bytes than the file holds is ignored the same way.
+// the warning.
 func TestMP3IgnoredFrontTagReplacedOrRemoved(t *testing.T) {
 	audio := mp3Audio(t)
-	pastEnd := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Cut"))
-	copy(pastEnd[6:10], []byte{0x04, 0x00, 0x00, 0x00}) // 8 MiB declared
-	for name, front := range map[string][]byte{
-		"an unknown version": testfile.ID3v2(5, testfile.TextFrame(4, "TIT2", "Future")),
-		"a tag past the end": pastEnd,
-	} {
-		t.Run(name, func(t *testing.T) {
-			doc := mustParseBytes(t, slices.Concat(front, audio))
-			plan, err := doc.Edit().Set(tag.Album, "X").Prepare()
-			if err != nil {
-				t.Fatal(err)
-			}
-			ops, msg := plan.Report().Operations, malformedDroppedMessage(plan)
-			if !slices.Contains(ops, "ID3v2.3 tag creation") || !strings.Contains(msg, "is replaced by") {
-				t.Errorf("writing a tag: operations %v, warning %q; want a tag creation and the ignored tag replaced", ops, msg)
-			}
-			stripped := slices.Concat(front, audio, testfile.ID3v1("V1 Title", "", "", "2001", "", 255))
-			plan, err = mustParseBytes(t, stripped).Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip))
-			if err != nil {
-				t.Fatal(err)
-			}
-			ops, msg = plan.Report().Operations, malformedDroppedMessage(plan)
-			if !slices.Contains(ops, "ID3v2 removal") || slices.ContainsFunc(ops, func(op string) bool { return strings.Contains(op, "creation") }) ||
-				!strings.Contains(msg, "is removed") {
-				t.Errorf("writing no tag: operations %v, warning %q; want the ID3v2 tag's removal and the ignored tag removed", ops, msg)
-			}
-		})
+	front := testfile.ID3v2(5, testfile.TextFrame(4, "TIT2", "Future")) // a version no specification defines
+	plan, err := mustParseBytes(t, slices.Concat(front, audio)).Edit().Set(tag.Album, "X").Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, msg := plan.Report().Operations, malformedDroppedMessage(plan)
+	if !slices.Contains(ops, "ID3v2.3 tag creation") || !strings.Contains(msg, "is replaced by") {
+		t.Errorf("writing a tag: operations %v, warning %q; want a tag creation and the ignored tag replaced", ops, msg)
+	}
+	stripped := slices.Concat(front, audio, testfile.ID3v1("V1 Title", "", "", "2001", "", 255))
+	plan, err = mustParseBytes(t, stripped).Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ops, msg = plan.Report().Operations, malformedDroppedMessage(plan)
+	if !slices.Contains(ops, "ID3v2 removal") || slices.ContainsFunc(ops, func(op string) bool { return strings.Contains(op, "creation") }) ||
+		!strings.Contains(msg, "is removed") {
+		t.Errorf("writing no tag: operations %v, warning %q; want the ID3v2 tag's removal and the ignored tag removed", ops, msg)
 	}
 	// A tag that reads no frame, only bytes it cannot read, goes whole with them when a strip leaves
 	// it nothing to write.
 	junk := testfile.ID3v2(3, []byte("\x01\x02\x03\x04junk"))
-	plan, err := mustParseBytes(t, slices.Concat(junk, audio, testfile.ID3v1("V1 Title", "", "", "", "", 255))).Edit().
+	plan, err = mustParseBytes(t, slices.Concat(junk, audio, testfile.ID3v1("V1 Title", "", "", "", "", 255))).Edit().
 		Prepare(wl.WithLegacyPolicy(wl.LegacyStrip))
 	if err != nil {
 		t.Fatal(err)
@@ -1912,31 +2436,39 @@ func TestMP3GenreWhitespaceMatchesFLAC(t *testing.T) {
 	}
 }
 
-// An MP3 whose front tag declares more bytes than the file holds reads its audio behind the tag: the
-// tag is an unreadable region up to the first frame, reported, out of the essence, whose digest is
-// the clean file's, and an edit replaces the whole region, saying it is not carried.
+// An MP3 whose front tag declares more bytes than the file holds is read up to where its frames end,
+// as the audio is confirmed there: the size is reported, the tag is as long as it holds, the digest
+// is the clean file's, and an edit keeps its other frames and its version and drops nothing.
 func TestMP3FrontTagPastTheEnd(t *testing.T) {
 	audio := mp3Audio(t)
-	tagBytes := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Cut"), testfile.TextFrame(3, "TALB", "Lost"))
+	tagBytes := testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Cut"), testfile.TextFrame(4, "TALB", "Lost"))
 	copy(tagBytes[6:10], testfile.Syncsafe(len(audio)+1000))
 	src := slices.Concat(tagBytes, audio)
 	doc := mustParseBytes(t, src)
-	if !hasWarning(doc, wl.WarnMalformedTagEntry) || hasWarning(doc, wl.WarnLeadingBytes) || hasWarning(doc, wl.WarnNoAudioFrames) {
-		t.Errorf("warnings %v; want the tag reported and the audio found", doc.Warnings())
+	if countWarning(doc.Warnings(), wl.WarnMalformedTagEntry) != 1 || hasWarning(doc, wl.WarnLeadingBytes) || hasWarning(doc, wl.WarnNoAudioFrames) {
+		t.Errorf("warnings %v; want the declared size reported once and the audio found", doc.Warnings())
 	}
-	if nativeSize(doc, "ID3v2.3") != len(tagBytes) || nativeSize(doc, "MPEG audio") != len(audio) || !essenceOf(t, src).Equal(essenceOf(t, audio)) {
+	if f := doc.Fields(); f.Title != "Cut" || f.Album != "Lost" {
+		t.Errorf("fields %+v, want the tag's frames read", f)
+	}
+	if nativeSize(doc, "ID3v2.4") != len(tagBytes) || nativeSize(doc, "MPEG audio") != len(audio) || !essenceOf(t, src).Equal(essenceOf(t, audio)) {
 		t.Errorf("native %+v; want the tag's %d bytes, then the audio with the clean digest", doc.Native().Describe(), len(tagBytes))
 	}
-	plan, err := doc.Edit().Set(tag.Title, "New").Prepare()
+	plan, err := doc.Edit().Set(tag.Title, "New").Prepare(wl.WithVerifyEssence())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !planWarns(t, plan, wl.WarnMalformedTagEntryDropped) {
-		t.Errorf("plan warnings %v, want malformed-tag-entry-dropped", plan.Report().Warnings)
+	if planWarns(t, plan, wl.WarnMalformedTagEntryDropped) {
+		t.Errorf("plan warnings %v, want nothing dropped", plan.Report().Warnings)
 	}
 	out := applyToBytes(t, src, plan)
-	if bytes.Contains(out, []byte("Lost")) || !bytes.HasSuffix(out, audio) || mustParseBytes(t, out).Fields().Title != "New" {
-		t.Error("the edit did not replace the unreadable tag with the new one ahead of the audio")
+	re := mustParseBytes(t, out)
+	if f := re.Fields(); f.Title != "New" || f.Album != "Lost" || !bytes.HasSuffix(out, audio) || out[3] != 4 {
+		t.Errorf("after the edit: fields %+v, version %d; want the new title beside the kept album in an ID3v2.4 tag ahead of the audio", f, out[3])
+	}
+	// The rewrite states the size the tag has.
+	if hasWarning(re, wl.WarnMalformedTagEntry) || nativeSize(re, "ID3v2.4")+len(audio) != len(out) {
+		t.Errorf("after the edit: warnings %v, native %+v; want a tag that ends where it declares", re.Warnings(), re.Native().Describe())
 	}
 }
 

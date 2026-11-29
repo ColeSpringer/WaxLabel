@@ -704,8 +704,57 @@ func TestMP4DifferentialFFmpegHiResALAC(t *testing.T) {
 	})
 }
 
+// mp4ChunkBehindMoov is a file of two sound tracks whose moov is the last atom, ahead of bytes that
+// form no atom, or is followed by the mdat. The first track has its one chunk at the first byte
+// behind the moov, and holds the highest track id, so a chapter edit writes the chpl alone; the
+// second track's chunk lies in the mdat.
+func mp4ChunkBehindMoov(t *testing.T, moovLast bool) []byte {
+	t.Helper()
+	build := func(first, second uint32) []byte {
+		moov := testfile.MP4Atom("moov", slices.Concat(testfile.MP4SoundTrak(-1, first), testfile.MP4SoundTrak(2, second)))
+		mdat := testfile.MP4Atom("mdat", bytes.Repeat([]byte{0xA7}, 120))
+		if moovLast {
+			return slices.Concat(testfile.MP4Ftyp(), mdat, moov, []byte{0, 0, 0, 5})
+		}
+		return slices.Concat(testfile.MP4Ftyp(), moov, mdat)
+	}
+	probe := build(0, 0)
+	moov, moovLen := mp4FindBox(t, probe, 0, len(probe), "moov")
+	return build(uint32(moov+moovLen), uint32(bytes.Index(probe, []byte("mdat"))+4))
+}
+
+// A chunk offset at the point a write inserts bytes at names the byte that moves behind them: a tag
+// or chapter edit that grows a moov at its end keeps an offset naming the first byte behind it, the
+// first of bytes that form no atom or the header of the mdat that follows.
+func TestMP4OffsetAtAnInsertionPointMovesWithItsByte(t *testing.T) {
+	for name, edit := range map[string]func(*wl.Editor){
+		"a tag edit":     func(e *wl.Editor) { e.Set(tag.Title, "T") },
+		"a chapter edit": func(e *wl.Editor) { e.SetChapters(chaptersFromTitles("A", "B")...) },
+	} {
+		for layout, moovLast := range map[string]bool{"a last moov": true, "a moov the mdat follows": false} {
+			t.Run(name+" growing "+layout, func(t *testing.T) {
+				data := mp4ChunkBehindMoov(t, moovLast)
+				e := mustParseBytes(t, data).Edit()
+				edit(e)
+				plan, err := e.Prepare(wl.WithVerifyEssence())
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := applyToBytes(t, data, plan)
+				moov, moovLen := mp4FindBox(t, out, 0, len(out), "moov")
+				at := bytes.Index(out, []byte("stco"))
+				if got := int(binary.BigEndian.Uint32(out[at+12:])); got != moov+moovLen {
+					t.Errorf("the first chunk is at %d, want %d, the first byte behind the moov (operations %q)",
+						got, moov+moovLen, plan.Report().Operations)
+				}
+			})
+		}
+	}
+}
+
 // A plan reports an offset table shift only for a table an entry of which moves: none when the
-// audio sits ahead of the moov, and never the table of a chapter track the write replaces.
+// audio sits ahead of the moov, never the table of a chapter track the write replaces, and one whose
+// chunk lies behind the last atom, which a new chapter mdat moves where the moov keeps its length.
 func TestMP4OffsetShiftReportedOnlyWhenAnEntryMoves(t *testing.T) {
 	long := strings.Repeat("Longer ", 40)
 	title := func(e *wl.Editor) *wl.Editor { return e.Set(tag.Title, long) }
@@ -723,6 +772,30 @@ func TestMP4OffsetShiftReportedOnlyWhenAnEntryMoves(t *testing.T) {
 		return slices.Concat(testfile.MP4Ftyp(), testfile.MP4Atom("moov", testfile.MP4SoundTrak(-1, uint32(at))), audio)
 	}
 	udtaText := testfile.MP4AssembleUdta(mp4UdtaText("\xa9nam", mp4QTTextEntry(langUnd, "T")))
+	// A file ending in a moov and bytes that form no atom, the first track's chunk, with a chapter mdat
+	// ahead of the moov: a rewrite of titles as long marks that free, keeps the moov's length and moves
+	// the bytes behind the new chapter mdat.
+	retitle := func(e *wl.Editor) *wl.Editor { return e.SetChapters(chaptersFromTitles("C", "D")...) }
+	chapterAheadOfMoov := func() []byte {
+		tail := []byte{0, 0, 0, 5}
+		build := func(first uint32) []byte {
+			moov := testfile.MP4Atom("moov", slices.Concat(testfile.MP4SoundTrak(1, first), testfile.MP4SoundTrak(2, uint32(len(testfile.MP4Ftyp())+8))))
+			return slices.Concat(testfile.MP4Ftyp(), testfile.MP4Atom("mdat", bytes.Repeat([]byte{0xA7}, 120)), moov, tail)
+		}
+		data := build(uint32(len(build(0)) - len(tail)))
+		plan, err := chapters(mustParseBytes(t, data).Edit()).Prepare()
+		if err != nil {
+			t.Fatal(err)
+		}
+		written := applyToBytes(t, data, plan)
+		moov, moovLen := mp4FindBox(t, written, 0, len(written), "moov")
+		entry := binary.BigEndian.AppendUint32(nil, uint32(moov+moovLen+8))
+		if bytes.Count(written[moov:moov+moovLen], entry) != 1 {
+			t.Fatal("the chapter chunk offset is not unique in the moov")
+		}
+		moved := bytes.Replace(written[moov:moov+moovLen], entry, binary.BigEndian.AppendUint32(nil, uint32(moov+8)), 1)
+		return slices.Concat(written[:moov], written[moov+moovLen:len(written)-len(tail)], moved, tail)
+	}
 	for _, c := range []struct {
 		name string
 		data []byte
@@ -738,6 +811,9 @@ func TestMP4OffsetShiftReportedOnlyWhenAnEntryMoves(t *testing.T) {
 		{"chapter track, moov first", testfile.MP4QTFile([]int{0, 3000}, []string{"X", "Y"}), chapters, "1 offset table shift(s)"},
 		{"chpl alone, moov last", chplOnly(true), chapters, ""},
 		{"chpl alone, moov first", chplOnly(false), chapters, "1 offset table shift(s)"},
+		{"chapter rewrite keeping the moov's length", chapterAheadOfMoov(), retitle, "1 offset table shift(s)"},
+		{"ilst creation at the end of a last moov", mp4ChunkBehindMoov(t, true), title, "1 offset table shift(s)"},
+		{"ilst creation at the mdat that follows", mp4ChunkBehindMoov(t, false), title, "2 offset table shift(s)"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			plan, err := c.edit(mustParseBytes(t, c.data).Edit()).Prepare()

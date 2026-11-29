@@ -53,6 +53,9 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 	if !tagsChanged && !picturesChanged && !chaptersChanged && !syncedLyricsChanged && !legacyChange && !opts.PaddingExplicit && !encodingRewrite {
 		return core.NoOpPlan(report, edited.Identity.Size, base), nil
 	}
+	if err := id3.CheckRewrite(d.id3, d.moved); err != nil {
+		return nil, err
+	}
 	// Re-check the ID3 CTOC count at the codec boundary. Only a chapter edit re-renders
 	// the CTOC, so unchanged chapters can keep their source frames.
 	if chaptersChanged {

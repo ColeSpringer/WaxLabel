@@ -9,11 +9,12 @@ import (
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/mapping"
 )
 
 // PictureComment is the Vorbis comment name that carries base64-encoded cover art in Ogg
 // Vorbis and Opus. The value is a FLAC PICTURE block payload.
-const PictureComment = "METADATA_BLOCK_PICTURE"
+const PictureComment = mapping.VorbisPictureName
 
 // pictureCommentBase64Error is the warning message for a METADATA_BLOCK_PICTURE comment
 // whose value is not valid base64. The FLAC and Ogg parsers share it via

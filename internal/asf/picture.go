@@ -7,12 +7,13 @@ import (
 	"strings"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/mapping"
 	"github.com/colespringer/waxlabel/waxerr"
 )
 
 // WM/Picture: type, image length, UTF-16LE MIME and description (NUL-terminated),
 // then image bytes. Type codes match ID3 APIC / core.PictureType.
-const pictureName = "wm/picture"
+const pictureName = mapping.ASFPictureName
 
 // isPictureName: case-insensitive; Metadata Library uses the same name.
 func isPictureName(name string) bool {

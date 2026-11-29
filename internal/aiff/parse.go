@@ -163,12 +163,12 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 	// A non-audio chunk declared more bytes than the file holds and was clamped.
 	for _, id := range d.oversizedChunks {
-		warnings = core.Warn(warnings, core.WarnOversizedChunk,
-			fmt.Sprintf("the %q chunk declares more bytes than the file holds and was clamped to EOF", string(id[:])))
+		warnings = core.WarnNamed(warnings, core.WarnOversizedChunk,
+			fmt.Sprintf("the %q chunk declares more bytes than the file holds and was clamped to EOF", string(id[:])), textChunkName(id))
 	}
 	// A chunk declared the size-unknown sentinel, so everything past it was read as its
 	// body. Not truncation, but the reader loses whatever followed.
-	warnings = core.WarnUnknownSize(warnings, d.unknownSizeChunks)
+	warnings = core.WarnUnknownSize(warnings, d.unknownSizeChunks, textChunkName)
 
 	// Audio bytes: the SSND body past its 8-byte sub-header and the declared alignment
 	// bytes (bodyLen is EOF-clamped in walkChunks). buildTrack caps the declared count by
@@ -307,6 +307,15 @@ func soundDataStart(bodyOff, bodyLen int64) int64 {
 func isTextChunk(id string) bool {
 	_, ok := mapping.AIFFTextKey(id)
 	return ok
+}
+
+// textChunkName is what a warning quoting chunk id names: the chunk where it is a text field,
+// nothing where it is structure.
+func textChunkName(id [4]byte) []string {
+	if isTextChunk(string(id[:])) {
+		return []string{string(id[:])}
+	}
+	return nil
 }
 
 // isID3Chunk reports whether a chunk identifier holds an embedded ID3v2 tag.

@@ -27,6 +27,9 @@ type doc struct {
 	// leadingUnread is how many bytes of leadingID3 the parse could not read.
 	leadingUnread int64
 	streamAt      int64 // first block offset: past leadingID3 and any leading bytes kept with it
+	// stripRefusal is why a legacy strip, which drops the bytes ahead of streamAt, would drop a
+	// block of the stream ([damagedBlockAhead]); empty when it would not.
+	stripRefusal string
 
 	trailer tail.Trailer
 

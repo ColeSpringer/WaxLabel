@@ -39,6 +39,29 @@ func TestCheckItemSizes(t *testing.T) {
 	}
 }
 
+// TestBoxesPastA32BitSizeAreContentTooLarge: a box the write renders, or an enclosing one it
+// grows, past what a 32-bit size field holds is a write the file cannot take, refused as content
+// too large; a 64-bit size field holds it.
+func TestBoxesPastA32BitSizeAreContentTooLarge(t *testing.T) {
+	if err := checkBoxSize32(atomName("ilst"), 1<<32); !errors.Is(err, waxerr.ErrContentTooLarge) {
+		t.Errorf("an ilst of 4 GiB: err = %v, want ErrContentTooLarge", err)
+	}
+	if err := checkBoxSize32(atomName("ilst"), 1<<32-1); err != nil {
+		t.Errorf("an ilst a byte short of 4 GiB: err = %v", err)
+	}
+	moov := atomRef{name: atomName("moov"), headerLen: 8, size: 0xFFFFFF00}
+	if err := checkSizes([]atomRef{moov}, 0x200); !errors.Is(err, waxerr.ErrContentTooLarge) {
+		t.Errorf("a moov grown past 4 GiB: err = %v, want ErrContentTooLarge", err)
+	}
+	if err := checkSizes([]atomRef{moov}, 0xFF); err != nil {
+		t.Errorf("a moov grown to a byte short of 4 GiB: err = %v", err)
+	}
+	moov.headerLen = 16
+	if err := checkSizes([]atomRef{moov}, 0x200); err != nil {
+		t.Errorf("a moov with a 64-bit size grown past 4 GiB: err = %v", err)
+	}
+}
+
 // TestReadPayloadWholeFailsLoudOnOversize: a node whose declared payload exceeds the cap
 // must fail with ErrSizeTooLarge before reading or allocating, not truncate to the cap.
 func TestReadPayloadWholeFailsLoudOnOversize(t *testing.T) {

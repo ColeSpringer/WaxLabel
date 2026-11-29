@@ -78,11 +78,7 @@ func (d *Document) Pictures() []Picture {
 	if d.zero() {
 		return nil
 	}
-	pics := clonePicturesDeep(d.media.Pictures)
-	for i := range pics {
-		core.SniffStored(&pics[i])
-	}
-	return pics
+	return settledPictures(d.media.Pictures)
 }
 
 // Chapters returns a detached copy in file order. Not in TagSet.
@@ -127,6 +123,41 @@ func (d *Document) Lyrics() []Lyrics {
 	return core.TextItemsAs[Lyrics](d.media.Lyrics)
 }
 
+// LegacyContent is what one legacy container holds beside the values [Document.Families] shows for
+// it.
+type LegacyContent struct {
+	Family       Family
+	Pictures     []Picture
+	Chapters     []Chapter
+	SyncedLyrics []SyncedLyrics
+	// Comments and Lyrics are its comment and lyric items, an ID3v2 tag's COMM and USLT frames, in
+	// the order it holds them, with the descriptions and languages the family view leaves out.
+	Comments []Comment
+	Lyrics   []Lyrics
+}
+
+// LegacyContent returns the content of each legacy container that holds any, in file order: a
+// stray leading ID3v2 tag, and the cover items of an APEv2 tag that is legacy. Deep copies, the
+// pictures settled as [Document.Pictures] settles them. An ID3v1 tag holds none. A Lyrics3 block
+// is not read; [Document.HasOpaqueLegacyContent] reports it and all else nothing reads.
+func (d *Document) LegacyContent() []LegacyContent {
+	if d.zero() || len(d.media.Legacy) == 0 {
+		return nil
+	}
+	out := make([]LegacyContent, len(d.media.Legacy))
+	for i, l := range d.media.Legacy {
+		out[i] = LegacyContent{
+			Family:       l.Family,
+			Pictures:     settledPictures(l.Pictures),
+			Chapters:     core.CloneChapters(l.Chapters),
+			SyncedLyrics: core.CloneSyncedLyrics(l.SyncedLyrics),
+			Comments:     core.TextItemsAs[Comment](l.Comments),
+			Lyrics:       core.TextItemsAs[Lyrics](l.Lyrics),
+		}
+	}
+	return out
+}
+
 // Families returns which family supplied each canonical value and whether it won.
 func (d *Document) Families() []FamilyValue {
 	if d.zero() {
@@ -151,7 +182,8 @@ func (d *Document) LegacyOnlyKeys() []tag.Key {
 
 // HasOpaqueLegacyContent reports non-tag legacy content (APEv2 binary, a Lyrics3
 // block, leading ID3v2 pictures/chapters/lyrics or bytes kept with that tag, or
-// unreadable container). Safe fix keeps it.
+// unreadable container). Safe fix keeps it. [Document.LegacyContent] returns the
+// legacy content that is read.
 func (d *Document) HasOpaqueLegacyContent() bool {
 	if d.zero() {
 		return false
@@ -247,9 +279,9 @@ func (d *Document) Edit() *Editor {
 	}
 }
 
-// clonePicturesDeep returns a fully detached copy (including Data). Public
-// [Pictures] uses this; hot paths use shallow [core.ClonePictures].
-func clonePicturesDeep(ps []core.Picture) []Picture {
+// settledPictures returns a fully detached copy of ps (including Data), MIME and dimensions
+// reconciled with the bytes ([core.SniffStored]). Hot paths use shallow [core.ClonePictures].
+func settledPictures(ps []core.Picture) []Picture {
 	if ps == nil {
 		return nil
 	}
@@ -257,6 +289,7 @@ func clonePicturesDeep(ps []core.Picture) []Picture {
 	for i, p := range ps {
 		c := p.CloneMeta() // structural fields; Data still shared at this point
 		c.Data = append([]byte(nil), p.Data...)
+		core.SniffStored(&c)
 		out[i] = c
 	}
 	return out

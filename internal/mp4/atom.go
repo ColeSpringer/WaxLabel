@@ -230,7 +230,20 @@ type offsetTable struct {
 	entryPrefix int64
 	verFlags    [4]byte  // the FullBox version/flags following the header
 	entries     []uint64 // chunk offsets
+	// external is set for a track whose samples lie in another file, as its dref says: its offsets
+	// name that file's bytes.
+	external bool
+	// lengths are a sound track's chunk byte lengths, as the sizes of their samples sum, or
+	// unknownLength past where the parse stopped reading its sample tables; nil for another table,
+	// and for one whose sample table has no stsc or stsz to give its chunks bytes.
+	lengths []int64
+	// sound marks a sound track's table: with no lengths its chunks hold no bytes, where another
+	// table's hold bytes the parse does not size.
+	sound bool
 }
+
+// unknownLength is the length of a chunk whose sample sizes the parse did not read.
+const unknownLength = -1
 
 func (t offsetTable) id() string { return string(t.name[:]) }
 

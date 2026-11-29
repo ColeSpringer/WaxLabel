@@ -39,8 +39,7 @@ func planChapters(d *doc, base, edited *core.Media, needIlst, picturesChanged bo
 		return nil, err
 	}
 	edits := append([]edit{reg.edit()}, cu.extra...)
-	first := firstOffset(edits)
-	edits, delta, err := closeMoov(d, edits)
+	edits, delta, rel, err := closeMoov(d, edits)
 	if err != nil {
 		return nil, err
 	}
@@ -52,7 +51,7 @@ func planChapters(d *doc, base, edited *core.Media, needIlst, picturesChanged bo
 	report.BytesAfter = d.size + delta
 	report.PaddingAfter = reg.freeContent
 	report.Warnings = reducedTextWarnings(paddingClampWarning(report.Warnings, reg.paddingClamped), cu.reduced)
-	report.Operations = append(chapterOps(d, edited, needIlst, delta, first), cu.ops...)
+	report.Operations = append(chapterOps(d, edited, needIlst, rel), cu.ops...)
 	if n := truncatedTitleCount(edited.Chapters); n > 0 {
 		report.Warnings = core.Warn(report.Warnings, core.WarnChapterTitleTruncated,
 			fmt.Sprintf("%d chapter title(s) trimmed to %d bytes (the Nero chpl length prefix is one byte)", n, titleByteMax))
@@ -61,7 +60,7 @@ func planChapters(d *doc, base, edited *core.Media, needIlst, picturesChanged bo
 	// chapter track, so there is none to leave stale.
 
 	// The written chpl round-trips through its 100 ns / 255-byte encoding.
-	result := tagResult(edited, d, cu.stores(d, needIlst), newShifts(edits), chplRoundTrip(edited.Chapters))
+	result := tagResult(edited, d, cu.stores(d, needIlst), rel, chplRoundTrip(edited.Chapters))
 	report.Warnings = droppedDupWarnings(report.Warnings, d, base, result, cu.textDups, true)
 	return &core.WritePlan{Segments: segs, NoOp: false, Report: report, Result: result}, nil
 }
@@ -374,7 +373,7 @@ func truncatedTitleCount(chapters []core.Chapter) int {
 }
 
 // chapterOps describes the chapter rewrite for the report.
-func chapterOps(d *doc, edited *core.Media, needIlst bool, delta, insertion int64) []string {
+func chapterOps(d *doc, edited *core.Media, needIlst bool, rel relocation) []string {
 	var ops []string
 	switch {
 	case len(edited.Chapters) == 0:
@@ -387,7 +386,7 @@ func chapterOps(d *doc, edited *core.Media, needIlst bool, delta, insertion int6
 	if needIlst {
 		ops = append(ops, "ilst rewrite")
 	}
-	ops = appendShiftOp(ops, d, delta, insertion, nil)
+	ops = appendShiftOp(ops, d, rel, nil)
 	if len(edited.Pictures) > 0 {
 		ops = append(ops, fmt.Sprintf("pictures: %d", len(edited.Pictures)))
 	}

@@ -65,11 +65,15 @@ const (
 	WarnDuplicatePicture
 	// WarnMultipleFrontCovers: edit added second front cover. Plan; matches linter code.
 	WarnMultipleFrontCovers
-	// WarnPictureMetadataDropped: destination drops picture role/description. Plan; Warning.Keys.
+	// WarnPictureMetadataDropped: destination drops picture role/description, or under
+	// [WriteOptions.AllowUnwritableDrop] an added picture's description no format stores is
+	// cleared. Plan; keyless.
 	WarnPictureMetadataDropped
 	// WarnLegacyConflict: edit diverges from preserved legacy container. Plan; remedy --legacy strip.
 	WarnLegacyConflict
-	// WarnValueDropped: value cannot be encoded; lost on write. Plan; Warning.Keys; --strict.
+	// WarnValueDropped: value cannot be encoded; lost on write. Under
+	// [WriteOptions.AllowUnwritableDrop] also the edit of a key that is no key, or whose values
+	// or qualifiers no writer stores as given. Plan; Warning.Keys; --strict.
 	WarnValueDropped
 	// WarnNativeValueReduced: multi-value reduced in native slot; full set in ID3. Write path.
 	WarnNativeValueReduced
@@ -95,7 +99,9 @@ const (
 	WarnSyncedLyricsMetadataDropped
 	// WarnSyncedLyricsTimestampClamped: SYLT/LRC timestamp clamped. Write path; keyless.
 	WarnSyncedLyricsTimestampClamped
-	// WarnInvalidTagKey: Vorbis name not mappable to canonical key; preserved in file. Read; keyless.
+	// WarnInvalidTagKey: native field the canonical tags do not carry; preserved in file. Its name
+	// maps to no key, or it is an MP4 keys item holding no text where a key would show it
+	// (Warning.Keys where that key is a known one). Read; Warning.NativeNames.
 	WarnInvalidTagKey
 	// WarnNumberTotalConflict: the total a number holds ("3/12", "3 of 12") and the explicit total
 	// disagree, or the total is cleared beside it. Edit only; Warning.Keys; not --strict.
@@ -106,11 +112,17 @@ const (
 	WarnChapterOverlapReconciled
 	// WarnSyncedLyricsTruncated: per-set line cap exceeded on read (SYLT/LRC). Read; keyless.
 	WarnSyncedLyricsTruncated
-	// WarnSyncedLyricsUnsupported: no synced-lyrics store; whole set dropped. Plan discard; keyless; --strict.
+	// WarnSyncedLyricsUnsupported: no synced-lyrics store; whole set dropped. Under
+	// [WriteOptions.AllowUnwritableDrop] also a set no writer stores as given, or the sets past
+	// the count the format holds. Plan discard; keyless; --strict.
 	WarnSyncedLyricsUnsupported
-	// WarnPictureUnsupported: format cannot store cover; picture dropped. Plan discard; keyless; --strict.
+	// WarnPictureUnsupported: format cannot store cover; picture dropped. Under
+	// [WriteOptions.AllowUnwritableDrop] also an added picture no writer stores as given (a
+	// second icon, past the format's size, no recognized image). Plan discard; keyless; --strict.
 	WarnPictureUnsupported
-	// WarnChaptersUnsupported: no chapter store; list dropped. Plan discard; keyless; --strict.
+	// WarnChaptersUnsupported: no chapter store; list dropped. Under
+	// [WriteOptions.AllowUnwritableDrop] also a list no writer stores as given (its text, its
+	// times, its count). Plan discard; keyless; --strict.
 	WarnChaptersUnsupported
 	// WarnMP4MultiValue: MP4 multi-value round-trips but many readers show first only. Plan; Warning.Keys; not --strict.
 	WarnMP4MultiValue
@@ -140,7 +152,9 @@ const (
 	WarnMalformedTagEntryDropped
 	// WarnUnknownChunkSize: 0xFFFFFFFF chunk size; rest of file taken as body. Read; info severity.
 	WarnUnknownChunkSize
-	// WarnOutputGainUnsupported: output gain dropped (format stores none). Plan discard; --strict.
+	// WarnOutputGainUnsupported: output gain dropped (format stores none). Under
+	// [WriteOptions.AllowUnwritableDrop] also a gain outside its field, or one an R128 tag
+	// cannot be rebased for. Plan discard; --strict.
 	WarnOutputGainUnsupported
 	// WarnOutputGainR128Tags: R128 tags not rebased after gain edit ([WriteOptions.KeepR128Gains]). Advisory.
 	WarnOutputGainR128Tags
@@ -297,8 +311,17 @@ func (c WarningCode) String() string {
 type Warning struct {
 	Code    WarningCode
 	Message string
-	// Keys: canonical keys for keyed warnings (--strict). Empty when keyless.
+	// Keys: canonical keys for keyed warnings (--strict). Empty when keyless. A key an edit
+	// authored is given as authored, valid or not ([WarnValueDropped] for a key that is none). A
+	// legacy container's warning has none, its fields being no tags of the file ([LegacyWarnings]).
 	Keys []tag.Key
+	// NativeNames: the names the file gives the fields the warning names, each once, whole and in
+	// file order, every one where Message names only the first; a field named only through its key
+	// in Keys, or in prose, is left out. An ID3v2.2 frame is named as the native frame list and the
+	// message name it: by its v2.3 ID, or by its own ID space-padded where v2.3 has none. An ID the
+	// frame walk cannot read (a byte outside printable ASCII, a header the tag ends inside) is named
+	// by its bytes. Not sanitized: escape one before printing it ([tag.SanitizeLine]).
+	NativeNames []string
 }
 
 // String renders "[code] message": [Warning.Text], sanitized via [tag.SanitizeLine].
@@ -392,11 +415,48 @@ func WarnTrailing(ws []Warning, n int64, subject, what string) []Warning {
 	return Warn(ws, WarnTrailingBytes, fmt.Sprintf("%d byte(s) %s %s; preserved verbatim", n, subject, what))
 }
 
-// WarnInvalidKey appends WarnInvalidTagKey for an unmappable native name, quoted so that
-// whitespace at its edge shows.
-func WarnInvalidKey(ws []Warning, name string) []Warning {
-	return Warn(ws, WarnInvalidTagKey,
-		`tag key not represented in canonical tags (not carried): "`+WarnSnippet(name)+`"`)
+// WarnNamed appends a warning about the native fields names lists, keyed by keys. NativeNames
+// holds each name once, in order. Callers name entries the reader keeps, so its element cap
+// ([bits.Limits.MaxElements]) bounds NativeNames however many entries the file holds.
+func WarnNamed(ws []Warning, code WarningCode, msg string, names []string, keys ...tag.Key) []Warning {
+	return append(ws, Warning{Code: code, Message: msg, Keys: keys, NativeNames: distinct(names)})
+}
+
+// distinct returns names without repeats, each at its first place.
+func distinct(names []string) []string {
+	if len(names) < 2 {
+		return names
+	}
+	seen := make(map[string]bool, len(names))
+	out := make([]string, 0, len(names))
+	for _, n := range names {
+		if !seen[n] {
+			seen[n] = true
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// LegacyWarnings marks ws, raised reading block, a legacy container, as that block's: each message
+// names it legacy, the code and native names stay those a file owning the block warns with, and
+// Keys go. Keys name the file's own tags, none of which is at fault, so a legacy warning keyed
+// ARTIST would read as one about the file's ARTIST (in JSON and as a lint finding's key); the
+// message, and native names where the owner gives them, still name the field. ws is changed in
+// place.
+func LegacyWarnings(ws []Warning, block string) []Warning {
+	for i := range ws {
+		ws[i].Message = block + " (legacy): " + ws[i].Message
+		ws[i].Keys = nil
+	}
+	return ws
+}
+
+// WarnInvalidKey appends WarnInvalidTagKey for a native name the canonical tags do not carry,
+// quoted so that whitespace at its edge shows, keyed by keys.
+func WarnInvalidKey(ws []Warning, name string, keys ...tag.Key) []Warning {
+	return WarnNamed(ws, WarnInvalidTagKey,
+		`tag key not represented in canonical tags (not carried): "`+WarnSnippet(name)+`"`, []string{name}, keys...)
 }
 
 // WarnUnseparatedEntry: one WarnMalformedTagEntry for unseparated comment entries (aggregated).
@@ -411,11 +471,16 @@ func WarnUnseparatedEntry(ws []Warning, first string, n int) []Warning {
 	return Warn(ws, WarnMalformedTagEntry, msg)
 }
 
-// WarnUnknownSize appends WarnUnknownChunkSize for 0xFFFFFFFF chunk sizes.
-func WarnUnknownSize(ws []Warning, ids [][4]byte) []Warning {
+// WarnUnknownSize appends WarnUnknownChunkSize for 0xFFFFFFFF chunk sizes. names gives the
+// NativeNames of a chunk that is a field (an AIFF text chunk); nil where no chunk is one.
+func WarnUnknownSize(ws []Warning, ids [][4]byte, names func(id [4]byte) []string) []Warning {
 	for _, id := range ids {
-		ws = Warn(ws, WarnUnknownChunkSize,
-			fmt.Sprintf("the %q chunk declares the 0xFFFFFFFF size-unknown value; its extent was taken as the rest of the file, so any chunk after it is not read", string(id[:])))
+		var named []string
+		if names != nil {
+			named = names(id)
+		}
+		ws = WarnNamed(ws, WarnUnknownChunkSize,
+			fmt.Sprintf("the %q chunk declares the 0xFFFFFFFF size-unknown value; its extent was taken as the rest of the file, so any chunk after it is not read", string(id[:])), named)
 	}
 	return ws
 }
@@ -558,7 +623,7 @@ func AppendDuplicateBlockDropped(ws []Warning, container string, before, written
 			container, strings.Join(names, ", ")), keys...)
 }
 
-// CloneWarnings deep-copies warnings and their Keys slices. Nil/empty in, nil out.
+// CloneWarnings deep-copies warnings and their Keys and NativeNames slices. Nil/empty in, nil out.
 func CloneWarnings(ws []Warning) []Warning {
 	if len(ws) == 0 {
 		return nil
@@ -566,6 +631,7 @@ func CloneWarnings(ws []Warning) []Warning {
 	out := slices.Clone(ws)
 	for i := range out {
 		out[i].Keys = slices.Clone(out[i].Keys)
+		out[i].NativeNames = slices.Clone(out[i].NativeNames)
 	}
 	return out
 }

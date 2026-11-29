@@ -96,9 +96,8 @@ type doc struct {
 	// Clone shares it.
 	trackAudio map[uint64]bool
 
-	// essence-digest config, captured from the first audio track. sampleRate is the
-	// SamplingFrequency element, not the played rate an SBR track reports; changing
-	// the salt would change every stored digest.
+	// essence-digest config: the first audio track's CodecID and what its Audio element states,
+	// whatever the track reports. Changing the salt would change every stored digest.
 	codecID    string
 	sampleRate int
 	channels   int

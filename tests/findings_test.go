@@ -118,7 +118,8 @@ func TestAddedPictureValidation(t *testing.T) {
 }
 
 // RemovePictures evaluates the caller's match predicate exactly once per picture, including
-// pictures added on the same editor.
+// pictures added on the same editor, and so does ReplacePictures; neither asks about a picture a
+// replacement took out.
 func TestRemovePicturesMatchOnce(t *testing.T) {
 	doc := mustParseFile(t, sampleFLAC)
 	base := len(doc.Pictures())
@@ -129,6 +130,13 @@ func TestRemovePicturesMatchOnce(t *testing.T) {
 	ed.RemovePictures(func(wl.Picture) bool { calls++; return false })
 	if want := base + 2; calls != want {
 		t.Errorf("match called %d times, want %d (exactly once per picture)", calls, want)
+	}
+	ed.ReplacePictures(func(wl.Picture) bool { return true }, wl.Picture{Type: wl.PicFrontCover, Data: testfile.JPEG()})
+	calls = 0
+	ed.RemovePictures(func(wl.Picture) bool { calls++; return false }).
+		ReplacePictures(func(wl.Picture) bool { calls++; return false }, wl.Picture{Type: wl.PicBackCover, Data: testfile.JPEG()})
+	if calls != 2 {
+		t.Errorf("after a replacement of every picture: match called %d times, want once by each call", calls)
 	}
 }
 

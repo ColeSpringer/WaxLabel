@@ -3,6 +3,7 @@ package aiff
 import (
 	"bytes"
 	"context"
+	"errors"
 	"slices"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/testfile"
 	"github.com/colespringer/waxlabel/tag"
+	"github.com/colespringer/waxlabel/waxerr"
 )
 
 // aiffComm is a minimal COMM chunk: 2 channels, 8 frames, 16-bit, 44100 Hz.
@@ -142,5 +144,14 @@ func TestAIFFTrailerSurvivesEditByteForByte(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestAssembleRefusesAChunkPast4GiB: a chunk the write would size past what an IFF chunk's 32-bit
+// size field holds is a write the file cannot take, refused as content too large.
+func TestAssembleRefusesAChunkPast4GiB(t *testing.T) {
+	_, _, err := assemble(&doc{}, []outChunk{{id: [4]byte{'S', 'S', 'N', 'D'}, bodyLen: 1 << 32}})
+	if !errors.Is(err, waxerr.ErrContentTooLarge) {
+		t.Errorf("an SSND chunk of 4 GiB: err = %v, want ErrContentTooLarge", err)
 	}
 }

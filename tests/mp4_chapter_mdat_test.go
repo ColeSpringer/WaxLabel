@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -276,29 +277,120 @@ func TestMP4ChapterRewriteReclaimsAnUnsizedChapterMdat(t *testing.T) {
 	}
 }
 
-// Bytes behind the last whole atom that a table names stay where the table says: nothing moves
-// them, so the chapter mdat goes after them, not ahead.
-func TestMP4ChapterMdatStaysBehindBytesATableNames(t *testing.T) {
-	media := bytes.Repeat([]byte{0xD4}, 64)
+// mp4ReachingTail is a tagged file ending in tail whose first sound track has its one chunk at reach
+// bytes past where tail starts, and whose second track has its chunk in the mdat.
+func mp4ReachingTail(tail []byte, reach int) []byte {
 	build := func(first, second uint32) []byte {
-		moov := testfile.MP4Atom("moov", slices.Concat(testfile.MP4SoundTrak(1, first), testfile.MP4SoundTrak(2, second)))
-		return slices.Concat(testfile.MP4Ftyp(), moov, testfile.MP4Atom("mdat", bytes.Repeat([]byte{0xA7}, 120)),
-			[]byte{0, 0, 0, 0, 'j', 'u', 'n', 'k'}, media)
+		udta := testfile.MP4Atom("udta", testfile.MP4Meta(testfile.MP4HdlrMdir(), testfile.MP4Ilst(testfile.MP4Text("\xa9nam", "T"))))
+		moov := testfile.MP4Atom("moov", slices.Concat(testfile.MP4SoundTrak(1, first), testfile.MP4SoundTrak(2, second), udta))
+		return slices.Concat(testfile.MP4Ftyp(), moov, testfile.MP4Atom("mdat", bytes.Repeat([]byte{0xA7}, 120)), tail)
 	}
 	probe := build(0, 0)
-	data := build(uint32(bytes.Index(probe, []byte("mdat"))+4), uint32(bytes.Index(probe, []byte("junk"))+4))
-	plan, err := mustParseBytes(t, data).Edit().SetChapters(chaptersFromTitles("A", "B")...).Prepare()
-	if err != nil {
-		t.Fatal(err)
+	return build(uint32(len(probe)-len(tail)+reach), uint32(bytes.Index(probe, []byte("mdat"))+4))
+}
+
+// firstChunkFromEnd is how far before the end of the file the first stco entry lies.
+func firstChunkFromEnd(data []byte) int {
+	at := bytes.Index(data, []byte("stco"))
+	return len(data) - int(binary.BigEndian.Uint32(data[at+12:]))
+}
+
+// A chunk offset at or past where a chapter mdat goes moves with the bytes there, which go behind
+// the mdat: the payload of a box that runs to the end of the file, whose size took in an mdat written
+// behind it, so that each rewrite left the last one's samples, and a place past the end of the file,
+// where the samples would have been read as the track's audio.
+func TestMP4ChapterMdatGoesAheadOfBytesATableNames(t *testing.T) {
+	for name, c := range map[string]struct {
+		tail  []byte
+		reach int
+	}{
+		"a box of declared size 0": {append([]byte{0, 0, 0, 0, 'j', 'u', 'n', 'k'}, bytes.Repeat([]byte{0xD4}, 64)...), 8},
+		"past the end of the file": {nil, 20},
+	} {
+		t.Run(name, func(t *testing.T) {
+			data := mp4ReachingTail(c.tail, c.reach)
+			out := data
+			var sizes []int
+			for _, titles := range [][]string{{"A", "B"}, {"C", "D"}, nil} {
+				plan, err := mustParseBytes(t, out).Edit().SetChapters(chaptersFromTitles(titles...)...).Prepare(wl.WithVerifyEssence())
+				if err != nil {
+					t.Fatalf("chapters %q: %v", titles, err)
+				}
+				out = applyToBytes(t, out, plan)
+				sizes = append(sizes, len(out))
+				chs := mustParseBytes(t, out).Chapters()
+				if len(chs) != len(titles) || !bytes.HasSuffix(out, c.tail) || firstChunkFromEnd(out) != firstChunkFromEnd(data) {
+					t.Errorf("chapters %q: %d read back, tail last %v, the offset %d bytes from the end (was %d)",
+						titles, len(chs), bytes.HasSuffix(out, c.tail), firstChunkFromEnd(out), firstChunkFromEnd(data))
+				}
+			}
+			if sizes[0] != sizes[1] || sizes[2] != len(data) {
+				t.Errorf("sizes after two writes and a clear %v, want the two equal and the source's %d", sizes, len(data))
+			}
+		})
 	}
-	out := applyToBytes(t, data, plan)
-	first := bytes.Index(out, []byte("stco"))
-	second := first + 4 + bytes.Index(out[first+4:], []byte("stco"))
-	at := int(binary.BigEndian.Uint32(out[second+12:]))
-	if at+len(media) > len(out) || !bytes.Equal(out[at:at+len(media)], media) {
-		t.Errorf("the second track's chunk offset %d no longer points at its media", at)
+}
+
+// An MP4 ending in bytes that form no atom, with a chunk offset at the first of them or past the end
+// of the file: every edit writes, the bytes stay last and the offset stays as far from the end of the
+// file as it was. A chapter mdat goes ahead of them, as behind them no read finds it.
+func TestMP4EndingInBytesThatFormNoAtom(t *testing.T) {
+	tail := []byte{0, 0, 0, 5}
+	chaptered := testfile.MP4QTFile([]int{0, 3000}, []string{"One", "Two"},
+		testfile.MP4Meta(testfile.MP4HdlrMdir(), testfile.MP4Ilst(testfile.MP4Text("\xa9ART", "Artist"))))
+	type write func(*wl.Document) (*wl.Plan, error)
+	edit := func(change func(*wl.Editor)) write {
+		return func(doc *wl.Document) (*wl.Plan, error) {
+			e := doc.Edit()
+			change(e)
+			return e.Prepare(wl.WithVerifyEssence())
+		}
 	}
-	if chs := mustParseBytes(t, out).Chapters(); len(chs) != 2 {
-		t.Errorf("chapters %+v", chs)
+	chapters := func(titles ...string) write {
+		return edit(func(e *wl.Editor) { e.SetChapters(chaptersFromTitles(titles...)...) })
+	}
+	cover := wl.Picture{Type: wl.PicFrontCover, MIME: "image/png", Data: testfile.PNG()}
+	for _, c := range []struct {
+		name    string
+		inPlace bool
+		writes  []write
+	}{
+		{"a title that fits in place", true, []write{edit(func(e *wl.Editor) { e.Set(tag.Title, "U") })}},
+		{"a title that grows the moov", false, []write{edit(func(e *wl.Editor) { e.Set(tag.Title, strings.Repeat("Long ", 2000)) })}},
+		{"a cover", false, []write{edit(func(e *wl.Editor) { e.AddPicture(cover) })}},
+		{"a comment and lyrics", false, []write{edit(func(e *wl.Editor) {
+			e.Add(tag.Comment, "C").SetLyrics(wl.Lyrics{Text: "L", Description: "d", Language: "fra"})
+		})}},
+		{"a copy with chapters", false, []write{func(doc *wl.Document) (*wl.Plan, error) {
+			plan, _, err := mustParseBytes(t, chaptered).PrepareTransfer(doc, wl.WithVerifyEssence())
+			return plan, err
+		}}},
+		{"chapters written, rewritten and cleared", false, []write{chapters("A", "B"), chapters("C", "D"), chapters()}},
+	} {
+		for at, reach := range map[string]int{"at the first of them": 0, "past the end": 100} {
+			t.Run(c.name+", an offset "+at, func(t *testing.T) {
+				data := mp4ReachingTail(tail, reach)
+				out := data
+				for i, w := range c.writes {
+					plan, err := w(mustParseBytes(t, out))
+					if err != nil {
+						t.Fatalf("write %d: %v", i, err)
+					}
+					out = applyToBytes(t, out, plan)
+					re := mustParseBytes(t, out)
+					// The audio's mdat and, with chapters, the one of their samples: none is left behind.
+					mdats := 1 + min(len(re.Chapters()), 1)
+					if !bytes.HasSuffix(out, tail) || !hasWarning(re, wl.WarnTrailingBytes) ||
+						firstChunkFromEnd(out) != firstChunkFromEnd(data) || bytes.Count(out, []byte("mdat")) != mdats {
+						t.Errorf("write %d: tail last %v, reported %v, the offset %d bytes from the end (was %d), %d mdat atoms (want %d)",
+							i, bytes.HasSuffix(out, tail), hasWarning(re, wl.WarnTrailingBytes),
+							firstChunkFromEnd(out), firstChunkFromEnd(data), bytes.Count(out, []byte("mdat")), mdats)
+					}
+				}
+				if c.inPlace && len(out) != len(data) {
+					t.Errorf("%d bytes written, want the source's %d", len(out), len(data))
+				}
+			})
+		}
 	}
 }

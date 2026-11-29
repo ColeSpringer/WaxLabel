@@ -649,13 +649,65 @@ func TestMatroskaFLACGeometryFromStreamInfo(t *testing.T) {
 		if digest(tc.src).Equal(digest(whole)) {
 			t.Errorf("%s: the essence digest is the one of the file that states its geometry", tc.name)
 		}
-		// ffprobe states no sample width for FLAC.
 		if _, err := exec.LookPath("ffprobe"); err == nil || ffmpegRequired() {
 			requireTool(t, "ffprobe")
-			if rate, channels, _ := ffprobeAudio(t, writeTempFile(t, "voided.mka", tc.src)); rate != track.SampleRate || channels != track.Channels {
-				t.Errorf("%s: ffprobe reads %d Hz, %d ch", tc.name, rate, channels)
+			if p := ffprobeStream(t, writeTempFile(t, "voided.mka", tc.src)); p.SampleRate != track.SampleRate || p.Channels != track.Channels || p.BitsPerRawSample != track.BitsPerSample {
+				t.Errorf("%s: ffprobe reads %d Hz, %d ch, %d-bit", tc.name, p.SampleRate, p.Channels, p.BitsPerRawSample)
 			}
 		}
+	}
+}
+
+// A FLAC track's geometry is the STREAMINFO's, behind a block header or alone, over a track header
+// that disagrees with it in every field, OutputSamplingFrequency too: the file reads what ffmpeg
+// decodes.
+func TestMatroskaDifferentialFLACStreamInfoOutranksTheTrackHeader(t *testing.T) {
+	src := readFixture(t, sampleMKA)
+	_, segData, segEnd, _ := elemRange(src, 0, len(src), testfile.IDSegment, nil)
+	cluster, _, clusterEnd, ok := elemRange(src, segData, segEnd, testfile.IDCluster, nil)
+	_, ps, pe, ok2 := elemRange(src, segData, segEnd, idCodecPrivate, map[uint64]bool{testfile.IDTracks: true, testfile.IDTrackEntry: true})
+	if !ok || !ok2 || pe-ps != 42 {
+		t.Fatal("sample.mka: no Cluster, or no 42-byte CodecPrivate in its TrackEntry")
+	}
+	header := testfile.El(idAudio, mkFloat(idSampFreq, 48000), mkFloat(idOutSampFreq, 96000), testfile.Uint(idChannels, 1), testfile.Uint(idBitDepth, 24))
+	for _, tc := range []struct {
+		name    string
+		private []byte
+	}{
+		{"the marker form", src[ps:pe]},
+		{"other bytes in place of the marker", concat([]byte("FLAC"), src[ps+4:pe])},
+		{"the STREAMINFO alone", src[ps+8 : pe]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry := testfile.El(testfile.IDTrackEntry, testfile.Uint(idTrackNumber, 1), testfile.Uint(testfile.IDTrackType, 2),
+				mkStr(testfile.IDCodecID, "A_FLAC"), header, testfile.El(idCodecPrivate, tc.private))
+			data := concat(testfile.EBMLHeader("matroska"), testfile.El(testfile.IDSegment, testfile.El(testfile.IDTracks, entry), src[cluster:clusterEnd]))
+			tr := mustParseBytes(t, data).Properties().First()
+			if tr.SampleRate != 44100 || tr.Channels != 2 || tr.BitsPerSample != 16 {
+				t.Errorf("%d Hz, %d ch, %d-bit; want the STREAMINFO's 44100 Hz, 2 ch, 16-bit", tr.SampleRate, tr.Channels, tr.BitsPerSample)
+			}
+			requireTool(t, "ffprobe")
+			if p := ffprobeStream(t, writeTempFile(t, "flac.mka", data)); p.SampleRate != tr.SampleRate || p.Channels != tr.Channels || p.BitsPerRawSample != tr.BitsPerSample {
+				t.Errorf("ffprobe reads %d Hz, %d ch, %d-bit", p.SampleRate, p.Channels, p.BitsPerRawSample)
+			}
+		})
+	}
+}
+
+// A FLAC CodecPrivate is read only as far as its STREAMINFO, so one declaring megabytes more is read
+// as a bounded prefix rather than allocated whole. The answer must be the same as for the short form.
+func TestMatroskaLargeFLACCodecPrivateReadsPrefixOnly(t *testing.T) {
+	// 44100 Hz, 2 channels, 16 bits.
+	info := make([]byte, 34)
+	info[10], info[11], info[12], info[13] = 0x0A, 0xC4, 0x42, 0xF0
+	short, long := shortAndPadded(t, "A_FLAC", concat([]byte("fLaC"), []byte{0, 0, 0, 34}, info),
+		mkFloat(idSampFreq, 48000), testfile.Uint(idChannels, 1), testfile.Uint(idBitDepth, 24))
+	if long.SampleRate != short.SampleRate || long.Channels != short.Channels || long.BitsPerSample != short.BitsPerSample {
+		t.Errorf("padded CodecPrivate read as %d Hz, %d ch, %d-bit; want the short form's %d Hz, %d ch, %d-bit",
+			long.SampleRate, long.Channels, long.BitsPerSample, short.SampleRate, short.Channels, short.BitsPerSample)
+	}
+	if long.SampleRate != 44100 || long.Channels != 2 || long.BitsPerSample != 16 {
+		t.Errorf("track = %d Hz, %d ch, %d-bit; want the STREAMINFO's 44100 Hz, 2 ch, 16-bit", long.SampleRate, long.Channels, long.BitsPerSample)
 	}
 }
 

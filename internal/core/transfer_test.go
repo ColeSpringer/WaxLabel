@@ -1777,3 +1777,55 @@ func TestCarryTextItems(t *testing.T) {
 		t.Errorf("two items of one text: %+v", twice)
 	}
 }
+
+// A chapter list regraded dropped is one item with the reason, split or not, and is left
+// unwritten: the reconcile and a second projection of the report keep it dropped.
+func TestWithChaptersDropped(t *testing.T) {
+	caps := writableCaps(FormatMatroska)
+	caps.Chapters.ChapterLoss = ChapterLossStartTitleOnly
+	src := &Media{
+		Tags:     tagsOf("TITLE", "T"),
+		Chapters: []Chapter{{Title: "kept"}, {Start: time.Second, Title: "lossy", Language: "eng"}},
+	}
+	p := ProjectTransferOnto(src, nil, caps)
+	if n := len(p.Items); n != 3 || !p.SetChapters {
+		t.Fatalf("setup: items %+v, SetChapters %v; want the title and a carried and a lossy chapter", p.Items, p.SetChapters)
+	}
+	got := p.WithChaptersDropped("a chapter starts before zero")
+	want := []TransferItem{
+		{Kind: TransferField, Key: tag.Title, Count: 1, Disposition: Carried},
+		{Kind: TransferChapter, Count: 2, Disposition: Dropped, Reason: "a chapter starts before zero"},
+	}
+	if !slices.Equal(got.Items, want) || got.SetChapters || !slices.Equal(got.Keys, []tag.Key{tag.Title}) {
+		t.Errorf("items %+v, SetChapters %v, keys %v; want %+v and the title still written", got.Items, got.SetChapters, got.Keys, want)
+	}
+	result := &Media{Tags: tagsOf("TITLE", "T"), Chapters: []Chapter{{Title: "the destination's"}}}
+	if items := ReconcileTransfer(got, src, &blankMedia, result); !slices.Equal(items, want) {
+		t.Errorf("reconciled items %+v, want %+v", items, want)
+	}
+	if len(p.Items) != 3 || !p.SetChapters {
+		t.Errorf("the projection it was made from changed: %+v", p.Items)
+	}
+}
+
+// A value no format stores, or one past the size the capabilities state, has a reason.
+func TestUnwritableValueReason(t *testing.T) {
+	caps := writableCaps(FormatFLAC)
+	sized := caps.WithValueSizeLimit(4, "a test block holds")
+	for _, c := range []struct {
+		caps    Capabilities
+		v, want string
+	}{
+		{caps, "fine", ""},
+		{caps, "a\x00b", "a value contains a NUL byte"},
+		{caps, "a\xffb", "a value contains invalid UTF-8"},
+		{caps, "longer", ""},
+		{sized, "four", ""},
+		{sized, "longer", "a value is 6 B, over the 4 B a test block holds"},
+		{sized, "a\x00bcde", "a value contains a NUL byte"},
+	} {
+		if got := UnwritableValueReason(c.caps, c.v); got != c.want {
+			t.Errorf("UnwritableValueReason(%q) = %q, want %q", c.v, got, c.want)
+		}
+	}
+}

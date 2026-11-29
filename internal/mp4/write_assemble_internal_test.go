@@ -2,6 +2,8 @@ package mp4
 
 import (
 	"bytes"
+	"encoding/binary"
+	"slices"
 	"testing"
 
 	"github.com/colespringer/waxlabel/internal/bits"
@@ -87,8 +89,9 @@ func segmentsEqual(a, b []bits.Segment) bool {
 	return true
 }
 
-// A source offset moves by the summed length change of every edit that begins before it, edits
-// that share its own offset left out.
+// A source offset moves by the summed length change of every edit that ends at or before it, an
+// insertion at it included; one inside bytes an edit replaces or removes goes to where they start, and
+// one inside a same-length patch keeps its place among them.
 func TestShiftsSumTheEditsBeforeAnOffset(t *testing.T) {
 	edits := []edit{
 		{off: 40, oldLen: 4, lit: make([]byte, 4)}, // a same-length patch
@@ -97,12 +100,29 @@ func TestShiftsSumTheEditsBeforeAnOffset(t *testing.T) {
 		{off: 25, oldLen: 2, lit: make([]byte, 9)}, // a grow
 	}
 	sh := newShifts(edits)
-	for pos, want := range map[int64]int64{0: 0, 10: 0, 11: 1, 25: 1, 26: 8, 40: 8, 41: 8, 1 << 40: 8} {
+	for pos, want := range map[int64]int64{0: 0, 10: 7, 11: 6, 25: 1, 26: 0, 40: 8, 41: 8, 1 << 40: 8} {
 		if got := sh.at(pos); got != want {
 			t.Errorf("offset %d moves by %d, want %d", pos, got, want)
 		}
 	}
 	if got := newShifts(nil).at(5); got != 0 {
 		t.Errorf("no edits move offset 5 by %d", got)
+	}
+}
+
+// Region edits inside a moov whose lengths cancel still move what lies between them, so the tables are
+// patched though the moov keeps its size: an offset behind a grow and ahead of an equal shrink moves
+// by the grow, and one behind both stays.
+func TestCloseMoovPatchesEditsThatCancelOut(t *testing.T) {
+	stco := offsetTable{offset: 400, headerLen: 8, name: atomName("stco"), entries: []uint64{200, 360}}
+	moov := atomRef{name: atomName("moov"), offset: 28, headerLen: 8, size: 600}
+	d := &doc{moov: &moov, topLevel: []atomRef{moov}, size: moov.end(), offTables: []offsetTable{stco}}
+	out, delta, _, err := closeMoov(d, []edit{{off: 100, lit: make([]byte, 10)}, {off: 300, oldLen: 10}})
+	if err != nil || delta != 0 {
+		t.Fatalf("closeMoov: delta %d, %v", delta, err)
+	}
+	want := binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 210), 360)
+	if !slices.ContainsFunc(out, func(e edit) bool { return e.off == entrySpan(stco)[0] && bytes.Equal(e.lit, want) }) {
+		t.Errorf("edits %+v, want the stco patched to 210 and 360", out)
 	}
 }

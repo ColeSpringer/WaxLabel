@@ -83,6 +83,24 @@ func TestMatroskaReadChapters(t *testing.T) {
 	}
 }
 
+// A ChapterTimeEnd at or before its ChapterTimeStart reads as no end, as an absent one does.
+func TestMatroskaChapterEndNotPastItsStartReadsOpen(t *testing.T) {
+	chapters := testfile.El(idChapters, mkEdition(true, nil,
+		mkAtom(1, uint64(ms(200)), uint64(ms(100)), "Before"),
+		mkAtom(2, uint64(ms(400)), uint64(ms(400)), "At"),
+		mkAtom(3, uint64(ms(600)), uint64(ms(700)), "After")))
+	chs := mustParseBytes(t, buildMatroskaCh("matroska", "T", chapters, nil)).Chapters()
+	want := []time.Duration{0, 0, ms(700)}
+	if len(chs) != len(want) {
+		t.Fatalf("got %d chapters, want %d: %+v", len(chs), len(want), chs)
+	}
+	for i, end := range want {
+		if chs[i].End != end {
+			t.Errorf("chapter %q End = %v, want %v", chs[i].Title, chs[i].End, end)
+		}
+	}
+}
+
 // A chapter edit on the fixture (the absorption path, since the file has a Void) reads back
 // exactly and leaves the cluster essence untouched.
 func TestMatroskaChapterRoundTripFixture(t *testing.T) {

@@ -310,11 +310,22 @@ func (c Capabilities) WithTextQualifiers(loss TextItemLoss, defaultLanguage stri
 }
 
 // WithValueSizeLimit states the most bytes one field value can take in this format's store,
-// which holds names in the reason a longer one is dropped from a transfer ("a FLAC metadata
-// block holds").
+// which holds names in the reason a longer one is dropped ("a FLAC metadata block holds").
 func (c Capabilities) WithValueSizeLimit(max int64, holds string) Capabilities {
 	c.maxValueBytes, c.valueSizeStore = max, holds
 	return c
+}
+
+// UnwritableValueReason is why c stores no field value as v is given, "" when it does: text no
+// format stores ([WritableTextReason]), or more bytes than one value takes in this one's store.
+func UnwritableValueReason(c Capabilities, v string) string {
+	if r := WritableTextReason(v); r != "" {
+		return "a value " + r
+	}
+	if c.maxValueBytes > 0 {
+		return SizeLimitReason("a value", int64(len(v)), c.maxValueBytes, c.valueSizeStore)
+	}
+	return ""
 }
 
 // TextDefaultLanguage is the language this format's writer fills in for a comment or lyric given

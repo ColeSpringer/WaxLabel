@@ -45,15 +45,10 @@ func EncoderNoise(t *Tag) []core.Warning {
 	}
 	var ws []core.Warning
 	for _, f := range t.Frames() {
-		var key tag.Key
-		switch f.ID {
-		case "TSSE":
-			key = tag.Encoder
-		case "TENC":
-			key = tag.EncodedBy
-		default:
+		if f.ID != "TSSE" && f.ID != "TENC" {
 			continue
 		}
+		key, _ := mapping.ID3FrameKey(f.ID)
 		for _, v := range DecodeText(f) {
 			if core.IsTranscoderStamp(v) {
 				ws = core.WarnKeyed(ws, core.WarnInheritedEncoder, "inherited encoder stamp: "+core.WarnSnippet(v), key)
@@ -99,13 +94,17 @@ func Project(t *Tag) Projection {
 	// A frame header the walk could not get past stopped it, so everything from there on is
 	// unread. Every ID3-backed codec projects through here and inherits the diagnostic.
 	if id, n := t.MalformedTail(); id != "" {
-		warnings = core.Warn(warnings, core.WarnMalformedTagEntry,
-			fmt.Sprintf("the frame walk stops at %s; the %d byte(s) from there to the end of the tag could not be read",
-				t.tailStop(), n))
+		stop, ids := t.tailStop()
+		warnings = core.WarnNamed(warnings, core.WarnMalformedTagEntry,
+			fmt.Sprintf("the frame walk stops at %s; the %d byte(s) from there to the end of the tag could not be read", stop, n), ids)
 	}
 	if ids := nonStandardIDs(t.frames); len(ids) > 0 {
-		warnings = core.Warn(warnings, core.WarnMalformedTagEntry, fmt.Sprintf(
-			"frame(s) with a non-standard ID (%s) are kept verbatim but not read", strings.Join(ids, ", ")))
+		quoted := make([]string, len(ids))
+		for i, id := range ids {
+			quoted[i] = strconv.Quote(id)
+		}
+		warnings = core.WarnNamed(warnings, core.WarnMalformedTagEntry, fmt.Sprintf(
+			"frame(s) with a non-standard ID (%s) are kept verbatim but not read", strings.Join(quoted, ", ")), ids)
 	}
 	if r := t.Ignored(); r != "" {
 		warnings = core.Warn(warnings, core.WarnMalformedTagEntry, r)
@@ -127,7 +126,7 @@ func Project(t *Tag) Projection {
 				// A malformed APIC is dropped from the picture set; warn so dump and lint
 				// report the bad cover, matching the FLAC PICTURE-block warning. decodeAPIC
 				// returns only ok, so the message is static.
-				warnings = core.Warn(warnings, core.WarnInvalidPicture, "APIC: invalid picture data")
+				warnings = core.WarnNamed(warnings, core.WarnInvalidPicture, "APIC: invalid picture data", []string{f.ID})
 			}
 		case f.ID == "TXXX":
 			if desc, vals, ok := decodeUserText(f.Body); ok {
@@ -146,8 +145,10 @@ func Project(t *Tag) Projection {
 				}
 			}
 		case f.ID == "UFID":
-			if owner, id, ok := decodeUFID(f.Body); ok && owner == musicBrainzOwner {
-				emit(tag.MBRecordingID, id, "UFID")
+			if owner, id, ok := decodeUFID(f.Body); ok {
+				if key, ok := mapping.ID3UFIDKey(owner); ok {
+					emit(key, id, "UFID")
+				}
 			}
 		case f.ID == "COMM" || f.ID == "USLT":
 			// The source label is the frame ID, not the description: core.BuildFamilies reads
@@ -157,73 +158,62 @@ func Project(t *Tag) Projection {
 			if !ok {
 				continue
 			}
-			key, items := tag.Comment, &comments
+			items := &comments
 			if f.ID == "USLT" {
-				key, items = tag.Lyrics, &lyrics
+				items = &lyrics
 			}
+			key := ruleKeys(f.ID)[0]
 			for _, text := range texts {
 				emit(key, text, f.ID)
 				*items = append(*items, core.TextItem{Text: text, Description: desc, Language: lang})
 			}
 		case f.ID == "TCON":
+			key := ruleKeys(f.ID)[0]
 			for _, v := range decodeTextFrame(f.Body) {
 				names, wasNum := resolveGenres(v)
 				numeric = numeric || wasNum
 				for _, name := range names {
 					if name != "" {
-						emit(tag.Genre, name, "TCON")
+						emit(key, name, "TCON")
 					}
 				}
 			}
-		case f.ID == "TRCK":
-			emitNumTotal(emit, decodeTextFrame(f.Body), tag.TrackNumber, tag.TrackTotal, "TRCK")
-		case f.ID == "TPOS":
-			emitNumTotal(emit, decodeTextFrame(f.Body), tag.DiscNumber, tag.DiscTotal, "TPOS")
+		case f.ID == "TRCK" || f.ID == "TPOS":
+			keys := ruleKeys(f.ID)
+			emitNumTotal(emit, decodeTextFrame(f.Body), keys[0], keys[1], f.ID)
 		case isDateFrame(f.ID):
 			dp.add(f.ID, decodeTextFrame(f.Body))
 		case f.ID == "TIPL" || f.ID == "IPLS":
 			// The involved-people list holds one function/name pair per credit. Project only
 			// the modelled functions (folding case and read-only aliases); unknown
 			// involvements stay unprojected and are preserved on write. decodeInvolvedPeople
-			// drops nameless pairs. TIPL must precede the T-prefix tail.
+			// drops nameless pairs.
 			for _, p := range decodeInvolvedPeople(f.Body) {
 				if k, ok := mapping.ID3InvolvedRoleKey(p.Function); ok {
 					emit(k, p.Name, f.ID)
 				}
 			}
 		case f.ID == "MVIN":
-			// Apple's movement number/total frame, an "n/total" pair like TRCK. Not
-			// T-prefixed, so the generic text tail below never reaches it.
+			// Apple's movement number/total frame, an "n/total" pair like TRCK.
+			keys := ruleKeys(f.ID)
 			for _, v := range decodeTextFrame(f.Body) {
 				num, total, _ := movementSplit(v)
 				if num != "" {
-					emit(tag.Movement, num, "MVIN")
+					emit(keys[0], num, "MVIN")
 				}
 				if total != "" {
-					emit(tag.MovementTotal, total, "MVIN")
+					emit(keys[1], total, "MVIN")
 				}
 			}
-		case f.ID == "MVNM":
-			// Apple's movement-name frame; also not T-prefixed, so without this case
-			// the frame would stay preserved but invisible.
-			for _, v := range decodeTextFrame(f.Body) {
-				emit(tag.MovementName, v, "MVNM")
-			}
-		case strings.HasPrefix(f.ID, "T"):
-			key, ok := mapping.ID3FrameKey(f.ID)
+		default:
+			key, ok := plainTextKey(f.ID)
 			if !ok {
-				k, err := tag.ParseKey(strings.TrimSpace(f.ID))
-				if err != nil {
-					continue
-				}
-				key = k
+				continue // W***, POPM, PRIV, RVA2, GEOB, ...: kept in the native document, not read
 			}
 			for _, v := range decodeTextFrame(f.Body) {
 				emit(key, v, f.ID)
 			}
 		}
-		// Other frames (W***, POPM, PRIV, RVA2, GEOB, ...) are preserved in the
-		// native document but not canonically projected.
 	}
 
 	// Compose the date frames gathered above into canonical date keys.
@@ -252,6 +242,28 @@ func Project(t *Tag) Projection {
 		Warnings:     append(append(chapterWarnings, syncedWarnings...), warnings...),
 		Substituted:  substituted,
 	}
+}
+
+// substitutedFrames maps each key a frame reads as that shows U+FFFD for bytes no text holds in its
+// encoding to the names of such frames, in frame order, each once: a frame's ID, and a user text
+// frame's description, as [core.WarnInvalidKey] and the name table name that field.
+func (t *Tag) substitutedFrames() map[tag.Key][]string {
+	out := map[tag.Key][]string{}
+	for _, f := range t.frames {
+		if f.Opaque || !frameSubstituted(f) {
+			continue
+		}
+		name := f.ID
+		if f.ID == "TXXX" {
+			name, _, _ = decodeUserText(f.Body)
+		}
+		for _, k := range frameKeys(f) {
+			if !slices.Contains(out[k], name) {
+				out[k] = append(out[k], name)
+			}
+		}
+	}
+	return out
 }
 
 // substitutedValues finds the keys a text, user-text, comment or lyrics frame of which decodes
@@ -386,17 +398,38 @@ func (t *Tag) uncarried() []Frame {
 	return out
 }
 
-// nonStandardIDs lists, in frame order, the IDs of frames kept opaque because their ID is not A-Z
-// and 0-9, each quoted as a warning shows it. An unknown ID3v2.2 frame kept under its space-padded
-// ID is not one: that form is how this package preserves it.
+// nonStandardIDs lists, in frame order and each once, the IDs of frames kept opaque because their
+// ID is not A-Z and 0-9. An unknown ID3v2.2 frame kept under its space-padded ID is not one: that
+// form is how this package preserves it.
 func nonStandardIDs(frames []Frame) []string {
 	var ids []string
+	seen := map[string]bool{}
 	for _, f := range frames {
-		if !conformantFrameID(f.ID) && !preservedV22ID(f.ID) {
-			ids = append(ids, strconv.Quote(f.ID))
+		if !conformantFrameID(f.ID) && !preservedV22ID(f.ID) && !seen[f.ID] {
+			seen[f.ID] = true
+			ids = append(ids, f.ID)
 		}
 	}
 	return ids
+}
+
+// ruleKeys returns the keys mapping lists for a frame read by a rule of its own.
+func ruleKeys(id string) []tag.Key {
+	keys, _ := mapping.ID3RuleFrameKeys(id)
+	return keys
+}
+
+// plainTextKey returns the key a plain text frame reads as: the one mapping lists (MVNM's though it
+// is not T-prefixed), else, for a T frame, the custom key its ID spells.
+func plainTextKey(id string) (tag.Key, bool) {
+	if k, ok := mapping.ID3FrameKey(id); ok {
+		return k, true
+	}
+	if !strings.HasPrefix(id, "T") {
+		return "", false
+	}
+	k, err := tag.ParseKey(strings.TrimSpace(id))
+	return k, err == nil
 }
 
 // emitNumTotal splits text values that hold a number and its total ("n/total", "n of
@@ -463,21 +496,45 @@ func LegacyV1Families(auth tag.TagSet, raw []byte) []core.FamilyValue {
 	return out
 }
 
-// LegacyV2Families projects a preserved, non-authoritative ID3v2 tag into legacy family
-// entries, and reports whether it also holds content the canonical set does not fold in,
-// which a legacy strip cannot prove redundant: pictures, chapters or synced lyrics, a comment's
-// or lyric's description or language ([beyondDefault]), a frame the canonical view does not carry
-// whole ([carried]), or bytes it could not read. unread is
-// how many those are, for the native view: all of a tag that does not parse or is ignored
-// whole ([Tag.Ignored]), which reports opaque with no entries. The stray leading tag of FLAC,
-// Ogg, WavPack, Monkey's Audio and Musepack takes this path.
-func LegacyV2Families(auth tag.TagSet, raw []byte, maxElements int) (fams []core.FamilyValue, opaque bool, unread int64) {
-	if len(raw) == 0 {
-		return nil, false, 0
+// LegacyV2View is a stray leading tag's legacy view ([LegacyV2Families]).
+type LegacyV2View struct {
+	Families []core.FamilyValue
+	// Content is what the tag holds beside its family entries, one entry when it holds any: its
+	// pictures, chapters and synced lyrics and its comment and lyric items.
+	Content []core.LegacyContent
+	// Warnings are what reading the tag raised, as an MP3 owning it warns, the tag named legacy and
+	// no key named ([core.LegacyWarnings]). A tag that is its header alone adds none:
+	// [ReadFrontStray] reports why it is.
+	Warnings []core.Warning
+	// Opaque reports content the canonical set does not fold in, which a legacy strip cannot prove
+	// redundant: pictures, chapters or synced lyrics, a comment's or lyric's description or
+	// language ([beyondDefault]), a frame the canonical view does not carry whole ([carried]), or
+	// bytes it could not read.
+	Opaque bool
+	// Unread is how many bytes could not be read, for the native view: all of a tag that does not
+	// parse or is ignored whole ([Tag.Ignored]), which is opaque with no entries.
+	Unread int64
+}
+
+// strayBlock names a stray leading tag in its legacy warnings ([core.LegacyWarnings]).
+const strayBlock = "leading ID3v2 tag"
+
+// LegacyV2Families reads s, a preserved, non-authoritative ID3v2 tag, as the chain's resolution
+// read it, into its legacy view. The stray leading tag of FLAC, Ogg, WavPack, Monkey's Audio and
+// Musepack takes this path.
+func LegacyV2Families(auth tag.TagSet, s Stray, maxElements int) LegacyV2View {
+	if len(s.Raw) < 10 { // no header: no tag at all, else bytes that cannot be one
+		return LegacyV2View{Opaque: len(s.Raw) > 0, Unread: int64(len(s.Raw))}
 	}
-	t, err := ParseTag(raw, maxElements)
+	// One of a major version no specification defines is not parsed, and is ignored as an MP3
+	// owning it ignores it ([readSpan]).
+	if major := s.Raw[3]; !s.span.HeaderOnly && (major < 2 || major > 4) {
+		return LegacyV2View{Opaque: true, Unread: int64(len(s.Raw)),
+			Warnings: core.LegacyWarnings(core.Warn(nil, core.WarnMalformedTagEntry, undefinedVersion(major)), strayBlock)}
+	}
+	t, err := parseSpan(s.Raw, s.span, maxElements)
 	if err != nil {
-		return nil, true, int64(len(raw))
+		return LegacyV2View{Opaque: true, Unread: int64(len(s.Raw))}
 	}
 	proj := Project(t)
 	var contribs []core.Contribution
@@ -492,12 +549,34 @@ func LegacyV2Families(auth tag.TagSet, raw []byte, maxElements int) (fams []core
 	// non-standard ID) is content nothing can prove redundant; a strip would destroy it, so the
 	// container is opaque. Without this an ignored tag would project nothing and read as
 	// provably empty.
-	_, unread = t.MalformedTail()
+	_, unread := t.MalformedTail()
 	if t.Ignored() != "" {
-		unread = int64(len(raw))
+		unread = int64(len(s.Raw))
 	}
-	opaque = unread > 0 || len(proj.Pictures) > 0 || len(proj.Chapters) > 0 ||
-		len(proj.SyncedLyrics) > 0 || len(t.uncarried()) > 0 ||
-		slices.ContainsFunc(proj.Comments, beyondDefault) || slices.ContainsFunc(proj.Lyrics, beyondDefault)
-	return core.LegacyFamilies(auth, core.FamilyID3v2, contribs), opaque, unread
+	// Why a tag is its header alone is reported where the chain is read ([ReadFrontStray]); the
+	// header's own parse would report it again.
+	if s.span.HeaderOnly {
+		proj.Warnings = nil
+	}
+	// The owner names text that shows U+FFFD by its key alone, which the legacy copy drops; it
+	// names the fields instead.
+	var frames map[tag.Key][]string
+	for i, w := range proj.Warnings {
+		if w.Code == core.WarnInvalidText && len(w.NativeNames) == 0 && len(w.Keys) == 1 {
+			if frames == nil {
+				frames = t.substitutedFrames()
+			}
+			proj.Warnings[i].NativeNames = frames[w.Keys[0]]
+		}
+	}
+	return LegacyV2View{
+		Families: core.LegacyFamilies(auth, core.FamilyID3v2, contribs),
+		Content: core.AppendLegacy(nil, core.LegacyContent{Family: core.FamilyID3v2, Pictures: proj.Pictures, Chapters: proj.Chapters,
+			SyncedLyrics: proj.SyncedLyrics, Comments: proj.Comments, Lyrics: proj.Lyrics}),
+		Warnings: core.LegacyWarnings(proj.Warnings, strayBlock),
+		Opaque: unread > 0 || len(proj.Pictures) > 0 || len(proj.Chapters) > 0 ||
+			len(proj.SyncedLyrics) > 0 || len(t.uncarried()) > 0 ||
+			slices.ContainsFunc(proj.Comments, beyondDefault) || slices.ContainsFunc(proj.Lyrics, beyondDefault),
+		Unread: unread,
+	}
 }

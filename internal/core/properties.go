@@ -174,9 +174,27 @@ func (p Properties) First() AudioTrack {
 	return p.Tracks[0]
 }
 
-// Duration returns the longest track duration (playable length). An MP3 of mixed bitrates
-// that no Xing or VBRI header counts states its length nowhere, so its parse counts the
-// frames, reading the whole stream.
+// Duration returns the longest track duration: the length of the audio the file holds. An MP3's
+// is its frames less the delay and padding its Xing, Info or VBRI header states, that header's
+// frame no audio. A file of MP3 streams joined end to end holds each stream's, measured alone, so
+// its length is their sum; a decoder that trims by the first header alone also plays each later
+// header's frame and the delay and padding between the streams, 0.05 to 0.1 s a joint, so a time
+// taken from its playback can lie past this length. Where no header counts the frames and the
+// stream's bytes do not give them (more than one bitrate, a header without a frame count, tags or
+// other bytes among the last frames or in place of them), the parse counts the frames, reading
+// them.
+//
+// A parse that does not read the whole file sees a join where a header's byte count ends at
+// another stream, and in the first and last 64 KiB of a stream with no header. So:
+//   - A first header that counts frames but no bytes is taken to count the file's.
+//   - A stream with no header, first or behind headed ones, is measured by its bytes, and what
+//     lies in it outside those 64 KiB reads as its audio: a headed stream of its bitrate joined
+//     behind it, with that header's frame, delay and padding, and an ID3 tag between the two.
+//   - A byte count that stops inside its own stream reads as a join of the stream with its own
+//     rest, whose frames then count twice, where it can still hold the frames stated with it:
+//     short of a stream of one bitrate (an Info header) by no more than a frame and the header's
+//     own, and nearly anywhere in one of mixed bitrates (a Xing or VBRI header), which is held
+//     only to the shortest frames it could hold.
 func (p Properties) Duration() time.Duration {
 	var max time.Duration
 	for _, t := range p.Tracks {

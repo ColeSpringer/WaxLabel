@@ -211,6 +211,21 @@ func ChaptersReadOnlyMessage(f Format, kept bool) string {
 	return fmt.Sprintf("chapters in %s %s file are read-only; the added chapters were dropped", IndefiniteArticle(f.String()), f)
 }
 
+// ChapterTimesReason names the first of chapters no writer stores as given, "" when there is
+// none: one that starts before zero or ends before it starts. An end at the start is the open
+// end. No read yields such a chapter, so it is only ever an edit's.
+func ChapterTimesReason(chapters []Chapter) string {
+	for _, c := range chapters {
+		switch {
+		case c.Start < 0:
+			return fmt.Sprintf("a chapter starts at %s, before the start of the file", c.Start)
+		case c.End != 0 && c.End < c.Start:
+			return fmt.Sprintf("the chapter at %s ends at %s, before it starts", c.Start, c.End)
+		}
+	}
+	return ""
+}
+
 // SortChaptersByStart stable-sorts by Start. Shared by all projectors and the editor.
 func SortChaptersByStart(chs []Chapter) {
 	slices.SortStableFunc(chs, func(a, b Chapter) int { return cmp.Compare(a.Start, b.Start) })

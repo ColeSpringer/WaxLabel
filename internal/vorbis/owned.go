@@ -88,25 +88,32 @@ func ProjectOwned(comments []Comment) Owned {
 	r := readOwned(comments)
 	o := Owned{Chapters: chaptersOf(r.chapters), SyncedLyrics: syncedLyricsOf(r.lines)}
 	if r.truncated {
-		o.Warnings = core.Warn(o.Warnings, core.WarnSyncedLyricsTruncated,
-			fmt.Sprintf("a SYNCEDLYRICS comment carried more than %d synced-lyric lines; the lines past the limit were dropped on read", core.MaxSyncedLines))
+		o.Warnings = core.WarnNamed(o.Warnings, core.WarnSyncedLyricsTruncated,
+			fmt.Sprintf("a SYNCEDLYRICS comment carried more than %d synced-lyric lines; the lines past the limit were dropped on read", core.MaxSyncedLines),
+			[]string{comments[r.lyricsAt].Name})
 	}
 
 	// One WarnMalformedTagEntry for the chapter comments nothing reads and one for the
-	// SYNCEDLYRICS comments, each naming the first.
+	// SYNCEDLYRICS comments, each message naming the first.
 	for _, k := range []struct {
 		kind unreadKind
 		as   string
 	}{{unreadChapter, "a chapter"}, {unreadLyrics, "synced lyrics"}} {
-		if r.n[k.kind] == 0 {
+		var at []int
+		for i, kind := range r.unread {
+			if kind == k.kind {
+				at = append(at, i)
+			}
+		}
+		if len(at) == 0 {
 			continue
 		}
-		first := comments[slices.Index(r.unread, k.kind)]
+		first := comments[at[0]]
 		msg := fmt.Sprintf("%s comment is not read as %s (preserved in place)", core.WarnSnippet(first.Name), k.as)
 		if first.Value != "" {
 			msg += ": " + core.WarnSnippet(first.Value)
 		}
-		o.Warnings = core.Warn(o.Warnings, core.WarnMalformedTagEntry, msg+andMore(r.n[k.kind]-1))
+		o.Warnings = core.WarnNamed(o.Warnings, core.WarnMalformedTagEntry, msg+andMore(len(at)-1), namesAt(comments, at))
 	}
 
 	// One WarnInvalidText for the chapter titles read with a substitution, and one for the lyrics.
@@ -121,15 +128,27 @@ func ProjectOwned(comments []Comment) Owned {
 		}
 	}
 	if len(titles) > 0 {
-		o.Warnings = core.Warn(o.Warnings, core.WarnInvalidText, invalidTextMessage(comments[slices.Min(titles)].Name)+andMore(len(titles)-1))
+		slices.Sort(titles) // collected in start order, as the chapters run; sorted into file order
+		o.Warnings = core.WarnNamed(o.Warnings, core.WarnInvalidText,
+			invalidTextMessage(comments[titles[0]].Name)+andMore(len(titles)-1), namesAt(comments, titles))
 	}
 	if r.lyricsAt >= 0 {
 		if raw := substitutedLines(comments[r.lyricsAt].Value); raw != "" {
 			o.SubstitutedLyrics = map[int]string{0: raw}
-			o.Warnings = core.Warn(o.Warnings, core.WarnInvalidText, invalidTextMessage(comments[r.lyricsAt].Name))
+			name := comments[r.lyricsAt].Name
+			o.Warnings = core.WarnNamed(o.Warnings, core.WarnInvalidText, invalidTextMessage(name), []string{name})
 		}
 	}
 	return o
+}
+
+// namesAt lists the names of the comments at the indices in at.
+func namesAt(comments []Comment, at []int) []string {
+	names := make([]string, len(at))
+	for i, j := range at {
+		names[i] = comments[j].Name
+	}
+	return names
 }
 
 // substitutedLines is the stored text of the lines an LRC document reads with U+FFFD in place
@@ -204,13 +223,15 @@ func PlanUnread(orig []Comment, blocks int, edited tag.TagSet, opts core.WriteOp
 	}
 
 	r := readOwned(orig)
+	nameCleared := func(cm Comment) bool {
+		return slices.ContainsFunc(names, func(name string) bool { return equalFoldASCII(cm.Name, name) })
+	}
 	var byName [unreadKinds]int
 	if len(names) > 0 || opts.PicturesCleared && r.n[unreadPicture] > 0 {
 		p.Comments = make([]Comment, 0, len(orig))
 		for i, cm := range orig {
 			kind := r.unread[i]
-			if kind != unreadNone && (kind == unreadPicture && opts.PicturesCleared ||
-				slices.ContainsFunc(names, func(name string) bool { return equalFoldASCII(cm.Name, name) })) {
+			if kind != unreadNone && (kind == unreadPicture && opts.PicturesCleared || nameCleared(cm)) {
 				byName[kind]++
 				continue
 			}
@@ -236,8 +257,14 @@ func PlanUnread(orig []Comment, blocks int, edited tag.TagSet, opts core.WriteOp
 			p.Ops = append(p.Ops, fmt.Sprintf("unread %s comments removed: %d", k.what, removed))
 		}
 		if left > 0 && *k.changed {
-			p.Warnings = core.Warn(p.Warnings, core.WarnMalformedTagEntryDropped,
-				fmt.Sprintf("%d %s comment(s) that were not read are dropped with the ones replaced", left, k.what))
+			var dropped []string
+			for i, cm := range orig {
+				if r.unread[i] == k.kind && !nameCleared(cm) {
+					dropped = append(dropped, cm.Name)
+				}
+			}
+			p.Warnings = core.WarnNamed(p.Warnings, core.WarnMalformedTagEntryDropped,
+				fmt.Sprintf("%d %s comment(s) that were not read are dropped with the ones replaced", left, k.what), dropped)
 		}
 	}
 	// Rebuild keeps a picture comment whatever the edit, so only its name or a clear removes one.

@@ -91,7 +91,7 @@ waxlabel export-picture track.flac -o cover.jpg
 
 | Command | Purpose |
 | --- | --- |
-| `dump <file>...` | Tags, audio properties, pictures, chapters, synced lyrics, warnings. `--native` adds native blocks. |
+| `dump <file>...` | Tags, audio properties, pictures, chapters, synced lyrics, warnings. `--native` adds native blocks, which container supplied each value, and the pictures, chapters, synced lyrics, comments and lyrics a legacy container holds. |
 | `plan <file>...` | Preview an edit without writing. |
 | `set <file>...` | Apply edits and save. `-o` writes a new file. |
 | `lint <file>...` | Report metadata issues. `--fix` applies safe, non-destructive fixes; a legacy container is stripped only when fully redundant with canonical tags. |
@@ -234,7 +234,8 @@ print as indented continuations only for LYRICS, COMMENT, DESCRIPTION, and
 LONGDESCRIPTION; elsewhere as `\x0a`. A key over 96 bytes and a value over 4 KiB
 are elided, and no line runs past 16 KiB (JSON keeps exact values). A file name
 that is not UTF-8 shows each invalid byte as `\xNN`, in JSON `file`, `output`,
-`source`, `a` and `b` too.
+`source`, `a` and `b` too, as does a native field name in JSON `nativeNames`. This
+is a display form: a literal backslash is not escaped.
 
 Save-back: temp file in the target directory, fsync, rename. SIGKILL mid-write can
 leave the temp; recursive commands note leftovers and `waxlabel clean` lists or

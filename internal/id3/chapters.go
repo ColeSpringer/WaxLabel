@@ -178,7 +178,9 @@ func pickTOC(tocs []ctocFrame) *ctocFrame {
 // element-id (NUL-terminated Latin-1), start ms (uint32 BE), end ms (uint32 BE), start
 // byte offset (uint32 BE), end byte offset (uint32 BE), then optional subframes. The byte
 // offsets are ignored; the title comes from a TIT2 subframe parsed one level deep. An end
-// of chapFieldUnused (or 0) means "no explicit end". A start of chapFieldUnused is the
+// of chapFieldUnused, or one before the start, means "no explicit end". An end at the start
+// is kept: chapterFrames bounds a last chapter at or past the duration that way, which the
+// format's parse opens ([core.OpenPastDurationEnds]). A start of chapFieldUnused is the
 // spec's "time not used" sentinel for a byte-offset-only chapter; with no usable position
 // it is reported unrepresentable (ok == false) rather than projected at ~49.7 days, and an
 // unrelated edit preserves it verbatim. whole reports whether the chapter carries all of the
@@ -194,10 +196,10 @@ func decodeCHAP(body []byte, major byte) (id string, ch core.Chapter, whole, ok 
 	}
 	endMs := binary.BigEndian.Uint32(rest[4:8])
 	ch = core.Chapter{Start: msToDuration(startMs)}
-	if endMs != chapFieldUnused {
+	if endMs != chapFieldUnused && endMs >= startMs {
 		ch.End = msToDuration(endMs)
 	}
-	subs, _, malformed, _, err := parseFrames(rest[16:], major, false, false, maxChapterSubframes)
+	subs, _, malformed, _, err := parseFrames(rest[16:], major, false, sizesSyncSafe, maxChapterSubframes)
 	if err != nil {
 		return id, ch, false, true
 	}
@@ -278,7 +280,7 @@ func syncSafeChapterSubframes(frames []Frame) {
 		if at < 0 || !v24FrameSizesArePlain(f.Body[at:], maxChapterSubframes) {
 			continue
 		}
-		subs, rest, _, _, err := parseFrames(f.Body[at:], 4, false, true, maxChapterSubframes)
+		subs, rest, _, _, err := parseFrames(f.Body[at:], 4, false, sizesPlain, maxChapterSubframes)
 		if err != nil {
 			continue
 		}

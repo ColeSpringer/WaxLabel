@@ -140,9 +140,9 @@ func TestChapterEndingAtItsStartIsOpen(t *testing.T) {
 	}
 }
 
-// A chapter a file already holds is not judged: one whose CHAP ends before it starts stays through
-// an edit that adds a chapter, and copies to another file.
-func TestInvalidChapterTimesOfTheFileAreNotRefused(t *testing.T) {
+// An ID3 CHAP that ends before it starts reads open, so it passes the time check in an edit that adds
+// a chapter beside it and as the chapters set on a transfer.
+func TestID3ChapterEndingBeforeItStartsReadsOpen(t *testing.T) {
 	ctx := context.Background()
 	audio, err := os.ReadFile("testdata/notags.mp3")
 	if err != nil {
@@ -154,8 +154,8 @@ func TestInvalidChapterTimesOfTheFileAreNotRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	held := src.Chapters()
-	if len(held) != 1 || held[0].Start != 2*time.Second || held[0].End != time.Second {
-		t.Fatalf("chapters = %+v, want the one that ends before it starts", held)
+	if !slices.Equal(held, []Chapter{{Start: 2 * time.Second}}) {
+		t.Errorf("chapters = %+v, want one open chapter at 2s", held)
 	}
 	if _, err := src.Edit().SetChapters(append(held, Chapter{Start: 0, Title: "new"})...).Prepare(); err != nil {
 		t.Errorf("adding a chapter beside it: %v", err)
@@ -163,9 +163,6 @@ func TestInvalidChapterTimesOfTheFileAreNotRefused(t *testing.T) {
 	dst, err := ParseFile(ctx, "testdata/notags.mka")
 	if err != nil {
 		t.Fatal(err)
-	}
-	if _, _, err := src.PrepareTransfer(dst); err != nil {
-		t.Errorf("copying it: %v", err)
 	}
 	if _, _, err := src.Transfer().SetChapters(held...).Prepare(dst); err != nil {
 		t.Errorf("copying it as the chapters set on the transfer: %v", err)

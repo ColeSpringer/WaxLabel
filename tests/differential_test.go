@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"os/exec"
@@ -134,11 +135,14 @@ type probeStream struct {
 	SampleRate    int
 	Channels      int
 	BitsPerSample int
-	BitRate       int
-	DurationTS    int64
-	Duration      time.Duration
-	Profile       string
-	TimeBase      string
+	// BitsPerRawSample is the width the decoder states, the only one ffprobe gives a codec of no
+	// fixed width, such as FLAC.
+	BitsPerRawSample int
+	BitRate          int
+	DurationTS       int64
+	Duration         time.Duration
+	Profile          string
+	TimeBase         string
 }
 
 // ffprobeStream is the independent witness for every property this library derives
@@ -148,7 +152,7 @@ func ffprobeStream(t *testing.T, path string) probeStream {
 	t.Helper()
 	out, err := exec.Command("ffprobe", "-hide_banner", "-loglevel", "error",
 		"-select_streams", "a:0",
-		"-show_entries", "stream=codec_name,sample_rate,channels,profile,bits_per_sample,duration_ts,duration,bit_rate,time_base",
+		"-show_entries", "stream=codec_name,sample_rate,channels,profile,bits_per_sample,bits_per_raw_sample,duration_ts,duration,bit_rate,time_base",
 		"-of", "json", path).Output()
 	if err != nil {
 		// ffprobe says why on stderr ("missing mandatory atoms", an unreadable config); without it a
@@ -192,15 +196,16 @@ func ffprobeStream(t *testing.T, path string) probeStream {
 	timeBase, _ := fields["time_base"].(string)
 	codecName, _ := fields["codec_name"].(string)
 	p := probeStream{
-		CodecName:     codecName,
-		SampleRate:    int(number("sample_rate")),
-		Channels:      int(number("channels")),
-		BitsPerSample: int(number("bits_per_sample")),
-		BitRate:       int(number("bit_rate")),
-		DurationTS:    int64(number("duration_ts")),
-		Duration:      time.Duration(number("duration") * float64(time.Second)),
-		Profile:       profile,
-		TimeBase:      timeBase,
+		CodecName:        codecName,
+		SampleRate:       int(number("sample_rate")),
+		Channels:         int(number("channels")),
+		BitsPerSample:    int(number("bits_per_sample")),
+		BitsPerRawSample: int(number("bits_per_raw_sample")),
+		BitRate:          int(number("bit_rate")),
+		DurationTS:       int64(number("duration_ts")),
+		Duration:         time.Duration(number("duration") * float64(time.Second)),
+		Profile:          profile,
+		TimeBase:         timeBase,
 	}
 	if p.SampleRate == 0 || p.Channels == 0 {
 		t.Fatalf("ffprobe %s: no sample rate or channel count for the audio stream\n%s", path, out)
@@ -287,9 +292,9 @@ func ffmpegDecodedSamples(t *testing.T, path string, channels int) int {
 }
 
 // An MP3's length is what ffmpeg decodes: with the Info header libmp3lame writes, the frames less
-// the encoder's delay and padding; with no header, the bytes at a constant bitrate, or the frames
-// themselves when the bitrate varies. ffprobe's own duration is no witness for the first: ffmpeg
-// 6.1 leaves the delay and padding in it, 8.0 does not.
+// the encoder's delay and padding; with no header, the whole frames its bytes hold at a constant
+// bitrate, or the frames themselves when the bitrate varies. ffprobe's own duration is no witness for
+// the first: ffmpeg 6.1 leaves the delay and padding in it, 8.0 does not.
 func TestDifferentialMP3Duration(t *testing.T) {
 	requireTool(t, "ffmpeg")
 	requireTool(t, "ffprobe")
@@ -306,9 +311,8 @@ func TestDifferentialMP3Duration(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			path := ffmpegSine(t, filepath.Join(t.TempDir(), "sine.mp3"), c.channels, c.rate, c.args...)
 			decoded := ffmpegDecodedSamples(t, path, c.channels)
-			got, want := mustParseFile(t, path).Properties().Duration(), time.Duration(decoded)*time.Second/time.Duration(c.rate)
-			if d := got - want; d < -time.Millisecond || d > time.Millisecond {
-				t.Errorf("duration %v, ffmpeg decodes %d samples: %v", got, decoded, want)
+			if got := mustParseFile(t, path).Properties().First().TotalSamples; got != uint64(decoded) {
+				t.Errorf("TotalSamples %d, want the %d ffmpeg decodes", got, decoded)
 			}
 		})
 	}
@@ -321,6 +325,94 @@ func TestDifferentialMP3Duration(t *testing.T) {
 			t.Errorf("TotalSamples %d, want ffprobe's packet count times 1152 = %d", tr.TotalSamples, want)
 		}
 	})
+}
+
+// A headerless constant-bitrate MP3 cut inside its last frame plays its whole frames, padded or not.
+// ffmpeg's decoder (6.1 and 8.0 alike) also plays the cut frame, as a whole frame of samples, once
+// the cut leaves its 4-byte header: samples of bytes the file does not hold, so they are not counted.
+func TestDifferentialMP3CutLastFrame(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	for _, rate := range []int{44100, 48000} { // 48 kHz frames at 128 kbps are never padded
+		t.Run(strconv.Itoa(rate), func(t *testing.T) {
+			dir := t.TempDir()
+			path := ffmpegEncode(t, filepath.Join(dir, "sine.mp3"), "-f", "lavfi", "-i", "sine=frequency=1000:duration=10",
+				"-ac", "2", "-ar", strconv.Itoa(rate), "-c:a", "libmp3lame", "-b:a", "128k", "-write_xing", "0", "-id3v2_version", "0")
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			starts := mpegFrameStarts(data)
+			last := starts[len(starts)-1]
+			if size := 144*128000/rate + int(data[last+2]>>1&1); last+size != len(data) {
+				t.Fatalf("setup: the frames end at %d of %d bytes", last+size, len(data))
+			}
+			cut := filepath.Join(dir, "cut.mp3")
+			for _, keep := range []int{1, 3, 4, 100, len(data) - last - 1} {
+				if err := os.WriteFile(cut, data[:last+keep], 0o644); err != nil {
+					t.Fatal(err)
+				}
+				want := ffmpegDecodedSamples(t, cut, 2)
+				if keep >= 4 {
+					want -= 1152
+				}
+				if got := mustParseFile(t, cut).Properties().First().TotalSamples; got != uint64(want) {
+					t.Errorf("%d bytes of the last frame left: %d samples, want the %d of the whole frames ffmpeg decodes", keep, got, want)
+				}
+			}
+		})
+	}
+}
+
+// A joined MP3 holds what its parts hold: the samples ffmpeg decodes from each part alone, where it
+// trims that part's own delay and padding, added up. ffmpeg's decode of the join is no witness: it
+// trims by the first header alone and plays each later one's frame.
+func TestDifferentialMP3JoinedDuration(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	n := 0
+	// part encodes seconds of a tone and returns the file and the samples ffmpeg decodes from it.
+	part := func(t *testing.T, seconds int, args ...string) ([]byte, int) {
+		n++
+		path := ffmpegEncode(t, filepath.Join(dir, fmt.Sprintf("part%d.mp3", n)), append([]string{"-f", "lavfi", "-i",
+			fmt.Sprintf("aevalsrc=sin(2*PI*t*(200+%d*t)):d=%d:s=44100", 300*n, seconds), "-ac", "2", "-c:a", "libmp3lame"}, args...)...)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data, ffmpegDecodedSamples(t, path, 2)
+	}
+	cbr := []string{"-b:a", "128k"}
+	vbr := []string{"-q:a", "2"}
+	bare := []string{"-write_xing", "0", "-id3v2_version", "0"}
+	for _, c := range []struct {
+		name  string
+		parts [][]string // each part's encoder arguments
+	}{
+		{"one bitrate, each part behind its tag", [][]string{cbr, cbr, cbr}},
+		{"one bitrate, untagged", [][]string{append(cbr, "-id3v2_version", "0"), append(cbr, "-id3v2_version", "0")}},
+		{"mixed bitrates", [][]string{vbr, vbr, append(vbr, "-id3v2_version", "0")}},
+		// Below 64 kbps ffmpeg's header frame is of a higher bitrate than the frames it counts.
+		{"one low bitrate", [][]string{{"-b:a", "32k"}, {"-b:a", "32k"}, {"-b:a", "32k", "-id3v2_version", "0"}}},
+		{"a headerless part after a headed one", [][]string{cbr, append(cbr, bare...)}},
+		{"a headerless part between headed ones, mixed bitrates behind it", [][]string{cbr, append(cbr, bare...), vbr}},
+		{"a headerless part before a headed one of another bitrate", [][]string{append([]string{"-b:a", "192k"}, bare...), cbr}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var joined []byte
+			want := 0
+			for i, args := range c.parts {
+				data, samples := part(t, 3+i, args...)
+				joined, want = append(joined, data...), want+samples
+			}
+			path := filepath.Join(dir, "joined.mp3")
+			if err := os.WriteFile(path, joined, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got := mustParseFile(t, path).Properties().First().TotalSamples; got != uint64(want) {
+				t.Errorf("TotalSamples %d, want the %d ffmpeg decodes from the parts", got, want)
+			}
+		})
+	}
 }
 
 // ffprobeAudio reports the played sample rate, channel count and profile name of a

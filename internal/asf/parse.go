@@ -50,7 +50,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if err != nil {
 		return nil, err
 	}
-	children, err := parseHeaderObject(buf)
+	region, err := parseHeaderObject(buf)
 	if err != nil {
 		return nil, err
 	}
@@ -59,9 +59,10 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if d.dataStart, d.dataEnd, err = locateData(src, headerLen, size, limit); err != nil {
 		return nil, err
 	}
-	r := &reading{seen: map[[2]string]bool{}, maxElements: opts.Limits.MaxElements}
+	r := &reading{seen: map[[2]string]bool{}, maxElements: opts.Limits.MaxElements,
+		header: parent{name: "Header"}, extension: parent{name: "Header Extension"}}
 
-	for _, o := range children {
+	for o := range r.walkObjects(&r.header, region) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
@@ -111,6 +112,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	for _, name := range r.invalidKeys {
 		warnings = core.WarnInvalidKey(warnings, name)
 	}
+	warnings = r.extension.warn(r.header.warn(warnings))
 	media.Warnings = r.cuts.warnings(warnings)
 	if err := core.SetIdentity(src, media); err != nil {
 		return nil, err
@@ -128,6 +130,8 @@ type reading struct {
 	invalidKeys []string  // descriptors the canonical vocabulary cannot represent
 	cuts        cutCounts // texts read up to a NUL that more than padding follows
 	maxElements int
+
+	header, extension parent // the objects whose children are walked
 }
 
 // emit gathers value for key, once: ffmpeg often writes the Content Description and repeats it as
@@ -358,6 +362,8 @@ func (d *doc) readExtendedContentDescription(b []byte, r *reading) {
 	pos := 2
 	for i := range count {
 		if bits.CheckElementCap(i, r.maxElements, "ASF descriptors") != nil {
+			r.warnings = core.Warn(r.warnings, core.WarnElementCap,
+				"the Extended Content Description Object has more descriptors than the element limit allows; the rest are not read")
 			return
 		}
 		if pos+2 > len(b) {
@@ -382,26 +388,25 @@ func (d *doc) readExtendedContentDescription(b []byte, r *reading) {
 	}
 }
 
-// readHeaderExtension walks nested Metadata / Metadata Library objects.
+// readHeaderExtension walks nested Metadata / Metadata Library objects to the end of the object.
+// GUID(16) + reserved(2) + data size(4) precede them; like the Header's child count, the data size
+// is not read, as ffmpeg does not read it. A body too short for those 22 bytes is damage.
 func (d *doc) readHeaderExtension(b []byte, r *reading) {
-	// GUID(16) + reserved(2) + data size(4) precede nested objects.
 	if len(b) < 22 {
+		r.extension.unread += len(b)
 		return
 	}
-	dataLen := int(binary.LittleEndian.Uint32(b[18:22]))
-	if dataLen < 0 || dataLen > len(b)-22 {
-		dataLen = len(b) - 22
-	}
-	for _, o := range walkObjects(b[22:22+dataLen], 0) {
+	for o := range r.walkObjects(&r.extension, b[22:]) {
 		switch o.id {
 		case guidMetadata, guidMetadataLibrary:
-			d.readMetadataRecords(o.body, r)
+			d.readMetadataRecords(o.id, o.body, r)
 		}
 	}
 }
 
-// readMetadataRecords: per-stream descriptors; scoping not modeled (file-level set).
-func (d *doc) readMetadataRecords(b []byte, r *reading) {
+// readMetadataRecords: per-stream descriptors of the Metadata or Metadata Library object id;
+// scoping not modeled (file-level set).
+func (d *doc) readMetadataRecords(id guid, b []byte, r *reading) {
 	if len(b) < 2 {
 		return
 	}
@@ -409,6 +414,8 @@ func (d *doc) readMetadataRecords(b []byte, r *reading) {
 	pos := 2
 	for i := range count {
 		if bits.CheckElementCap(i, r.maxElements, "ASF metadata records") != nil {
+			r.warnings = core.Warn(r.warnings, core.WarnElementCap,
+				"the "+objectName(id)+" Object has more records than the element limit allows; the rest are not read")
 			return
 		}
 		if pos+12 > len(b) {
@@ -437,7 +444,7 @@ func (d *doc) descriptor(name string, valueType uint16, value []byte, r *reading
 	if isPictureName(name) {
 		p, err := decodePicture(value)
 		if err != nil {
-			r.warnings = core.Warn(r.warnings, core.WarnInvalidPicture, err.Error())
+			r.warnings = core.WarnNamed(r.warnings, core.WarnInvalidPicture, err.Error(), []string{name})
 			return "", false
 		}
 		d.pictures = append(d.pictures, p)

@@ -13,6 +13,7 @@
 package musepack
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 
@@ -51,9 +52,14 @@ func (Codec) Sniff(header []byte) bool {
 }
 
 // Resync finds the first SV7 marker with its version byte in window, or SV8 marker followed by a
-// valid packet ([core.Resyncer]).
+// valid packet ([core.Resyncer]). Both markers open with "MP", which the scan skips to.
 func (c Codec) Resync(window []byte) (int, bool) {
-	for i := range window {
+	for i := 0; ; i++ {
+		j := bytes.Index(window[i:], []byte("MP"))
+		if j < 0 {
+			return 0, false
+		}
+		i += j
 		b := window[i:]
 		if !c.Sniff(b) {
 			continue
@@ -65,7 +71,6 @@ func (c Codec) Resync(window []byte) (int, bool) {
 			return i, true
 		}
 	}
-	return 0, false
 }
 
 // Parse reads metadata from src into a Media.

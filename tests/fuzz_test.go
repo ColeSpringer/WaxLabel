@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"slices"
@@ -78,12 +79,14 @@ func FuzzParse(f *testing.F) {
 	f.Add(mpcSV7(100, 0))                                                                                       // Musepack SV7, fixed header
 	f.Add(append([]byte("MPCK"), testfile.MPCPacket("SH", []byte{0, 0, 0, 0, 8, 0xFF, 0xFF, 0xFF, 0xFF})...))   // SH whose varlen sample count never terminates
 	f.Add(append(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "x")), mpcSV7(4, 0)...))                       // SV7 behind a leading ID3v2
+	f.Add(slices.Concat(strayContentTag(), mpcSV7(4, 0)))                                                       // SV7 behind a stray tag holding legacy content
 	f.Add(testfile.MPCChaptered())                                                                              // SV8 with a chapter run before the end marker
 	f.Add(testfile.MPCStream(44100, 0, 2, testfile.MPCAudio(8),                                                 // chapter packets with a never-ending start sample and a short tag
 		testfile.MPCPacket("CT", []byte{0xFF, 0xFF}), testfile.MPCChapter(0, []byte("junk")), testfile.MPCEnd()))
 	f.Add(testfile.MPCStream(44100, 0, 2, mpcSeekOffset(0), testfile.MPCAudio(8), mpcSeekTable(), testfile.MPCTitled(0, "x"), testfile.MPCEnd()))         // seek offset landing on the audio packet, chapters after the table
 	f.Add(asfFile(asfFileProperties(time.Minute, 3000), asfMarkers("m", asfMarker{at: time.Second, desc: "x"})))                                          // Marker Object inside the preroll
 	f.Add(asfFile(truncatedObject(asfMarkers("m", asfMarker{at: time.Second, desc: "x"}), 60)))                                                           // Marker Object truncated inside its first entry
+	f.Add(asfCounted(asfFile(asfFileProperties(time.Minute, 3000), asfMarkers("m", asfMarker{at: time.Second, desc: "x"})), 1))                           // header child count one short, the Marker Object past it
 	f.Add([]byte("RIFF\x04\x00\x00\x00WAVE"))                                                                                                             // RIFF/WAVE, no chunks
 	f.Add([]byte("RIFF\xff\xff\xff\xffWAVEdata\xff\xff\xff\xff"))                                                                                         // absurd RIFF + data sizes
 	f.Add([]byte("RIFF\x10\x00\x00\x00WAVELIST\x04\x00\x00\x00INFO"))                                                                                     // empty INFO list
@@ -190,6 +193,8 @@ func FuzzParse(f *testing.F) {
 	}
 	if b, err := os.ReadFile(notagsMP3); err == nil {
 		f.Add(append(testfile.ID3v2(3, testfile.TextFrame(3, "MVIN", "ab/cd/12")), b...)) // garbage MVIN pair: projects verbatim, round-trips, no panic
+		chap := slices.Concat([]byte("ch0\x00"), testfile.BE32(2000), testfile.BE32(1000), bytes.Repeat([]byte{0xFF}, 8))
+		f.Add(append(testfile.ID3v2(3, testfile.ID3Frame(3, "CHAP", chap)), b...)) // a CHAP that ends before it starts: reads open
 	}
 	for _, damaged := range damagedMatroska() {
 		f.Add(damaged)
@@ -220,6 +225,32 @@ func FuzzParse(f *testing.F) {
 	f.Add(slices.Concat(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "x")), []byte{1, 2, 3}, wvBlock(1|wvRate44k|wvFinal, 4410, make([]byte, 16))))
 	f.Add(slices.Concat(testfile.ID3v2(4), testfile.ID3v2(4, testfile.TextFrame(4, "TALB", "y")), testfile.TaggedFLAC("x")))
 	f.Add(slices.Concat(testfile.OggPage(2, 0, 7, 0, []byte("fishead\x00\x03\x00")), testfile.OggPage(2, 0, 1, 0, []byte("\x01vorbis\x00"))))
+	// Streams behind a leading tag whose declared size cannot be right: past the end of the file and
+	// overstating inside it; with padding, a v2.4 footer, v2.4 frame sizes plain and sync-safe, a
+	// frame running on into the stream, and the v2.2 frame IDs "MPC" and "MAC" that stream markers
+	// read as; and a tag the end of the file cuts.
+	{
+		small := testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "x"))
+		long := slices.Concat([]byte("\x00eng\x00"), bytes.Repeat([]byte("c"), 300))
+		v22 := slices.Concat([]byte("ID3\x02\x00\x00\x00\x00\x00\x00"), textFrame22("TT2", "x"))
+		monkeys := append(legacyAPEHeader(3970, 2000, 0, 2, 44100, 1, 100), make([]byte, 64)...)
+		for _, stream := range [][]byte{mp3Frames(3), adtsStream(2, 3, 16), wvBlock(1|wvRate44k|wvFinal, 4410, make([]byte, 16)),
+			mpcSV7(4, 0), mpcSV8(44100, 0, 0, 2), monkeys, testfile.TaggedFLAC("x")} {
+			f.Add(slices.Concat(declaring(small, 1<<20), stream))
+			f.Add(slices.Concat(declaring(small, len(stream)/2), stream))
+		}
+		f.Add(slices.Concat(declaring(slices.Concat(small, make([]byte, 16)), 1<<20), mp3Frames(3)))
+		f.Add(slices.Concat(declaring(slices.Concat([]byte("ID3\x04\x00\x10\x00\x00\x00\x00"), testfile.TextFrame(4, "TIT2", "x"), []byte("3DI\x04\x00\x10\x00\x00\x00\x00")), 1<<20), mp3Frames(3)))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(4, testfile.ID3Frame(4, "COMM", long)), 1<<20), mp3Frames(3)))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(4, slices.Concat([]byte("COMM"), testfile.BE32(len(long)), []byte{0, 0}, long)), 1<<20), adtsStream(2, 3, 16)))
+		f.Add(slices.Concat(declaring(slices.Concat(small, []byte("TALB"), testfile.BE32(100), []byte{0, 0}), 1<<20), mp3Frames(3)))
+		f.Add(slices.Concat(declaring(slices.Concat(small, []byte("TALB"), testfile.BE32(40), []byte{0, 0}), 1<<20), wvBlock(1|wvRate44k|wvFinal, 4410, make([]byte, 16))))
+		f.Add(slices.Concat(declaring(v22, 1<<20), mpcSV8(44100, 0, 0, 2)))
+		f.Add(slices.Concat(declaring(v22, 1<<20), monkeys))
+		f.Add(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "cut by the end of the file"))[:30])
+		// A tag of no known version declaring past the end of the file, a byte, then FLAC: an edit grows the file until the tag's size fits.
+		f.Add([]byte("ID3000\x00\x00000fLaC\x00\x00\x00\"0000000000000000000000000000000000\x81\x00\x00\x000"))
+	}
 	// Ogg behind a leading tag and a gap, ahead of an ID3v1 tag, with junk between its pages, cut
 	// inside its last page (alone and ahead of a tag), and beside a Skeleton stream.
 	{
@@ -231,6 +262,7 @@ func FuzzParse(f *testing.F) {
 		last := pages[len(pages)-1]
 		v1 := testfile.ID3v1("T", "A", "", "", "", 255)
 		f.Add(slices.Concat(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "x")), []byte{1, 2, 3}, ogg, v1))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "x")), 1<<20), ogg)) // a tag past the end of the file
 		f.Add(slices.Concat(ogg[:last.off], []byte("0123456789"), ogg[last.off:]))
 		f.Add(slices.Concat([]byte("stray bytes"), ogg)) // no tag ahead of the stream
 		f.Add(ogg[:len(ogg)-100])
@@ -241,6 +273,12 @@ func FuzzParse(f *testing.F) {
 	// whole frame.
 	f.Add(slices.Concat(adtsStream(2, 2, 16), testfile.ID3v2(4), adtsStream(2, 2, 16), testfile.ID3v1("t", "", "", "", "", 255), adtsStream(2, 2, 16)))
 	f.Add(slices.Concat(mp3Frames(3), testfile.ID3v2(4, testfile.TextFrame(4, "TSSE", "x")), mp3Frames(3)))
+	// Headed MP3 streams joined, their tags between them, and a tag there that declares 1024 bytes it lacks.
+	f.Add(slices.Concat(mp3InfoStream(3, 128, 576, 700), testfile.ID3v1("t", "", "", "", "", 255), testfile.ID3v2(4), mp3InfoStream(2, 192, 1105, 0), mp3Frames(2)))
+	f.Add(slices.Concat(mp3InfoStream(3, 128, 576, 700), []byte("ID3\x04\x00\x00\x00\x00\x08\x00"), mp3InfoStream(3, 128, 576, 700)))
+	// Behind such a tag, an ID3v1 tag and a tag whose body holds frames.
+	f.Add(slices.Concat(mp3InfoStream(3, 128, 576, 700), []byte("ID3\x04\x00\x00\x00\x00\x08\x00"), testfile.ID3v1("t", "", "", "", "", 255), testfile.ID3v2(4, mp3Frames(2)),
+		mp3InfoStream(3, 128, 576, 700)))
 	truncated := mp3VBRStream(4, 6)
 	truncated[43] = 3 // frame count and byte count present
 	binary.BigEndian.PutUint32(truncated[48:52], 6*417)
@@ -317,6 +355,8 @@ func FuzzParse(f *testing.F) {
 	// Regression seeds recovered from prior fuzz runs.
 	f.Add([]byte("\x00\x00\x00\bftyp0000moov0")) // MP4: 8-byte ftyp box then a short moov tail
 	f.Add([]byte("RIFF0000WAVE000000000"))       // WAV: RIFF/WAVE with ASCII-digit chunk sizes
+	// MP4 ending in four bytes that form no atom, its chunk offset past them: a chapter edit's mdat went behind them, unread.
+	f.Add([]byte("\x00\x00\x00\x1cftyp00000000000000000000\x00\x00\x01\x02moov\x00\x00\x00\xa4trak\x00\x00\x00\x9cmdia\x00\x00\x00 hdlr00000000soun000000000000\x00\x00\x00\x1c000000000000000000000000\x00\x00\x00Xminf\x00\x00\x00Pstbl\x00\x00\x004000000000000000000000000000000000000000000000000\x00\x00\x00\x14stco0000\x00\x00\x00\x010000\x00\x00\x00V0000000000000000000000000000000000000000000000000000000000000000000000000000000000\x00\x00\x00\x80mdat000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000\x00\x00\x00\x05"))
 	// Ogg Opus whose first audio packet shares the OpusTags page: it parses but is not
 	// page-aligned, so an edit's Prepare refuses with ErrUnalignedStream (accept-listed below).
 	f.Add([]byte("OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x004\x12\x00\x00\x00\x00\x00\x00\x16\xbb\xdb\t\x01\x13OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x00OggS\x00\x00\xc0\x03\x00\x00\x00\x00\x00\x004\x12\x00\x00\x01\x00\x00\x00\xe3K\x9c\x11\x02\x10\nOpusTags\x00\x00\x00\x00\x00\x00\x00\x00AUDIOPKT!!"))
@@ -334,6 +374,7 @@ func FuzzParse(f *testing.F) {
 	f.Add(flacWithComments("TITLE=caf\xe9", "TITLE=second", "CHAPTER001=00:00:00.000", "CHAPTER001NAME=Intr\xf6",
 		"t\u0131tle=dotless", " ALBUM=padded", "GENRE =trail", "\u017fYNCEDLYRICS=long s"))
 	if b, err := os.ReadFile(notagsMP3); err == nil {
+		f.Add(slices.Concat(b, apeTagBinaryItem("Cover Art (Front)", slices.Concat([]byte("c.png\x00"), testfile.PNG())))) // a legacy APEv2 cover
 		// Comment and lyrics frames with descriptions, a shared, an undefined and a garbage language.
 		f.Add(append(testfile.ID3v2(4, commFrame(4, "eng", "", "a\x00b"), commFrame(4, "eng", "", "c"), commFrame(4, "XXX", "d", "e"),
 			commFrame(4, "\xff\xfe\x01", "iTunNORM", "f"), usltFrame(4, "deu", "d", "g"), usltFrame(4, "deu", "d", "g")), b...))
@@ -353,6 +394,11 @@ func FuzzParse(f *testing.F) {
 		_ = doc.Pictures()
 		_ = doc.Warnings()
 		_ = doc.Inspect()
+
+		assertChapterTimes(t, doc.Format().String(), doc.Chapters())
+		for _, l := range doc.LegacyContent() {
+			assertChapterTimes(t, doc.Format().String()+" legacy "+l.Family.String(), l.Chapters)
+		}
 
 		// A no-op write must reproduce the exact input bytes. A read-only format may refuse any plan,
 		// including a no-op, so accept that and skip the write round-trip.
@@ -381,11 +427,13 @@ func FuzzParse(f *testing.F) {
 
 		// An edit on accepted input must round-trip and re-parse. refused reports a refusal a codec
 		// may make of some shapes: a chained Ogg (ErrChainedStream), a non-page-aligned Ogg
-		// (ErrUnalignedStream), an oversized layout (ErrInvalidData), an MP4 whose crafted offsets would
-		// overflow a 32-bit table on a grow (ErrSizeTooLarge), a fragmented MP4 (ErrFragmented), an MP4
-		// carrying an unpatchable absolute-offset box (ErrUnsupportedFormat), a Matroska layout the writer
-		// does not handle (no reserved Void, a position that would overflow its width, a Title with no
-		// Info element: ErrUnsupportedTag), or any WMA, which is read-only.
+		// (ErrUnalignedStream), an oversized layout (ErrInvalidData), a structure past the read limit
+		// (ErrSizeTooLarge), a fragmented MP4 (ErrFragmented), an MP4 carrying an unpatchable
+		// absolute-offset box (ErrUnsupportedFormat), a Matroska layout the writer does not handle (no
+		// reserved Void, a position that would overflow its width, a Title with no Info element:
+		// ErrUnsupportedTag), a tag already at the frame, item or comment count a reader takes, or an MP4
+		// whose crafted offsets would overflow a 32-bit table on a grow (ErrContentTooLarge), or any WMA,
+		// which is read-only.
 		roundTrip := func(edit func(*wl.Editor)) (refused bool) {
 			ed := doc.Edit()
 			edit(ed)
@@ -393,6 +441,7 @@ func FuzzParse(f *testing.F) {
 			if err != nil {
 				if errors.Is(err, waxerr.ErrChainedStream) || errors.Is(err, waxerr.ErrInvalidData) ||
 					errors.Is(err, waxerr.ErrUnalignedStream) || errors.Is(err, waxerr.ErrSizeTooLarge) ||
+					errors.Is(err, waxerr.ErrContentTooLarge) ||
 					errors.Is(err, waxerr.ErrUnsupportedTag) || errors.Is(err, waxerr.ErrFragmented) ||
 					((doc.Format() == wl.FormatMP4 || doc.Format() == wl.FormatWMA) && errors.Is(err, waxerr.ErrUnsupportedFormat)) {
 					return true
@@ -413,6 +462,16 @@ func FuzzParse(f *testing.F) {
 		if roundTrip(func(e *wl.Editor) { e.Set(tag.Title, "fuzz") }) {
 			return
 		}
+		// Behind leading ID3v2 tags the output's audio must hash to the source's: the reader places
+		// the end of the tags again there, by sizes the edit may have left wrong or moved the end of
+		// the file past.
+		if bytes.HasPrefix(data, []byte("ID3")) {
+			if plan, err := doc.Edit().Set(tag.Album, "fuzz").Prepare(wl.WithVerifyEssence()); err == nil {
+				if _, _, err := plan.Execute(ctx, wl.WriteTo(io.Discard, wl.BytesSource(data))); err != nil {
+					t.Fatalf("edit behind leading tags, audio verified: %v", err)
+				}
+			}
+		}
 		// Comments and lyrics with qualifiers, whose frames or tags are rendered item by item beside
 		// the file's own. A refusal here leaves the chapter write below to run.
 		roundTrip(func(e *wl.Editor) {
@@ -427,7 +486,7 @@ func FuzzParse(f *testing.F) {
 			added := wl.Picture{Type: wl.PicArtist, Data: append(testfile.PNG(), 0x16)}
 			pp, err := doc.Edit().AddPicture(added).Prepare()
 			if err != nil {
-				if errors.Is(err, waxerr.ErrInvalidData) || errors.Is(err, waxerr.ErrSizeTooLarge) {
+				if errors.Is(err, waxerr.ErrInvalidData) || errors.Is(err, waxerr.ErrSizeTooLarge) || errors.Is(err, waxerr.ErrContentTooLarge) {
 					return
 				}
 				t.Fatalf("picture edit prepare failed: %v", err)
@@ -464,29 +523,33 @@ func FuzzParse(f *testing.F) {
 			}
 		}
 
-		// Chapter write: a chapter edit on an accepted MP4 rebuilds the QuickTime chapter track; on an
-		// accepted Matroska it re-renders the Chapters element. A crafted shape that parses must not panic
-		// that rewrite, and its output must re-parse.
-		if doc.Format() == wl.FormatMP4 || doc.Format() == wl.FormatMatroska {
-			cp, err := doc.Edit().SetChapters(
-				wl.Chapter{Start: 0, End: time.Second, Title: "a"},
-				wl.Chapter{Start: time.Second, Title: "b"},
-			).Prepare()
+		// Chapter writes: a chapter edit on an accepted MP4 rebuilds the QuickTime chapter track, and a
+		// clear removes it; on an accepted Matroska an edit re-renders the Chapters element. A crafted
+		// shape that parses must not panic that rewrite, and its output must re-parse.
+		chapterWrite := func(what string, chs ...wl.Chapter) {
+			cp, err := doc.Edit().SetChapters(chs...).Prepare()
 			if err != nil {
 				if errors.Is(err, waxerr.ErrInvalidData) || errors.Is(err, waxerr.ErrSizeTooLarge) ||
+					errors.Is(err, waxerr.ErrContentTooLarge) ||
 					errors.Is(err, waxerr.ErrUnsupportedTag) || errors.Is(err, waxerr.ErrFragmented) ||
 					(doc.Format() == wl.FormatMP4 && errors.Is(err, waxerr.ErrUnsupportedFormat)) {
 					return
 				}
-				t.Fatalf("chapter edit prepare failed: %v", err)
+				t.Fatalf("%s prepare failed: %v", what, err)
 			}
 			var cout bytes.Buffer
 			if _, _, err := cp.Execute(ctx, wl.WriteTo(&cout, wl.BytesSource(data))); err != nil {
-				t.Fatalf("chapter edit write failed: %v", err)
+				t.Fatalf("%s write failed: %v", what, err)
 			}
 			if _, err := wl.Parse(ctx, wl.BytesSource(cout.Bytes())); err != nil {
-				t.Fatalf("re-parse of chapter-edited output failed: %v", err)
+				t.Fatalf("re-parse of the %s output failed: %v", what, err)
 			}
+		}
+		if doc.Format() == wl.FormatMP4 || doc.Format() == wl.FormatMatroska {
+			chapterWrite("chapter edit", wl.Chapter{Start: 0, End: time.Second, Title: "a"}, wl.Chapter{Start: time.Second, Title: "b"})
+		}
+		if doc.Format() == wl.FormatMP4 {
+			chapterWrite("chapter clear")
 		}
 	})
 }
@@ -501,10 +564,11 @@ func FuzzChainedMP4ChapterWrite(f *testing.F) {
 		}
 	}
 	ctx := context.Background()
-	// Some parsed fuzz inputs are still unwritable: oversized layouts, unrepresentable
-	// tags, or content-unrecognized rewrites.
+	// Some parsed fuzz inputs are still unwritable: oversized layouts, offsets a grow would take
+	// past a 32-bit table, unrepresentable tags, or content-unrecognized rewrites.
 	accept := func(err error) bool {
 		return errors.Is(err, waxerr.ErrInvalidData) || errors.Is(err, waxerr.ErrSizeTooLarge) ||
+			errors.Is(err, waxerr.ErrContentTooLarge) ||
 			errors.Is(err, waxerr.ErrUnsupportedTag) || errors.Is(err, waxerr.ErrUnsupportedFormat) ||
 			errors.Is(err, waxerr.ErrFragmented)
 	}

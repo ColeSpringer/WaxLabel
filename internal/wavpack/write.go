@@ -7,6 +7,7 @@ import (
 	"github.com/colespringer/waxlabel/internal/ape"
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/tail"
+	"github.com/colespringer/waxlabel/waxerr"
 )
 
 // Plan rebuilds the trailing APEv2 while copying blocks verbatim; legacy strip drops the ID3
@@ -19,6 +20,9 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 	d, ok := edited.Native.(*doc)
 	if !ok || d == nil {
 		return nil, fmt.Errorf("wavpack: edited media has no WavPack native document")
+	}
+	if opts.Legacy == core.LegacyStrip && d.leadingID3 != nil && d.stripRefusal != "" {
+		return nil, fmt.Errorf("%w: %s; refusing to strip", waxerr.ErrInvalidData, d.stripRefusal)
 	}
 	w := tail.TrailingWrite{Format: core.FormatWavPack, Trailer: d.trailer, Leading: d.leadingID3, StreamAt: d.streamAt}
 	return tail.PlanTrailingWrite(w, base, edited, opts, func(tp tail.TrailerPlan, audioStart, audioEnd int64) *core.Media {

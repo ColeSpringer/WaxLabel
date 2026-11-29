@@ -328,13 +328,8 @@ func tableGrade(k tag.Key, graded []string, src *Media, caps Capabilities) (Disp
 		return disp, reason
 	}
 	for _, v := range graded {
-		if r := WritableTextReason(v); r != "" {
-			return Dropped, "a value " + r
-		}
-		if caps.maxValueBytes > 0 {
-			if r := SizeLimitReason("a value", int64(len(v)), caps.maxValueBytes, caps.valueSizeStore); r != "" {
-				return Dropped, r
-			}
+		if r := UnwritableValueReason(caps, v); r != "" {
+			return Dropped, r
 		}
 	}
 	// A stored comment or lyric still loses the description or language caps has no field for.
@@ -749,6 +744,23 @@ func (p TransferProjection) WithoutDropped(items []TransferItem) (out TransferPr
 		out.SyncedLyrics, out.SetSyncedLyrics, out.lyrics = nil, false, allDropped(len(p.lyrics))
 	}
 	return out, true
+}
+
+// WithChaptersDropped is p with its chapters graded dropped for reason and left unwritten, so
+// the destination keeps its own.
+func (p TransferProjection) WithChaptersDropped(reason string) TransferProjection {
+	n := len(p.chapters)
+	items := make([]TransferItem, 0, len(p.Items))
+	for _, it := range p.Items {
+		if it.Kind != TransferChapter {
+			items = append(items, it)
+		} else if n > 0 {
+			items = append(items, TransferItem{Kind: TransferChapter, Count: n, Disposition: Dropped, Reason: reason})
+			n = 0
+		}
+	}
+	p.Items, p.SetChapters, p.chapters = items, false, slices.Repeat([]Disposition{Dropped}, len(p.chapters))
+	return p
 }
 
 // GradeStoredField grades the field k of src by result, what a write leaves in a destination

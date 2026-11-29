@@ -7,6 +7,9 @@ import (
 	"github.com/colespringer/waxlabel/tag"
 )
 
+// ASFPictureName is the descriptor name internal/asf reads, in any case, as a picture.
+const ASFPictureName = "wm/picture"
+
 // asfNames maps an ASF descriptor name to its canonical key. Case-insensitive.
 var asfNames = map[string]tag.Key{
 	// Content Description object.
@@ -50,6 +53,7 @@ var asfNames = map[string]tag.Key{
 	"wm/albumartistsortorder": tag.AlbumArtistSort,
 	"wm/composersortorder":    tag.ComposerSort,
 	"wm/iscompilation":        tag.Compilation,
+	ASFPictureName:            "", // a picture, not a tag value
 	// WM/ContentDistributor and WM/Provider are not LABEL (distributor vs publisher).
 	"wm/mediaclassprimaryid":   "", // GUID, not a tag value
 	"wm/mediaclasssecondaryid": "",

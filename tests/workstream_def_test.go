@@ -123,7 +123,8 @@ func TestZeroValueDocumentSafe(t *testing.T) {
 		}
 		_ = d.Fields()
 		_ = d.Properties()
-		if d.Pictures() != nil || d.Chapters() != nil || d.Families() != nil || d.Warnings() != nil {
+		if d.Pictures() != nil || d.Chapters() != nil || d.SyncedLyrics() != nil || d.Comments() != nil || d.Lyrics() != nil ||
+			d.Families() != nil || d.LegacyOnlyKeys() != nil || d.LegacyContent() != nil || d.Warnings() != nil {
 			t.Errorf("%s: a slice accessor returned non-nil", label)
 		}
 		if d.Native() != nil {

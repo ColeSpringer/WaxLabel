@@ -26,24 +26,19 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 
 	// Front ID3v2 tags, the one kept and its duplicates, and the stream behind them: past a gap,
 	// which detection looks past too.
-	front, warnings, err := id3.ReadFrontAll(src, size, limit, opts.Limits.MaxElements)
+	front, warnings, err := id3.ReadFrontAll(src, size, limit, opts.Limits.MaxElements, opts.Leading)
 	if err != nil {
 		return nil, err
 	}
 	d.id3, d.id3Off, d.id3Len, d.dups, d.frontEnd = front.Tag, front.Off, front.Len, front.Dups, front.End
-	at, ok, ws, err := id3.StreamBehindFront(src, front.End, limit, Codec{}, "ADTS frame", nil)
+	at, _, ws, err := id3.StreamBehindFront(src, front, Codec{}, "ADTS frame", nil)
 	if err != nil {
 		return nil, err
 	}
-	if front.Tag.Unbounded() {
-		// The tag declares more bytes than the file holds, so it reaches the stream, or the end of
-		// the file with none: one unreadable region a rewrite replaces, not a gap.
-		if !ok {
-			at = size
-		}
-		d.id3Len, d.frontEnd, ws = at, at, nil
-	}
 	d.firstFrameOff = at
+	if d.moved, err = id3.MovedOnRewrite(src, front, Codec{}, "ADTS frame"); err != nil {
+		return nil, err
+	}
 	warnings = append(warnings, ws...)
 
 	// First-frame header. Short/malformed leaves track zero (detection already

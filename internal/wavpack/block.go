@@ -16,7 +16,7 @@ import (
 const (
 	blockMagic     = "wvpk"
 	blockHeaderLen = 32
-	// Supported stream version range.
+	// Supported stream version range, of one high byte ([damagedBlockAhead] looks for it).
 	minVersion = 0x402
 	maxVersion = 0x410
 )
@@ -108,6 +108,23 @@ func parseBlockHeader(b []byte, avail int64) (blockHeader, error) {
 
 // totalLen is on-disk length: 8 bytes before the size field plus the declared size.
 func (h blockHeader) totalLen() int64 { return 8 + int64(h.blockSize) }
+
+// streamFlags are the flag-word bits every block of a stream shares. The rest (a group's initial
+// and final blocks, mono, the decorrelation, shift and magnitude) change from block to block.
+const streamFlags = flagBytesPerSampleMask | flagHybrid | flagFloat | flagRateIndexMask<<flagRateIndexShift | flagDSD
+
+// ahead reports whether b opens with the header of a block of h's stream ahead of h's block, read
+// past its marker and size, which may be damaged: h's version, h's [streamFlags], and an index that
+// is h's sample group's or ends where h's begins.
+func (h blockHeader) ahead(b []byte) bool {
+	if len(b) < blockHeaderLen {
+		return false
+	}
+	index := uint64(b[10])<<32 | uint64(binary.LittleEndian.Uint32(b[16:20]))
+	samples, flags := binary.LittleEndian.Uint32(b[20:24]), binary.LittleEndian.Uint32(b[24:28])
+	return binary.LittleEndian.Uint16(b[8:10]) == h.version && flags&streamFlags == h.flags&streamFlags &&
+		(index == h.blockIndex || index+uint64(samples) == h.blockIndex)
+}
 
 // statesTotal reports whether the block states the stream's total samples: the encoder writes the
 // all-ones escape when it never learned the length, and ffmpeg leaves 0 when it writes to a pipe.

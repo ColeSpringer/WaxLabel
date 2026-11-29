@@ -53,15 +53,17 @@ type Tag struct {
 	malformedTail int64
 	tailCause     tailCause
 	// ignored is the reason the whole tag was skipped (a v2.2 compression flag, a major
-	// version no specification defines, a declared size past the end of the file), empty
-	// when it parsed. Its frames are empty and its region is unreadable rather than free.
+	// version no specification defines, a declared size that is not believed with no end of its
+	// frames to take in its place), empty when it parsed. Its frames are empty and its region is
+	// unreadable rather than free.
 	ignored string
+	// unsure is why a rewrite cannot trust the frames as read, empty when it can: the frame sizes
+	// of a tag whose declared size is in doubt read two ways nothing tells apart
+	// ([core.LeadingSpan.Unsure]).
+	unsure string
 	// plainSizes records a v2.4 tag whose frame sizes were read as plain integers
 	// ([v24FrameSizesArePlain]); a rewrite writes them sync-safe.
 	plainSizes bool
-	// unbounded records an ignored front tag that declares more bytes than the file holds,
-	// so its extent past the header is unknown ([Tag.Unbounded]).
-	unbounded bool
 	// behind counts the bytes of the region [ParseTag] read that lie past the tag, unless they
 	// are all zero: what a WAV or AIFF chunk longer than its tag holds ([Tag.Behind]).
 	behind int64
@@ -103,17 +105,25 @@ func AppendChunkDropped(ws []core.Warning, src *Tag, written bool) []core.Warnin
 	return ws
 }
 
-// Unbounded reports an ignored front tag that declares more bytes than the file holds: its
-// region runs from the start of the file to where the stream starts, or to the end of the
-// file with none, which the codec finds.
-func (t *Tag) Unbounded() bool { return t != nil && t.unbounded }
-
 // Ignored reports why the whole tag was skipped, or "" when it parsed.
 func (t *Tag) Ignored() string {
 	if t == nil {
 		return ""
 	}
 	return t.ignored
+}
+
+// CheckRewrite refuses a rewrite of t, the tag a file opens with, as invalid data where its frames
+// as read cannot be trusted to be written back (their sizes read two ways nothing tells apart), or
+// where moved says the rewrite would leave the stream where it is not found ([MovedOnRewrite]).
+func CheckRewrite(t *Tag, moved string) error {
+	switch {
+	case moved != "":
+		return fmt.Errorf("%w: %s; refusing to rewrite", waxerr.ErrInvalidData, moved)
+	case t == nil || t.unsure == "":
+		return nil
+	}
+	return fmt.Errorf("%w: %s; refusing to rewrite it", waxerr.ErrInvalidData, t.unsure)
 }
 
 // Padding reports the free bytes inside the tag region, after the last frame.
@@ -129,17 +139,18 @@ func (t *Tag) MalformedTail() (string, int64) {
 }
 
 // tailStop describes where the frame walk stopped short of the end of the tag, for the
-// warnings about the bytes from there on.
-func (t *Tag) tailStop() string {
+// warnings about the bytes from there on, with the frame ID it quotes (none for padding).
+func (t *Tag) tailStop() (string, []string) {
+	id := []string{t.malformedID}
 	switch t.tailCause {
 	case tailBadID:
-		return fmt.Sprintf("a frame ID %q with a byte outside printable ASCII", t.malformedID)
+		return fmt.Sprintf("a frame ID %q with a byte outside printable ASCII", t.malformedID), id
 	case tailCutHeader:
-		return fmt.Sprintf("a frame header %q the tag ends inside", t.malformedID)
+		return fmt.Sprintf("a frame header %q the tag ends inside", t.malformedID), id
 	case tailDirtyPad:
-		return "padding that holds non-zero bytes"
+		return "padding that holds non-zero bytes", nil
 	}
-	return fmt.Sprintf("the %q frame, which declares more bytes than the tag holds", t.malformedID)
+	return fmt.Sprintf("the %q frame, which declares more bytes than the tag holds", t.malformedID), id
 }
 
 // SrcVersion reports the ID3v2 major version the tag's header declares (2, 3, or 4 for a tag
@@ -204,8 +215,8 @@ func (t *Tag) WithFrames(frames []Frame) *Tag {
 	c.frames = frames
 	c.padding = 0
 	c.malformedID, c.malformedTail, c.tailCause = "", 0, 0 // a rewritten tag has no unreadable tail
-	c.ignored = ""
-	c.plainSizes, c.unbounded = false, false
+	c.ignored, c.unsure = "", ""
+	c.plainSizes = false
 	c.behind = 0
 	return &c
 }
@@ -259,75 +270,85 @@ type Front struct {
 	Off, Len int64
 	Dups     []LeadingDup
 	End      int64
+	chain    core.LeadingChain // as resolved, for the stream behind it ([StreamBehindFront])
 }
 
-// ReadFrontAll reads the chain of ID3v2 tags at the start of src, as [core.MaxLeadingTags] bounds the
-// chain detection skips. The tag a rewrite keeps is the first that parses and holds frames (the
-// WAV id3-chunk precedent, "first that parses"), else the first; an empty or unreadable tag ahead
-// of it is a duplicate like any after it. MP3 and raw AAC, whose
-// authoritative container is a front ID3v2 tag, share it; a codec that only preserves a stray
-// leading ID3 verbatim reads it with [ReadFrontStray]. size is the source size (each tag must fit
-// within it); limit bounds each allocation, header included: a header or tag over it is refused with
-// [waxerr.ErrSizeTooLarge].
-func ReadFrontAll(src core.ReaderAtSized, size, limit int64, maxElements int) (Front, []core.Warning, error) {
-	hdr, total, ok, err := frontHeader(src, 0, size, limit)
+// Leading reads the ID3v2 tags a file opens with for [core.ResolveLeading], within the parse
+// limits it is converted from.
+type Leading bits.Limits
+
+// Size is [TagSize] and the length of an ID3v2 header.
+func (Leading) Size(header []byte) (declared, head int64, ok bool) {
+	declared, ok = TagSize(header)
+	return declared, 10, ok
+}
+
+// ContentEnd is [ContentEnd], within the limits l was converted from.
+func (l Leading) ContentEnd(src core.ReaderAtSized, off, bound int64) ([]core.ContentReading, error) {
+	return ContentEnd(src, off, bound, bits.Limits(l))
+}
+
+// Limits are the limits l was converted from.
+func (l Leading) Limits() bits.Limits { return bits.Limits(l) }
+
+// ReadFrontAll reads the chain of ID3v2 tags at the start of src, as [core.ResolveLeading] resolves
+// it, so it ends where detection ended it. The tag a rewrite keeps is the first that parses and
+// holds frames (the WAV id3-chunk precedent, "first that parses"), else the first; an empty or
+// unreadable tag ahead of it is a duplicate like any after it. A tag whose declared size is not
+// believed is read up to where its frames end ahead of the stream, and reported, or ignored as its
+// header alone, as the chain resolves it. MP3 and raw AAC, whose authoritative container is a front
+// ID3v2 tag, share it; a codec that only preserves a stray leading ID3 verbatim reads it with
+// [ReadFrontStray]. size is the source size; limit bounds each allocation, header included: a
+// header or tag over it is refused with [waxerr.ErrSizeTooLarge], as is a tag of more frames than
+// maxElements. resolved is the chain detection resolved ([core.ParseOptions.Leading]), nil to
+// resolve it here.
+func ReadFrontAll(src core.ReaderAtSized, size, limit int64, maxElements int, resolved *core.LeadingChain) (Front, []core.Warning, error) {
+	hdr, _, ok, err := frontHeader(src, 0, size, limit)
 	if err != nil || !ok {
 		return Front{}, nil, err
 	}
-	if total > size {
-		// A real header whose declared size runs past the end of the file is an unreadable
-		// tag, not a file without one or audio: ignored and unbounded, so the codec ends its
-		// region where the stream starts.
-		return Front{Tag: &Tag{srcVersion: hdr[3], revision: hdr[4], unbounded: true, ignored: fmt.Sprintf(
-			"the leading ID3v2 tag declares %d bytes but the file holds %d; the tag could not be read", total, size)},
-			Len: 10, End: 10}, nil, nil
+	l, err := resolveFront(src, hdr, limit, maxElements, resolved)
+	if err == nil {
+		err = l.Capped()
+	}
+	if err != nil {
+		return Front{}, nil, err
 	}
 	// The chain's tags are kept as parsed until the one a rewrite keeps is known, the first that
 	// holds frames; those ahead of it hold none. Every other member is held as its digest only.
+	var ws []core.Warning
 	var chain []LeadingDup
 	var tags []*Tag
+	type unread struct {
+		tag int
+		why string
+	}
+	var headerOnly []unread
 	keep := -1
-	add := func(d LeadingDup, tg *Tag) {
+	for i, span := range l.Tags {
+		if i > 0 {
+			if hdr, err = bits.ReadSlice(src, span.Off, 10, limit); err != nil {
+				return Front{}, nil, err
+			}
+		}
+		tg, err := readSpan(src, span, hdr, size, limit, maxElements)
+		if err != nil {
+			return Front{}, nil, err
+		}
+		ws = warnOverstated(ws, span)
+		if span.HeaderOnly {
+			headerOnly = append(headerOnly, unread{i, tg.Ignored()})
+		}
+		d := LeadingDup{Off: span.Off, Len: span.Len, Version: hdr[3]}
 		if keep >= 0 {
 			d.digest = digest(tg)
 		} else {
 			tags = append(tags, tg)
 			if HoldsFrames(tg) {
-				keep = len(chain)
+				keep = i
 			}
 		}
 		chain = append(chain, d)
-	}
-	if major := hdr[3]; major < 2 || major > 4 {
-		// No specification defines the frames of such a tag, so it is ignored whole, the
-		// format's default version taking its place on a rewrite.
-		add(LeadingDup{Len: total, Version: major}, &Tag{srcVersion: major, revision: hdr[4], ignored: fmt.Sprintf(
-			"the tag declares ID3v2 major version %d, which no ID3v2 specification defines; the tag is ignored", major)})
-	} else {
-		raw, err := bits.ReadSlice(src, 0, total, limit)
-		if err != nil {
-			return Front{}, nil, err
-		}
-		tg, err := ParseTag(raw, maxElements)
-		if err != nil {
-			return Front{}, nil, err
-		}
-		add(LeadingDup{Len: total, Version: major}, tg)
-	}
-	for off := total; len(chain) < core.MaxLeadingTags; {
-		_, n, ok, err := frontHeader(src, off, size, limit)
-		if err != nil {
-			return Front{}, nil, err
-		}
-		if !ok || n > size-off {
-			break
-		}
-		tg, err := readChained(src, off, n, limit, maxElements)
-		if err != nil {
-			return Front{}, nil, err
-		}
-		add(LeadingDup{Off: off, Len: n, Version: tg.version}, tg.tag)
-		off += n
 	}
 	keep = max(keep, 0)
 	for i, tg := range tags {
@@ -335,15 +356,106 @@ func ReadFrontAll(src core.ReaderAtSized, size, limit int64, maxElements int) (F
 			chain[i].digest = digest(tg)
 		}
 	}
-	last := chain[len(chain)-1]
-	f := Front{Tag: tags[keep], Off: chain[keep].Off, Len: chain[keep].Len, End: last.Off + last.Len}
+	// A tag read as its header says why where it is kept, as an ignored tag does; the rest here.
+	for _, u := range headerOnly {
+		if u.tag != keep {
+			ws = core.Warn(ws, core.WarnMalformedTagEntry, u.why)
+		}
+	}
+	f := Front{Tag: tags[keep], Off: chain[keep].Off, Len: chain[keep].Len, End: l.End, chain: l}
 	f.Dups = slices.Delete(slices.Clone(chain), keep, keep+1)
-	var ws []core.Warning
 	if len(f.Dups) > 0 {
 		ws = core.Warn(ws, core.WarnDuplicateTagBlock, fmt.Sprintf(
 			"the file opens with %d chained ID3v2 tags; the first readable one holding frames, else the first, is authoritative and the rest are dropped on rewrite", len(chain)))
 	}
 	return f, ws, nil
+}
+
+// resolveFront is the chain of tags src opens with, the first header hdr: resolved, the chain
+// detection resolved from src under the same limits, where it holds a tag, else resolved here.
+func resolveFront(src core.ReaderAtSized, hdr []byte, limit int64, maxElements int, resolved *core.LeadingChain) (core.LeadingChain, error) {
+	if resolved != nil && len(resolved.Tags) > 0 {
+		return *resolved, nil
+	}
+	return core.ResolveLeading(src, Leading{MaxAllocBytes: limit, MaxElements: maxElements}, hdr)
+}
+
+// readSpan reads the tag of the front chain at span, whose header is hdr: nil when it does not
+// parse, and ignored, unread, when it is its header alone or of a major version no specification
+// defines, the format's default version taking its place on a rewrite. A read over limit, or a
+// frame count over maxElements, is refused.
+func readSpan(src core.ReaderAtSized, span core.LeadingSpan, hdr []byte, size, limit int64, maxElements int) (*Tag, error) {
+	major := hdr[3]
+	switch {
+	case span.HeaderOnly:
+		return &Tag{srcVersion: major, revision: hdr[4], ignored: unbelieved(span, hdr, size)}, nil
+	case major < 2 || major > 4:
+		return &Tag{srcVersion: major, revision: hdr[4], ignored: undefinedVersion(major)}, nil
+	}
+	raw, err := bits.ReadSlice(src, span.Off, span.Len, limit)
+	if err != nil {
+		return nil, err
+	}
+	tg, err := parseSpan(raw, span, maxElements)
+	if errors.Is(err, waxerr.ErrSizeTooLarge) {
+		return nil, err
+	}
+	if tg != nil && span.Unsure {
+		tg.unsure = fmt.Sprintf("the leading ID3v2 tag declares %d bytes, more than its frames fill, and their v2.4 sizes read two ways, sync-safe and plain, both ending short of the stream; nothing in the file tells which, so a rewrite could write a frame cut short or run on",
+			span.Declared)
+	}
+	return tg, nil
+}
+
+// undefinedVersion is the reason a tag of major version major, which no ID3v2 specification
+// defines, is ignored.
+func undefinedVersion(major byte) string {
+	return fmt.Sprintf("the tag declares ID3v2 major version %d, which no ID3v2 specification defines; the tag is ignored", major)
+}
+
+// parseSpan parses raw, the bytes of the tag of the front chain at span, as the chain's resolution
+// read them: a tag ending short of its declared size with its v2.4 frame sizes read the way its
+// end was found ([parseClipped]).
+func parseSpan(raw []byte, span core.LeadingSpan, maxElements int) (*Tag, error) {
+	if span.Clipped {
+		return parseClipped(raw, span.Alt, maxElements)
+	}
+	return ParseTag(raw, maxElements)
+}
+
+// unbelieved is the reason a tag of a file of size bytes is unread that is its header alone
+// ([core.LeadingSpan.HeaderOnly]), hdr being that header: a size past the end of the file, or a
+// stream inside it, and frames that run on into the stream or cannot be stepped over unread.
+func unbelieved(span core.LeadingSpan, hdr []byte, size int64) string {
+	head := fmt.Sprintf("the leading ID3v2 tag declares %d bytes but a stream starts inside them", span.Declared)
+	if left := size - span.Off; span.Declared > left {
+		head = fmt.Sprintf("the leading ID3v2 tag declares %d bytes but the file holds %d", span.Declared, left)
+	}
+	switch major, flags := hdr[3], hdr[5]; {
+	case major < 2 || major > 4:
+		return fmt.Sprintf("%s, and it declares ID3v2 major version %d, which no ID3v2 specification defines, so where its frames end is not known; the tag is ignored",
+			head, major)
+	case major == 2 && flags&hdrCompression != 0:
+		return head + ", and it sets the ID3v2.2 compression flag, for which v2.2 defines no scheme, so where its frames end is not known; the tag is ignored"
+	case major != 4 && flags&hdrUnsync != 0:
+		return head + ", and its frames are unsynchronised as a whole, so they cannot be stepped over to where they end without being read; the tag could not be read"
+	case span.Declared > size-span.Off:
+		return head + "; the tag could not be read"
+	}
+	return head + ", ahead of where its frames end; the tag could not be read"
+}
+
+// warnOverstated appends the read warning for a tag of the front chain that ends short of its
+// declared size, where its frames do ([core.LeadingSpan.Clipped]); any other span adds nothing. It
+// is raised by the readers of the chain, not by [ParseTag], which WAV and AIFF also hand regions
+// cut short.
+func warnOverstated(ws []core.Warning, span core.LeadingSpan) []core.Warning {
+	if !span.Clipped {
+		return ws
+	}
+	return core.Warn(ws, core.WarnMalformedTagEntry, fmt.Sprintf(
+		"the leading ID3v2 tag declares %d bytes but its frames and padding end after %d, ahead of the audio stream; the tag is read as those %d bytes",
+		span.Declared, span.Len, span.Len))
 }
 
 // HoldsFrames reports whether t parsed, is not ignored and holds frames: of several tags a file
@@ -414,75 +526,105 @@ func PickTag(n int, body func(i int) ([]byte, error), maxElements int) (pick int
 	return pick, tags[pick], digests, nil
 }
 
-// readChained reads the n-byte chained tag at off, nil as the tag when it does not parse. A read
-// over limit, or a frame count over maxElements, is refused.
-func readChained(src core.ReaderAtSized, off, n, limit int64, maxElements int) (chained, error) {
-	raw, err := bits.ReadSlice(src, off, n, limit)
+// Stray is a stray leading ID3v2 tag as [ReadFrontStray] reads it.
+type Stray struct {
+	// Raw is the tag as the file holds it.
+	Raw []byte
+	// span is the tag as the chain's resolution resolved it, which its legacy view parses it by.
+	span core.LeadingSpan
+}
+
+// ReadFrontStray reads the stray leading ID3v2 tag of a codec that only preserves one (FLAC, Ogg,
+// WavPack, Monkey's Audio, Musepack): the tag, Raw nil when src has none, of the length
+// [core.ResolveLeading] gives the first tag of the chain, and streamAt, where c's stream starts
+// behind the chain ([core.LeadingChain.StrayStreamStart]). Bytes between the two (chained tags, a
+// gap, what follows a tag that is its header alone) go with the tag. The warnings name the stream,
+// and report each declared size that is not believed. The tag is kept verbatim, its size field too,
+// so the same resolution reads it again once an edit has moved the end of the file. size, limit
+// and maxElements bound the reads, and resolved stands for the chain, as for [ReadFrontAll].
+func ReadFrontStray(src core.ReaderAtSized, size, limit int64, maxElements int, c core.Codec, stream string, resolved *core.LeadingChain) (s Stray, streamAt int64, ws []core.Warning, err error) {
+	hdr, _, ok, err := frontHeader(src, 0, size, limit)
+	if err != nil || !ok {
+		return Stray{}, 0, nil, err
+	}
+	l, err := resolveFront(src, hdr, limit, maxElements, resolved)
 	if err != nil {
-		return chained{}, err
+		return Stray{}, 0, nil, err
 	}
-	tg, err := ParseTag(raw, maxElements)
-	if errors.Is(err, waxerr.ErrSizeTooLarge) {
-		return chained{}, err
+	first := l.Tags[0]
+	raw, err := bits.ReadSlice(src, 0, first.Len, limit)
+	if err != nil {
+		return Stray{}, 0, nil, err
 	}
-	return chained{tag: tg, version: raw[3]}, nil
-}
-
-// chained is a tag of the front chain as [readChained] reads it, and its major version.
-type chained struct {
-	tag     *Tag
-	version byte
-}
-
-// ReadFrontStray reads the stray leading ID3v2 tag of a codec that only preserves one (FLAC,
-// WavPack, Monkey's Audio, Musepack): the raw tag, nil when src has none, and streamAt, where c's
-// stream starts behind it as [core.StreamStart] finds it. Bytes between the two (chained tags or a
-// gap) go with the tag. The warnings name the stream. size and limit bound the reads as for
-// [ReadFrontAll].
-func ReadFrontStray(src core.ReaderAtSized, size, limit int64, c core.Codec, stream string) (raw []byte, streamAt int64, ws []core.Warning, err error) {
-	raw, err = ReadFrontRaw(src, size, limit)
-	if err != nil || raw == nil {
-		return nil, 0, nil, err
-	}
-	streamAt = int64(len(raw))
+	streamAt = first.Len
 	ws = core.Warn(nil, core.WarnStrayLeadingID3, fmt.Sprintf("ID3v2 tag of %d bytes precedes the %s stream; preserved", streamAt, stream))
-	at, ok, err := core.StreamStart(src, TagSize, c, limit)
+	for i, span := range l.Tags {
+		if i > 0 && span.HeaderOnly {
+			if hdr, err = bits.ReadSlice(src, span.Off, 10, limit); err != nil {
+				return Stray{}, 0, nil, err
+			}
+		}
+		if span.HeaderOnly {
+			ws = core.Warn(ws, core.WarnMalformedTagEntry, unbelieved(span, hdr, size))
+		}
+		ws = warnOverstated(ws, span)
+	}
+	at, ok, err := l.StrayStreamStart(src, c)
 	if err != nil {
-		return nil, 0, nil, err
+		return Stray{}, 0, nil, err
 	}
 	if ok && at > streamAt {
 		ws = core.Warn(ws, core.WarnLeadingBytes, fmt.Sprintf(
 			"%d byte(s) sit between the leading ID3v2 tag and the %s stream; preserved with the tag", at-streamAt, stream))
 		streamAt = at
 	}
-	return raw, streamAt, ws, nil
+	return Stray{Raw: raw, span: first}, streamAt, ws, nil
 }
 
-// StreamBehindFront finds where c's stream starts behind its front ID3v2 tags, which end at
-// frontEnd ([ReadFrontAll]), as [core.StreamStart] finds it past chained tags: at frontEnd or past
-// a gap. With no stream confirmed there, scan, unless nil, finds it on the codec's own terms at or
-// past from, the tags' end. Bytes between the tags and the stream warn leading-bytes, naming unit
-// (the codec's first audio unit). Without a front tag the stream starts at 0, where detection found
-// it. ok is false when no stream is found behind the tags; the start is then their end.
-func StreamBehindFront(src core.ReaderAtSized, frontEnd, limit int64, c core.Codec, unit string, scan func(from int64) (int64, bool, error)) (at int64, ok bool, ws []core.Warning, err error) {
-	if frontEnd == 0 {
+// StreamBehindFront finds where c's stream starts behind front, the ID3v2 tags a file opens with
+// ([ReadFrontAll]), as [core.LeadingChain.StreamStart] finds it past chained tags: where they end,
+// past a gap, or where their resolution found it further on. With no stream confirmed there, scan,
+// unless nil, finds it on the codec's own terms at or past from, the tags' end. Bytes between the
+// tags and the stream warn leading-bytes, naming unit (the codec's first audio unit). Without a
+// front tag the stream starts at 0, where detection found it. ok is false when no stream is found
+// behind the tags; the start is then their end.
+func StreamBehindFront(src core.ReaderAtSized, front Front, c core.Codec, unit string, scan func(from int64) (int64, bool, error)) (at int64, ok bool, ws []core.Warning, err error) {
+	if front.End == 0 {
 		return 0, true, nil, nil
 	}
-	at, ok, err = core.StreamFrom(src, frontEnd, TagSize, c, limit)
+	at, ok, err = front.chain.StreamStart(src, c)
 	if err != nil {
 		return 0, false, nil, err
 	}
 	if !ok && scan != nil {
-		if at, ok, err = scan(frontEnd); err != nil {
+		if at, ok, err = scan(front.End); err != nil {
 			return 0, false, nil, err
 		}
 	}
-	if !ok || at <= frontEnd {
-		return frontEnd, ok, nil, nil
+	if !ok || at <= front.End {
+		return front.End, ok, nil, nil
 	}
 	ws = core.Warn(nil, core.WarnLeadingBytes, fmt.Sprintf(
-		"%d byte(s) sit between the ID3v2 tag and the first %s; preserved", at-frontEnd, unit))
+		"%d byte(s) sit between the ID3v2 tag and the first %s; preserved", at-front.End, unit))
 	return at, true, ws, nil
+}
+
+// MovedOnRewrite is why a rewrite of front, which gives its tags true sizes, would leave c's
+// stream where detection does not find it, "" when it would not. Only a stream the resolution of a
+// tag's size found can be so left ([core.LeadingChain.Resolved]), where [StreamBehindFront] places
+// it too: behind tags of true sizes detection looks no further than [core.ResyncWindow], and takes
+// the sync it meets first. unit names the stream's first unit.
+func MovedOnRewrite(src core.ReaderAtSized, front Front, c core.Codec, unit string) (string, error) {
+	at, resolved := front.chain.Resolved(c)
+	if !resolved {
+		return "", nil
+	}
+	t, found, err := front.chain.TrueSizeStream(src)
+	if err != nil || found && t == at {
+		return "", err
+	}
+	return fmt.Sprintf("the first %s lies %d bytes past the leading ID3v2 tag, where it would not be found once a rewrite gives the tag a true size",
+		unit, at-front.End), nil
 }
 
 // DupLosses says what dropping each of dups loses, for [core.AppendDuplicateBlockDropped]: before
@@ -707,10 +849,7 @@ func SkipTags(src bits.Sized, off, end, limit int64) (int64, int, error) {
 		if err != nil || head == nil {
 			return off, tags, err
 		}
-		n, ok := int64(128), LooksLikeID3v1(head)
-		if !ok {
-			n, ok = TagSize(head)
-		}
+		n, ok := JoinedTagSize(head)
 		if !ok || off+n > end {
 			return off, tags, nil
 		}
@@ -719,25 +858,24 @@ func SkipTags(src bits.Sized, off, end, limit int64) (int64, int, error) {
 	return off, core.MaxLeadingTags, nil
 }
 
-// WarnJoinedTags reports, once, the n tags [SkipTags] passed between joined streams of the named
-// kind, which stay in the audio unread; none adds nothing.
+// JoinedTagSize is the length of the tag head opens with, as [SkipTags] passes one: an ID3v1 tag
+// where head holds its 128 bytes, else an ID3v2 tag by its header.
+func JoinedTagSize(head []byte) (int64, bool) {
+	if len(head) >= 128 && LooksLikeID3v1(head[:128]) {
+		return 128, true
+	}
+	return TagSize(head)
+}
+
+// WarnJoinedTags reports, once, the n ID3 tags found between joined streams of the named kind, as
+// [SkipTags] or a walk by [JoinedTagSize] passes them, which stay in the audio unread; none adds
+// nothing.
 func WarnJoinedTags(ws []core.Warning, n int, stream string) []core.Warning {
 	if n == 0 {
 		return ws
 	}
 	return core.Warn(ws, core.WarnTrailingBytes, fmt.Sprintf(
 		"%d ID3 tag(s) between joined %s streams stay in the audio essence; preserved verbatim, not read", n, stream))
-}
-
-// ReadFrontRaw reads the raw bytes of a leading ID3v2 tag; nil when src has none. size and limit
-// bound the read as for [ReadFrontAll]: the tag must fit within size, and a header or tag over
-// limit is refused with [waxerr.ErrSizeTooLarge].
-func ReadFrontRaw(src core.ReaderAtSized, size, limit int64) ([]byte, error) {
-	_, total, ok, err := frontHeader(src, 0, size, limit)
-	if err != nil || !ok || total > size {
-		return nil, err
-	}
-	return bits.ReadSlice(src, 0, total, limit)
 }
 
 // frontHeader reads the ID3v2 header at off in src: the header and the tag's total length, or false
@@ -777,6 +915,23 @@ func putSyncSafe(dst []byte, v int64) {
 // source; maxElements additionally caps the frame count (0 = unlimited) so a body
 // of minimum-size frames cannot accumulate descriptors past the shared limit.
 func ParseTag(data []byte, maxElements int) (*Tag, error) {
+	return parseTag(data, maxElements, nil)
+}
+
+// parseClipped is [ParseTag] for a tag whose declared size is not believed, data being the tag up
+// to the end [ContentEnd] found for it with its v2.4 frame sizes read plain or sync-safe. Told
+// which, it reads the frames that walk stepped over and cannot decide otherwise.
+func parseClipped(data []byte, plain bool, maxElements int) (*Tag, error) {
+	sizes := sizesSyncSafe
+	if plain {
+		sizes = sizesPlainOnly
+	}
+	return parseTag(data, maxElements, &sizes)
+}
+
+// parseTag is [ParseTag], with the v2.4 frame sizes read as told says, or as
+// [v24FrameSizesArePlain] finds them when it is nil.
+func parseTag(data []byte, maxElements int, told *frameSizes) (*Tag, error) {
 	size, ok := TagSize(data)
 	if !ok {
 		return nil, fmt.Errorf("%w: not an ID3v2 header", waxerr.ErrInvalidData)
@@ -794,7 +949,13 @@ func ParseTag(data []byte, maxElements int) (*Tag, error) {
 	if flags&hdrFooter != 0 {
 		end -= 10 // the footer is not part of the frame region
 	}
-	if end > int64(len(data)) {
+	// A v2.4 region that ends short of where its header places the footer may still end in one,
+	// however few bytes short, so its end is taken where it holds a footer. One [ContentEnd] ended
+	// is all the tag's, wherever the header places things.
+	cut := told != nil || end > int64(len(data)) ||
+		size > int64(len(data)) && major == 4 && flags&hdrFooter != 0 && len(data) >= 20 && opensFooter(data[len(data)-10:])
+	cutFooter := major == 4 && flags&hdrFooter != 0 && cut
+	if cut {
 		end = int64(len(data))
 	}
 	body := data[10:end]
@@ -821,13 +982,24 @@ func ParseTag(data []byte, maxElements int) (*Tag, error) {
 		body = deunsync(body)
 	}
 	if (major == 3 || major == 4) && flags&hdrExtHeader != 0 {
-		body = skipExtHeader(body, major)
+		body = body[extHeaderLen(body, major, int64(len(body))):]
 	}
 
-	t.plainSizes = major == 4 && v24FrameSizesArePlain(body, maxElements)
-	frames, rest, malformed, cause, err := parseFrames(body, major, tagUnsync, t.plainSizes, maxElements)
+	sizes := sizesSyncSafe
+	switch {
+	case told != nil:
+		sizes = *told
+	case major == 4 && v24FrameSizesArePlain(body, maxElements):
+		sizes = sizesPlain
+	}
+	t.plainSizes = major == 4 && sizes != sizesSyncSafe
+	frames, rest, malformed, cause, err := parseFrames(body, major, tagUnsync, sizes, maxElements)
 	if err != nil {
 		return nil, err
+	}
+	if cutFooter && rest >= 10 && opensFooter(body[len(body)-10:]) && allZero(body[len(body)-rest:len(body)-10]) {
+		// The footer, where [ContentEnd] takes it: behind the frames and their padding.
+		rest, malformed = rest-10, ""
 	}
 	if major == 4 {
 		syncSafeChapterSubframes(frames)
@@ -841,27 +1013,4 @@ func ParseTag(data []byte, maxElements int) (*Tag, error) {
 		t.padding = int64(rest)
 	}
 	return t, nil
-}
-
-// skipExtHeader advances past the optional extended header. v2.3's size field
-// counts the bytes after it (6 or 10); v2.4's sync-safe size counts the whole
-// extended header including the size field. A malformed size leaves the body
-// untouched rather than discarding frames.
-func skipExtHeader(body []byte, major byte) []byte {
-	if len(body) < 4 {
-		return body
-	}
-	if major == 4 {
-		n := syncSafe(body[0:4])
-		if n >= 4 && n <= int64(len(body)) {
-			return body[n:]
-		}
-		return body
-	}
-	// v2.3: 4-byte plain size of the rest of the extended header.
-	n := int64(body[0])<<24 | int64(body[1])<<16 | int64(body[2])<<8 | int64(body[3])
-	if total := 4 + n; total >= 4 && total <= int64(len(body)) {
-		return body[total:]
-	}
-	return body
 }

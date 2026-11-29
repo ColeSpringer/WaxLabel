@@ -1,7 +1,6 @@
 package mp4
 
 import (
-	"math"
 	"slices"
 
 	"github.com/colespringer/waxlabel/internal/core"
@@ -25,17 +24,16 @@ func (st stores) doc() *doc {
 // buildResult constructs the plan's result for an in-place ilst rewrite. Nothing outside the ilst
 // region changes on that path (the keys index gained nothing, and no udta text atom or second
 // store needed syncing), so those project as parsed.
-func buildResult(edited *core.Media, base *doc, newItems []item, lay layout) *core.Media {
-	region := edit{off: lay.regionStart, oldLen: lay.regionEnd - lay.regionStart, lit: lay.regionBytes}
+func buildResult(edited *core.Media, base *doc, newItems []item, rel relocation) *core.Media {
 	return tagResult(edited, base, stores{items: newItems, second: base.secondItems(), texts: base.udtaTexts},
-		newShifts([]edit{region}), core.CloneChapters(base.chapters))
+		rel, core.CloneChapters(base.chapters))
 }
 
 // tagResult constructs the result of a write whose edits leave the chapter track alone: what the
 // stores project, the chapters given, and the essence where the edits move it.
-func tagResult(edited *core.Media, base *doc, st stores, moved shifts, chapters []core.Chapter) *core.Media {
+func tagResult(edited *core.Media, base *doc, st stores, rel relocation, chapters []core.Chapter) *core.Media {
 	nd := st.doc()
-	shiftEssence(nd, base, moved)
+	shiftEssence(nd, base, rel)
 	tags, pics, _, _ := project(nd)
 	out := &core.Media{
 		Format:     core.FormatMP4,
@@ -49,21 +47,20 @@ func tagResult(edited *core.Media, base *doc, st stores, moved shifts, chapters 
 	return out
 }
 
-// shiftEssence sets what setEssence reads, as a write's edits leave it: every chunk offset past
-// an edit's start, and every table atom, mdat, chapter-only mdat and chapter track at or past an
-// edit's end, moves by that edit's length change.
-func shiftEssence(nd, base *doc, moved shifts) {
+// shiftEssence sets what setEssence reads, as a write's edits leave it: every chunk offset moves as
+// rel has it, and every table atom, mdat, chapter-only mdat and chapter track at or past an edit's
+// end by that edit's length change.
+func shiftEssence(nd, base *doc, rel relocation) {
+	moved := rel.moved
 	shiftSoundChunks(nd, base, moved)
 	nd.offTables = make([]offsetTable, 0, len(base.offTables))
 	for _, t := range base.offTables {
 		nt := t
 		nt.offset = t.offset + moved.past(t.offset)
 		nt.entries = slices.Clone(t.entries)
-		for i, e := range nt.entries {
-			// A table whose offset would underflow is refused in offsetPatch before any result
-			// is built, so the shifted value is never negative here.
-			if e <= math.MaxInt64 {
-				nt.entries[i] = uint64(int64(e) + moved.at(int64(e)))
+		if move := rel.of(t); move != nil {
+			for i, e := range nt.entries {
+				nt.entries[i] = move(e)
 			}
 		}
 		nd.offTables = append(nd.offTables, nt)

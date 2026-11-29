@@ -129,6 +129,23 @@ type EssenceRefuser interface {
 	RefuseEssence() error
 }
 
+// LegacyContent is what one legacy container holds beside the values its family entries show.
+type LegacyContent struct {
+	Family           Family
+	Pictures         []Picture
+	Chapters         []Chapter
+	SyncedLyrics     []SyncedLyrics
+	Comments, Lyrics []TextItem
+}
+
+// AppendLegacy appends c to ls when it holds anything.
+func AppendLegacy(ls []LegacyContent, c LegacyContent) []LegacyContent {
+	if len(c.Pictures)+len(c.Chapters)+len(c.SyncedLyrics)+len(c.Comments)+len(c.Lyrics) == 0 {
+		return ls
+	}
+	return append(ls, c)
+}
+
 // Media is the neutral parse result: canonical projection plus native base for rewrites.
 type Media struct {
 	Format       Format
@@ -149,6 +166,8 @@ type Media struct {
 
 	// LegacyOpaqueContent: legacy container holds content projection cannot fold (APE binary, etc.).
 	LegacyOpaqueContent bool
+	// Legacy holds the content of each legacy container that holds any, in file order.
+	Legacy []LegacyContent
 
 	// AudioStart/AudioEnd bound contiguous essence bytes to copy and hash.
 	AudioStart int64
@@ -221,6 +240,7 @@ func (m *Media) Clone() *Media {
 		AudioEnd:     m.AudioEnd,
 
 		LegacyOpaqueContent: m.LegacyOpaqueContent,
+		Legacy:              cloneLegacy(m.Legacy),
 	}
 	if m.AudioRanges != nil {
 		c.AudioRanges = make([][2]int64, len(m.AudioRanges))
@@ -230,6 +250,25 @@ func (m *Media) Clone() *Media {
 		c.Native = m.Native.Clone()
 	}
 	return c
+}
+
+// cloneLegacy deep-copies ls as [Media.Clone] does, picture data shared.
+func cloneLegacy(ls []LegacyContent) []LegacyContent {
+	if ls == nil {
+		return nil
+	}
+	out := make([]LegacyContent, len(ls))
+	for i, l := range ls {
+		out[i] = LegacyContent{
+			Family:       l.Family,
+			Pictures:     ClonePictures(l.Pictures),
+			Chapters:     CloneChapters(l.Chapters),
+			SyncedLyrics: CloneSyncedLyrics(l.SyncedLyrics),
+			Comments:     slices.Clone(l.Comments),
+			Lyrics:       slices.Clone(l.Lyrics),
+		}
+	}
+	return out
 }
 
 func cloneFamilies(fs []FamilyValue) []FamilyValue {

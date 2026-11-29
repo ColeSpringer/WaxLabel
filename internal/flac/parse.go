@@ -25,14 +25,13 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 	limit := opts.Limits.MaxAllocBytes
 
 	d := &doc{}
-	var warnings []core.Warning
 
 	// Stray leading ID3v2, preserved.
-	var err error
-	d.leadingID3, d.flacStart, warnings, err = id3.ReadFrontStray(src, size, limit, Codec{}, "FLAC")
+	stray, flacStart, warnings, err := id3.ReadFrontStray(src, size, limit, opts.Limits.MaxElements, Codec{}, "FLAC", opts.Leading)
 	if err != nil {
 		return nil, err
 	}
+	d.leadingID3, d.flacStart = stray.Raw, flacStart
 
 	c := bits.NewCursorAt(src, d.flacStart, size-d.flacStart, limit)
 	magic := c.Bytes(4)
@@ -126,15 +125,16 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 	}
 
 	// Legacy tags into family entries (not canonical), the tail's then the leading ID3v2's; conflicts
-	// flagged. Opaque when either holds content the entries cannot carry, or bytes follow the leading
-	// tag, that a strip cannot prove redundant.
+	// flagged. Their content goes in file order. Opaque when either holds content the entries cannot
+	// carry, or bytes follow the leading tag, that a strip cannot prove redundant.
 	media.Tags, media.Families = projectComments(d.comments)
 	tailWarnings, audioLen := d.layout.Project(media, d.audioStart, "after the FLAC stream")
-	leading, leadingOpaque, unread := id3.LegacyV2Families(media.Tags, d.leadingID3, maxElements)
-	d.leadingUnread = unread
-	media.Families = append(media.Families, leading...)
-	media.LegacyOpaqueContent = media.LegacyOpaqueContent || leadingOpaque || d.flacStart > int64(len(d.leadingID3))
-	warnings = slices.Concat(warnings, tailWarnings, walkWarnings, vcWarnings)
+	lead := id3.LegacyV2Families(media.Tags, stray, maxElements)
+	d.leadingUnread = lead.Unread
+	media.Families = append(media.Families, lead.Families...)
+	media.Legacy = slices.Concat(lead.Content, media.Legacy)
+	media.LegacyOpaqueContent = media.LegacyOpaqueContent || lead.Opaque || d.flacStart > int64(len(d.leadingID3))
+	warnings = slices.Concat(warnings, lead.Warnings, tailWarnings, walkWarnings, vcWarnings)
 	owned := vorbis.ProjectOwned(d.comments)
 	media.Chapters, media.SyncedLyrics = owned.Chapters, owned.SyncedLyrics
 	media.Substituted = core.NewSubstitutedText(vorbis.SubstitutedValues(d.comments), owned.SubstitutedTitles, owned.SubstitutedLyrics)
@@ -210,7 +210,7 @@ func extractCommentPictures(comments []comment, limit int64) (kept []comment, pi
 		// Shared with Ogg so decode and invalid-base64 wording stay aligned.
 		pic, err := vorbis.DecodePictureComment(cm.Value, limit)
 		if err != nil {
-			ws = core.Warn(ws, core.WarnInvalidPicture, err.Error())
+			ws = core.WarnNamed(ws, core.WarnInvalidPicture, err.Error(), []string{cm.Name})
 			kept = append(kept, cm)
 			continue
 		}

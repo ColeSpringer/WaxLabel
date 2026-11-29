@@ -605,44 +605,25 @@ func frameKeys(f Frame) []tag.Key {
 		return []tag.Key{k}
 	case "UFID":
 		owner, _, ok := decodeUFID(f.Body)
-		if !ok || owner != musicBrainzOwner {
+		if !ok {
 			return nil
 		}
-		return []tag.Key{tag.MBRecordingID}
+		if k, ok := mapping.ID3UFIDKey(owner); ok {
+			return []tag.Key{k}
+		}
+		return nil
 	case "COMM", "USLT":
 		if _, _, _, ok := textFrameItems(f); !ok {
 			return nil
 		}
-		if f.ID == "USLT" {
-			return []tag.Key{tag.Lyrics}
-		}
-		return []tag.Key{tag.Comment}
-	case "TCON":
-		return []tag.Key{tag.Genre}
-	case "TRCK":
-		return []tag.Key{tag.TrackNumber, tag.TrackTotal}
-	case "TPOS":
-		return []tag.Key{tag.DiscNumber, tag.DiscTotal}
-	case "MVIN":
-		return []tag.Key{tag.Movement, tag.MovementTotal}
-	case "MVNM":
-		return []tag.Key{tag.MovementName}
 	case "TIPL", "IPLS":
-		return mapping.ID3InvolvedKeys()
-	case "TYER", "TDAT", "TIME", "TDRC":
-		return []tag.Key{tag.RecordingDate}
-	case "TDRL":
-		return []tag.Key{tag.ReleaseDate}
-	case "TDOR", "TORY":
-		return []tag.Key{tag.OriginalDate}
+		return slices.Clone(mapping.ID3InvolvedKeys())
 	}
-	if strings.HasPrefix(f.ID, "T") {
-		if k, ok := mapping.ID3FrameKey(f.ID); ok {
-			return []tag.Key{k}
-		}
-		if k, err := tag.ParseKey(strings.TrimSpace(f.ID)); err == nil {
-			return []tag.Key{k}
-		}
+	if keys, ok := mapping.ID3RuleFrameKeys(f.ID); ok {
+		return slices.Clone(keys)
+	}
+	if k, ok := plainTextKey(f.ID); ok {
+		return []tag.Key{k}
 	}
 	return nil
 }
@@ -658,12 +639,8 @@ func FrameIDKey(id string) (key tag.Key, frame bool) {
 	switch id {
 	case "TEXT", "TIME", "USER", "LINK", "SEEK", "SIGN":
 		return "", false
-	case "COMM":
-		return tag.Comment, true
-	case "USLT":
-		return tag.Lyrics, true
-	case "TRCK", "TPOS", "MVIN":
-		return frameKeys(Frame{ID: id})[0], true
+	case "COMM", "USLT", "TRCK", "TPOS", "MVIN":
+		return ruleKeys(id)[0], true
 	}
 	if keys := frameKeys(Frame{ID: id}); len(keys) == 1 && string(keys[0]) != id {
 		return keys[0], true
@@ -1637,8 +1614,9 @@ func AppendMalformedTailDropped(ws []core.Warning, srcTag *Tag, written bool) []
 	if !written {
 		fate = "are removed with the tag"
 	}
-	return core.Warn(ws, core.WarnMalformedTagEntryDropped,
-		fmt.Sprintf("the %d byte(s) from %s to the end of the tag could not be read and %s", n, srcTag.tailStop(), fate))
+	stop, ids := srcTag.tailStop()
+	return core.WarnNamed(ws, core.WarnMalformedTagEntryDropped,
+		fmt.Sprintf("the %d byte(s) from %s to the end of the tag could not be read and %s", n, stop, fate), ids)
 }
 
 // AppendRebuildWarnings appends warnings for losses found while rebuilding ID3 frames,

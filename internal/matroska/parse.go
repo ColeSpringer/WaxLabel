@@ -370,7 +370,8 @@ func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, l
 		return nil
 	}
 	t.Codec = codecName(codecID)
-	// The digest salt is SamplingFrequency, so copy it before the output rate replaces it.
+	// The digest salt is what the Audio element states, so copy it before the output rate or a
+	// FLAC STREAMINFO replaces it.
 	if len(d.tracks) == 0 {
 		d.codecID = codecID
 		d.sampleRate = t.SampleRate
@@ -382,7 +383,7 @@ func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, l
 	if outputRate > 0 {
 		t.SampleRate = outputRate
 	}
-	if codecID == "A_FLAC" && (t.SampleRate == 0 || t.Channels == 0 || t.BitsPerSample == 0) {
+	if codecID == "A_FLAC" {
 		b, err := readBytesPrefix(src, private, flacPrivateLen, limit)
 		if err := bits.Fatal(err); err != nil {
 			return err
@@ -397,9 +398,6 @@ func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, l
 		t.Channels = 1
 	}
 	if strings.HasPrefix(codecID, "A_AAC") {
-		// Read CodecPrivate only for AAC and only the prefix the decoder consumes: Vorbis
-		// and FLAC private data hold whole setup headers, and an AAC one that declares
-		// megabytes must not be allocated to read 24 bytes.
 		b, err := readBytesPrefix(src, private, maxAudioSpecificConfig, limit)
 		if err := bits.Fatal(err); err != nil {
 			return err
@@ -414,25 +412,31 @@ func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, l
 // and the STREAMINFO block that comes first.
 const flacPrivateLen = 4 + 4 + vorbis.StreamInfoLen
 
-// applyFLACCodecPrivate fills what the Audio element left out of a FLAC track's geometry from the
-// STREAMINFO its CodecPrivate starts with.
+// applyFLACCodecPrivate takes a FLAC track's geometry from the STREAMINFO its CodecPrivate holds,
+// over what the Audio element states: a decoder plays the stream's own, not the muxer's copy. The
+// STREAMINFO stands alone in 34 bytes, or follows four bytes and a block header naming it, the four
+// unchecked for the "fLaC" marker as ffmpeg's demuxer leaves them; 34 bytes that open with the
+// marker are the second form cut short.
 func applyFLACCodecPrivate(t *core.AudioTrack, private []byte) {
-	if len(private) < flacPrivateLen || string(private[:4]) != "fLaC" || private[4]&0x7F != vorbis.BlockStreamInfo {
+	var body []byte
+	switch {
+	case len(private) == vorbis.StreamInfoLen && string(private[:4]) != "fLaC":
+		body = private
+	case len(private) >= flacPrivateLen && private[4]&0x7F == vorbis.BlockStreamInfo:
+		body = private[8:flacPrivateLen]
+	default:
 		return
 	}
-	si, err := vorbis.ParseStreamInfo(private[8:flacPrivateLen])
+	si, err := vorbis.ParseStreamInfo(body)
 	if err != nil {
 		return
 	}
-	if t.SampleRate == 0 {
-		t.SampleRate = si.SampleRate
-	}
-	if t.Channels == 0 {
-		t.Channels = si.Channels
-	}
-	if t.BitsPerSample == 0 {
-		t.BitsPerSample = si.BitsPerSample
-	}
+	t.SampleRate = si.SampleRate
+	t.Channels = si.Channels
+	t.BitsPerSample = si.BitsPerSample
+	t.MinBlockSize = si.MinBlockSize
+	t.MaxBlockSize = si.MaxBlockSize
+	t.MD5 = si.MD5
 }
 
 // applyAACCodecPrivate names an AAC track's profile and, when the container did not
@@ -1020,6 +1024,9 @@ func tagLanguage(lang string) string {
 	return core.LowerASCII(core.SanitizeUTF8(lang))
 }
 
+// infoTitleKey is the key the Info.Title reads as.
+var infoTitleKey, _ = mapping.MatroskaInfoKey("Title")
+
 // project fills m's tags and its comment and lyrics items, and returns the tags with the
 // scope-aware family view, from the parsed groups and the segment title. Only top-level
 // SimpleTags of file-level groups project to the canonical set; nested sub-tags and unmapped
@@ -1030,7 +1037,7 @@ func project(d *doc, m *core.Media) (tag.TagSet, []core.FamilyValue) {
 	var contribs []scopedContribution
 	invalid := false
 	if d.hasSegTitle {
-		contribs = append(contribs, scopedContribution{key: tag.Title, value: core.SanitizeUTF8(d.segTitle), scope: core.ScopeAlbum})
+		contribs = append(contribs, scopedContribution{key: infoTitleKey, value: core.SanitizeUTF8(d.segTitle), scope: core.ScopeAlbum})
 		invalid = !utf8.ValidString(d.segTitle)
 	}
 	convention := titleConvention(d.groups)
@@ -1061,7 +1068,7 @@ func substitutedValues(d *doc, convention bool) map[tag.Key][]string {
 	}
 	var all []stored
 	if d.hasSegTitle {
-		all = append(all, stored{tag.Title, d.segTitle})
+		all = append(all, stored{infoTitleKey, d.segTitle})
 	}
 	for _, g := range d.groups {
 		for _, st := range g.tags {
@@ -1210,7 +1217,7 @@ func (st simpleTag) cuts() int {
 func cutWarnings(d *doc) []core.Warning {
 	var ws []core.Warning
 	if d.cuts.title {
-		ws = core.WarnBehindNUL(ws, "the Info.Title", tag.Title)
+		ws = core.WarnBehindNUL(ws, "the Info.Title", infoTitleKey)
 	}
 	var tags, files int
 	var keys []tag.Key

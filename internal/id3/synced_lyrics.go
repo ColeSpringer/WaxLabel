@@ -108,12 +108,12 @@ func decodeSYLT(body []byte) (core.SyncedLyrics, []core.Warning, bool) {
 		return core.SyncedLyrics{}, nil, false
 	}
 	if tsFmt != syltFmtMillis {
-		return core.SyncedLyrics{}, []core.Warning{{Code: core.WarnSyncedLyricsTimestampFormat,
-			Message: "a SYLT frame uses a non-millisecond timestamp format, which is not modeled; it was skipped"}}, false
+		return core.SyncedLyrics{}, core.WarnNamed(nil, core.WarnSyncedLyricsTimestampFormat,
+			"a SYLT frame uses a non-millisecond timestamp format, which is not modeled; it was skipped", []string{"SYLT"}), false
 	}
 	if content != syltContentLyrics {
-		return core.SyncedLyrics{}, []core.Warning{{Code: core.WarnSyncedLyricsContentType,
-			Message: "a SYLT frame carries a non-lyric content type, which is not modeled; it was skipped"}}, false
+		return core.SyncedLyrics{}, core.WarnNamed(nil, core.WarnSyncedLyricsContentType,
+			"a SYLT frame carries a non-lyric content type, which is not modeled; it was skipped", []string{"SYLT"}), false
 	}
 	var lines []core.SyncedLine
 	capped := false
@@ -146,8 +146,8 @@ func decodeSYLT(body []byte) (core.SyncedLyrics, []core.Warning, bool) {
 	slices.SortStableFunc(lines, func(a, b core.SyncedLine) int { return cmp.Compare(a.Time, b.Time) })
 	var ws []core.Warning
 	if capped {
-		ws = []core.Warning{{Code: core.WarnSyncedLyricsTruncated,
-			Message: fmt.Sprintf("a SYLT frame carried more than %d synced-lyric lines; the lines past the limit were dropped on read", maxSyltLines)}}
+		ws = core.WarnNamed(nil, core.WarnSyncedLyricsTruncated,
+			fmt.Sprintf("a SYLT frame carried more than %d synced-lyric lines; the lines past the limit were dropped on read", maxSyltLines), []string{"SYLT"})
 	}
 	return core.SyncedLyrics{Language: lang, Description: core.SanitizeUTF8(desc), Lines: lines}, ws, true
 }

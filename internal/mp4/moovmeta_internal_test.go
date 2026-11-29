@@ -2,6 +2,7 @@ package mp4
 
 import (
 	"context"
+	"math"
 	"slices"
 	"testing"
 
@@ -81,7 +82,8 @@ func TestShiftsAtAndPast(t *testing.T) {
 	// Ten bytes go in at 100, and the twenty at 200 become five.
 	moved := newShifts([]edit{{off: 200, oldLen: 20, lit: make([]byte, 5)}, {off: 100, lit: make([]byte, 10)}})
 	for _, c := range []struct{ pos, at, past int64 }{
-		{99, 0, 0}, {100, 0, 10}, {101, 10, 10}, {200, 10, 10}, {201, -5, 10}, {219, -5, 10}, {220, -5, -5}, {1000, -5, -5},
+		{99, 0, 0}, {100, 10, 10}, {101, 10, 10}, {200, 10, 10}, {201, 9, 10}, {219, -9, 10}, {220, -5, -5}, {1000, -5, -5},
+		{math.MaxInt64, -5, -5},
 	} {
 		if at, past := moved.at(c.pos), moved.past(c.pos); at != c.at || past != c.past {
 			t.Errorf("pos %d: at %d past %d, want %d and %d", c.pos, at, past, c.at, c.past)
@@ -107,19 +109,20 @@ func TestMergeRanges(t *testing.T) {
 	}
 }
 
-// A chunk range moves as the writer moves its chunk offset: by the edits that start ahead of it,
-// so bytes put in exactly where it starts leave it.
+// A chunk range moves as the writer moves its chunk offset: by the edits that start ahead of it and
+// bytes put in exactly where it starts, which it goes behind.
 func TestShiftSoundChunksFollowsTheChunkOffsets(t *testing.T) {
 	base := &doc{sampleExtent: true, soundChunks: [][2]int64{{100, 200}, {300, 350}}}
 	edits := []edit{{off: 100, lit: make([]byte, 10)}, {off: 250, oldLen: 20, lit: make([]byte, 5)}}
 	nd := &doc{}
-	shiftSoundChunks(nd, base, newShifts(edits))
-	if want := [][2]int64{{100, 200}, {295, 345}}; !nd.sampleExtent || !slices.Equal(nd.soundChunks, want) {
+	moved := newShifts(edits)
+	shiftSoundChunks(nd, base, moved)
+	if want := [][2]int64{{110, 210}, {295, 345}}; !nd.sampleExtent || !slices.Equal(nd.soundChunks, want) {
 		t.Errorf("shifted to %v (sampleExtent %v), want %v", nd.soundChunks, nd.sampleExtent, want)
 	}
-	for _, e := range []uint64{100, 300} {
-		if got, _ := shiftOffset(e, 100, 10); (e == 100) != (got == 100) {
-			t.Errorf("the writer moves the chunk offset %d to %d", e, got)
+	for i, r := range base.soundChunks {
+		if got := shiftBy(moved)(uint64(r[0])); int64(got) != nd.soundChunks[i][0] {
+			t.Errorf("the writer moves the chunk offset %d to %d", r[0], got)
 		}
 	}
 }

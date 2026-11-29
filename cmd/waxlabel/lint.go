@@ -318,10 +318,11 @@ type jsonLint struct {
 }
 
 type jsonFinding struct {
-	Severity string `json:"severity"`
-	Code     string `json:"code"`
-	Message  string `json:"message"`
-	Key      string `json:"key,omitempty"`
+	Severity    string   `json:"severity"`
+	Code        string   `json:"code"`
+	Message     string   `json:"message"`
+	Key         string   `json:"key,omitempty"`
+	NativeNames []string `json:"nativeNames,omitempty"`
 	// Fixable: lint --fix handles this finding.
 	Fixable bool `json:"fixable"`
 }
@@ -364,25 +365,17 @@ func toJSONLintFix(o fixOutcome) jsonLintFix {
 	return j
 }
 
-// toJSONWarnings: never nil; serializes as [].
-func toJSONWarnings(ws []wl.Warning) []jsonWarning {
-	out := make([]jsonWarning, 0, len(ws))
-	for _, w := range ws {
-		out = append(out, jsonWarning{Code: w.Code.String(), Message: w.Message})
-	}
-	return out
-}
-
 // toJSONFindings: shared by lint and lint --fix.
 func toJSONFindings(findings []wl.Finding) []jsonFinding {
 	out := make([]jsonFinding, 0, len(findings))
 	for _, f := range findings {
 		out = append(out, jsonFinding{
-			Severity: f.Severity.String(),
-			Code:     f.Code,
-			Message:  f.Message,
-			Key:      string(f.Key),
-			Fixable:  f.Fixable,
+			Severity:    f.Severity.String(),
+			Code:        f.Code,
+			Message:     f.Message,
+			Key:         string(f.Key),
+			NativeNames: jsonTexts(f.NativeNames.Names()),
+			Fixable:     f.Fixable,
 		})
 	}
 	return out

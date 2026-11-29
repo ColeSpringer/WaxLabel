@@ -16,6 +16,13 @@ var writePreferred = map[tag.Key]string{
 	tag.RecordingDate: "DATE",
 }
 
+// The comment names internal/vorbis keeps, in any ASCII case, for the synced lyrics and a picture,
+// which read as no key. Its chapters' CHAPTERnnn and CHAPTERnnnNAME are a pattern no row lists.
+const (
+	VorbisSyncedLyricsName = "SYNCEDLYRICS"
+	VorbisPictureName      = "METADATA_BLOCK_PICTURE"
+)
+
 // CanonicalVorbis maps a native Vorbis field name to its canonical key: ASCII letters uppercased
 // and aliases folded, an unknown name otherwise as spelled. A name with a byte outside ASCII or
 // whitespace at an edge is no key's spelling and maps to "", which is no valid key: trimming it,

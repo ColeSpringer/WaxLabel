@@ -19,12 +19,13 @@ func newDumpCmd() *cobra.Command {
 			"  waxlabel dump --native --json album/*.flac",
 		Long: "Parse each file and print its canonical tags, audio properties, embedded\n" +
 			"pictures, and any parse warnings. With --native, also show the native\n" +
-			"metadata blocks and the per-family view that records which container\n" +
-			"supplied each value. dump reports the warnings noticed at parse; lint adds\n" +
-			"the computed checks (malformed dates and numbers, single-valued cardinality,\n" +
-			"custom keys, duplicate pictures), so run lint for the full issue set. With\n" +
-			"--recursive, directory arguments are walked for audio files. A single \"-\"\n" +
-			"reads from standard input.",
+			"metadata blocks, the per-family view that records which container\n" +
+			"supplied each value, and the pictures, chapters, synced lyrics, comments\n" +
+			"and lyrics each legacy container holds. dump reports the warnings noticed\n" +
+			"at parse; lint adds the computed checks (malformed dates and numbers,\n" +
+			"single-valued cardinality, custom keys, duplicate pictures), so run lint\n" +
+			"for the full issue set. With --recursive, directory arguments are walked\n" +
+			"for audio files. A single \"-\" reads from standard input.",
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			realOf, cleanup, stdinErr, err := readInputs(cmd.Context(), cmd.InOrStdin(), maxSizeFlag(cmd), args)
@@ -50,7 +51,7 @@ func newDumpCmd() *cobra.Command {
 			)
 		},
 	}
-	cmd.Flags().BoolVar(&native, "native", false, "include native blocks and the per-family view")
+	cmd.Flags().BoolVar(&native, "native", false, "include native blocks, the per-family view and legacy content")
 	cmd.Flags().BoolVar(&recursive, "recursive", false, "recurse into directory arguments, dumping every audio file found (selected by file extension)")
 	return markListCommand(cmd)
 }
@@ -76,6 +77,19 @@ type jsonDocument struct {
 	LegacyOnly []string     `json:"legacyOnly,omitempty"`
 	Native     []jsonNative `json:"native,omitempty"`
 	Sources    []jsonSource `json:"sources,omitempty"`
+	// LegacyContent lists what each legacy container holding any holds beside its values
+	// (Document.LegacyContent), with --native. Omitted when empty.
+	LegacyContent []jsonLegacyContent `json:"legacyContent,omitempty"`
+}
+
+// jsonLegacyContent is one legacy container's content, each kind in the shape the file's own takes.
+type jsonLegacyContent struct {
+	Family       string             `json:"family"`
+	Pictures     []jsonPicture      `json:"pictures"`
+	Chapters     []jsonChapter      `json:"chapters"`
+	SyncedLyrics []jsonSyncedLyrics `json:"syncedLyrics"`
+	Comments     []jsonTextItem     `json:"comments"`
+	Lyrics       []jsonTextItem     `json:"lyrics"`
 }
 
 type jsonProperties struct {
@@ -195,51 +209,18 @@ func toJSONDocument(path string, doc *wl.Document, native bool) jsonDocument {
 			PaddingBytes:  doc.Padding(),
 			OutputGainDb:  wl.OutputGainDecibels(t.OutputGain),
 		},
-		// Init every collection non-nil so empty files emit []. jq '.[].tags[]' never breaks. native/sources stay omitempty (--native).
+		// Init every collection non-nil so empty files emit []. jq '.[].tags[]' never breaks. native/sources/legacyContent stay omitempty (--native).
 		Tags:         []jsonTag{},
-		Pictures:     []jsonPicture{},
-		Chapters:     []jsonChapter{},
-		SyncedLyrics: []jsonSyncedLyrics{},
+		Pictures:     toJSONPictures(doc.Pictures()),
+		Chapters:     toJSONChapters(doc.Chapters()),
+		SyncedLyrics: toJSONSyncedLyrics(doc.SyncedLyrics()),
 		Comments:     jsonTextItems(doc.Comments()),
 		Lyrics:       jsonTextItems(doc.Lyrics()),
-		Warnings:     []jsonWarning{},
+		Warnings:     toJSONWarnings(doc.Warnings()),
 	}
 	notes := tagNotesOf(doc)
 	for k, vals := range doc.Tags().All() {
 		jd.Tags = append(jd.Tags, jsonTag{Key: string(k), Values: vals, Cardinality: cardinalityState(k, vals, notes.lyrics)})
-	}
-	for _, p := range doc.Pictures() {
-		jd.Pictures = append(jd.Pictures, jsonPicture{
-			Type:        p.Type.String(),
-			MIME:        p.MIME,
-			Width:       p.Width,
-			Height:      p.Height,
-			Depth:       p.Depth,
-			Colors:      p.Colors,
-			Bytes:       len(p.Data),
-			Description: p.Description,
-		})
-	}
-	for _, c := range doc.Chapters() {
-		jd.Chapters = append(jd.Chapters, jsonChapter{
-			StartMs:      roundMs(c.Start),
-			EndMs:        roundMs(c.End),
-			Title:        c.Title,
-			Language:     c.Language,
-			LanguageIETF: c.LanguageIETF,
-			Hidden:       c.Hidden,
-			Disabled:     c.Disabled,
-		})
-	}
-	for _, sl := range doc.SyncedLyrics() {
-		js := jsonSyncedLyrics{Language: sl.Language, Description: sl.Description, Lines: []jsonSyncedLine{}}
-		for _, ln := range sl.Lines {
-			js.Lines = append(js.Lines, jsonSyncedLine{TimeMs: roundMs(ln.Time), Text: ln.Text})
-		}
-		jd.SyncedLyrics = append(jd.SyncedLyrics, js)
-	}
-	for _, x := range doc.Warnings() {
-		jd.Warnings = append(jd.Warnings, jsonWarning{Code: x.Code.String(), Message: x.Message})
 	}
 	for _, k := range doc.LegacyOnlyKeys() {
 		jd.LegacyOnly = append(jd.LegacyOnly, string(k))
@@ -260,6 +241,69 @@ func toJSONDocument(path string, doc *wl.Document, native bool) jsonDocument {
 				Targeted: f.Targeted,
 			})
 		}
+		for _, l := range doc.LegacyContent() {
+			jd.LegacyContent = append(jd.LegacyContent, jsonLegacyContent{
+				Family:       l.Family.String(),
+				Pictures:     toJSONPictures(l.Pictures),
+				Chapters:     toJSONChapters(l.Chapters),
+				SyncedLyrics: toJSONSyncedLyrics(l.SyncedLyrics),
+				Comments:     jsonTextItems(l.Comments),
+				Lyrics:       jsonTextItems(l.Lyrics),
+			})
+		}
 	}
 	return jd
+}
+
+// toJSONPicture is p in JSON, its bytes counted.
+func toJSONPicture(p wl.Picture) jsonPicture {
+	return jsonPicture{
+		Type:        p.Type.String(),
+		MIME:        p.MIME,
+		Width:       p.Width,
+		Height:      p.Height,
+		Depth:       p.Depth,
+		Colors:      p.Colors,
+		Bytes:       len(p.Data),
+		Description: p.Description,
+	}
+}
+
+// toJSONPictures converts pictures to JSON; never nil, so none marshals as [].
+func toJSONPictures(pics []wl.Picture) []jsonPicture {
+	out := make([]jsonPicture, len(pics))
+	for i, p := range pics {
+		out[i] = toJSONPicture(p)
+	}
+	return out
+}
+
+// toJSONChapters converts chapters to JSON; never nil.
+func toJSONChapters(chs []wl.Chapter) []jsonChapter {
+	out := make([]jsonChapter, len(chs))
+	for i, c := range chs {
+		out[i] = jsonChapter{
+			StartMs:      roundMs(c.Start),
+			EndMs:        roundMs(c.End),
+			Title:        c.Title,
+			Language:     c.Language,
+			LanguageIETF: c.LanguageIETF,
+			Hidden:       c.Hidden,
+			Disabled:     c.Disabled,
+		}
+	}
+	return out
+}
+
+// toJSONSyncedLyrics converts synced lyric sets to JSON; never nil, nor any set's lines.
+func toJSONSyncedLyrics(sets []wl.SyncedLyrics) []jsonSyncedLyrics {
+	out := make([]jsonSyncedLyrics, len(sets))
+	for i, sl := range sets {
+		lines := make([]jsonSyncedLine, len(sl.Lines))
+		for j, ln := range sl.Lines {
+			lines[j] = jsonSyncedLine{TimeMs: roundMs(ln.Time), Text: ln.Text}
+		}
+		out[i] = jsonSyncedLyrics{Language: sl.Language, Description: sl.Description, Lines: lines}
+	}
+	return out
 }

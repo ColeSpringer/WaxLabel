@@ -2,6 +2,7 @@ package id3
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"slices"
 	"strings"
@@ -19,8 +20,9 @@ const maxFrameSize = 1<<28 - 1
 
 // CheckSize rejects a frame list that cannot be encoded: more than maxElements frames, or
 // a frame region overflowing the sync-safe size fields. The element cap is checked first
-// so a write never mints a tag the read path would refuse to re-parse. An over-large
-// embedded picture reports ErrPictureTooLarge; anything else is ErrSizeTooLarge.
+// so a write never mints a tag the read path would refuse to re-parse. These are a write's
+// limits, so the refusal is ErrContentTooLarge, or ErrPictureTooLarge where an embedded
+// picture alone is past the limit; ErrSizeTooLarge is a parse's, for a size a file declares.
 //
 // The cap test is a strict len(frames) > maxElements, not bits.CheckElementCap: the
 // reader calls CheckElementCap with the pre-append count, so it accepts exactly
@@ -29,19 +31,23 @@ const maxFrameSize = 1<<28 - 1
 func CheckSize(writeVersion byte, frames []Frame, maxElements int) error {
 	if maxElements > 0 && len(frames) > maxElements {
 		return fmt.Errorf("%w: ID3v2 tag has %d frames, exceeding the %d-frame limit",
-			waxerr.ErrSizeTooLarge, len(frames), maxElements)
+			waxerr.ErrContentTooLarge, len(frames), maxElements)
 	}
 	var total int64 // int64 so a sum of large frames cannot wrap on 32-bit
+	class := waxerr.ErrContentTooLarge
 	for _, f := range frames {
 		fl := f.renderedLen()
 		if writeVersion == 4 && fl > maxFrameSize {
 			return sizeErr(f, fl)
 		}
 		total += 10 + int64(fl)
+		if f.ID == "APIC" && 10+int64(fl) > maxFrameSize {
+			class = waxerr.ErrPictureTooLarge // no tag holds this picture, even alone
+		}
 	}
 	if total > maxFrameSize {
 		got, max := bits.SizeOverLimit(total, maxFrameSize)
-		return fmt.Errorf("%w: ID3v2 tag is %s, over the 28-bit size field limit of %s", waxerr.ErrSizeTooLarge, got, max)
+		return fmt.Errorf("%w: ID3v2 tag is %s, over the 28-bit size field limit of %s", class, got, max)
 	}
 	return nil
 }
@@ -51,7 +57,7 @@ func sizeErr(f Frame, n int) error {
 	if f.ID == "APIC" {
 		return fmt.Errorf("%w: APIC frame is %s, max %s", waxerr.ErrPictureTooLarge, got, max)
 	}
-	return fmt.Errorf("%w: %s frame is %s, max %s", waxerr.ErrSizeTooLarge, f.ID, got, max)
+	return fmt.Errorf("%w: %s frame is %s, max %s", waxerr.ErrContentTooLarge, f.ID, got, max)
 }
 
 // Frame is one ID3v2 frame. ID is always the 4-character v2.3/v2.4 identifier (a v2.2
@@ -114,26 +120,60 @@ const (
 	tailDirtyPad                   // what follows a zero ID byte is not all zeros
 )
 
+// frameSizes is how the frame sizes of an ID3v2.4 tag are read.
+type frameSizes uint8
+
+const (
+	sizesSyncSafe frameSizes = iota // sync-safe, as the specification says and Render emits
+	// sizesPlain reads them as plain 32-bit integers ([v24FrameSizesArePlain]), but a frame whose
+	// own size is sync-safe (two writers edited the tag) by the size that lands on the next frame.
+	sizesPlain
+	sizesPlainOnly // plain, every one: the reading [ContentEnd] ended the tag by
+)
+
+// frameHeaderLen is the length of a frame header of major, and of the ID that opens it.
+func frameHeaderLen(major byte) (hdr, idLen int) {
+	if major == 2 {
+		return 6, 3
+	}
+	return 10, 4
+}
+
+// frameHead reads the frame header h, of major's geometry: its ID, the size it declares (plain
+// says how a v2.4 size is read) and its flags. ok is false for an ID with a byte outside
+// printable ASCII, whose size is not read: junk IDs carry junk sizes. [parseFrames] and
+// [ContentEnd] both step by it, so they walk the same frames.
+func frameHead(h []byte, major byte, plain bool) (id string, size int64, flags [2]byte, ok bool) {
+	hdr, idLen := frameHeaderLen(major)
+	if id = string(h[:idLen]); !printableFrameID(id) {
+		return id, 0, flags, false
+	}
+	switch major {
+	case 2:
+		return id, int64(h[3])<<16 | int64(h[4])<<8 | int64(h[5]), flags, true
+	case 3:
+		size = int64(binary.BigEndian.Uint32(h[4:8]))
+	default:
+		size = frameSize(h[:hdr], plain)
+	}
+	return id, size, [2]byte{h[8], h[9]}, true
+}
+
 // parseFrames walks the frame region, decoding each frame and stopping at padding (a zero
 // ID byte), an ID with a byte outside printable ASCII, a frame that overruns the region, or a
 // header the region ends inside. Padding is zeros to the end of the region: non-zero bytes
 // after a zero ID byte (stale frames, junk, or the rest of a frame whose size was misread) are
 // unreadable, not free. A printable ID that is not A-Z and 0-9 is read by its size and kept
-// opaque: junk IDs carry junk sizes, so only a printable one is trusted that far.
+// opaque.
 // major selects the header geometry; tagUnsync (v2.4) forces per-frame de-unsynchronisation
-// even when a frame does not set its own flag, and plainSizes (v2.4) reads frame sizes as
-// plain 32-bit integers ([v24FrameSizesArePlain]). rest is the byte count after the last
-// frame read: free padding when the walk stopped on a zero ID, the unread remainder
-// otherwise. malformed names the frame header the walk stopped at, and is empty when it
-// stopped cleanly; it tells ParseTag whether rest is padding or unreadable, and cause says
-// why it stopped.
-func parseFrames(body []byte, major byte, tagUnsync, plainSizes bool, maxElements int) (frames []Frame, rest int, malformed string, cause tailCause, err error) {
+// even when a frame does not set its own flag, and sizes says how v2.4 frame sizes are read.
+// rest is the byte count after the last frame read: free padding when the walk stopped on a
+// zero ID, the unread remainder otherwise. malformed names the frame header the walk stopped
+// at, and is empty when it stopped cleanly; it tells ParseTag whether rest is padding or
+// unreadable, and cause says why it stopped.
+func parseFrames(body []byte, major byte, tagUnsync bool, sizes frameSizes, maxElements int) (frames []Frame, rest int, malformed string, cause tailCause, err error) {
 	pos := 0
-	hdr := 10
-	idLen := 4
-	if major == 2 {
-		hdr, idLen = 6, 3
-	}
+	hdr, idLen := frameHeaderLen(major)
 	for pos+hdr <= len(body) {
 		if body[pos] == 0 {
 			break // padding, unless bytes after it are not zeros (checked below)
@@ -144,33 +184,19 @@ func parseFrames(body []byte, major byte, tagUnsync, plainSizes bool, maxElement
 		if err := bits.CheckElementCap(len(frames), maxElements, "ID3 frames"); err != nil {
 			return nil, 0, "", 0, err
 		}
-		id := string(body[pos : pos+idLen])
-		if !printableFrameID(id) {
+		id, size, flags, ok := frameHead(body[pos:pos+hdr], major, sizes != sizesSyncSafe)
+		if !ok {
 			return frames, len(body) - pos, id, tailBadID, nil
 		}
-		var size int64
-		var flags [2]byte
-		switch major {
-		case 2:
-			size = int64(body[pos+3])<<16 | int64(body[pos+4])<<8 | int64(body[pos+5])
-		case 3:
-			size = int64(body[pos+4])<<24 | int64(body[pos+5])<<16 | int64(body[pos+6])<<8 | int64(body[pos+7])
-			flags = [2]byte{body[pos+8], body[pos+9]}
-		default: // 4: sync-safe, as the spec says and Render emits, unless the tag's are plain
-			size = frameSize(body[pos:pos+10], plainSizes)
-			if plainSizes {
-				// A frame of a plain-size tag whose own size is sync-safe (two writers edited the
-				// tag) is read by the size that lands on the next frame.
-				if alt := syncSafe(body[pos+4 : pos+8]); alt != size && !landsOnHeader(body, pos+hdr, size) && landsOnHeader(body, pos+hdr, alt) {
-					size = alt
-				}
+		if major == 4 && sizes == sizesPlain {
+			if alt := syncSafe(body[pos+4 : pos+8]); alt != size && !landsOnHeader(body, pos+hdr, size) && landsOnHeader(body, pos+hdr, alt) {
+				size = alt
 			}
-			flags = [2]byte{body[pos+8], body[pos+9]}
 		}
 		start := pos + hdr
 		// Compare in int64: a v2.3 plain 32-bit size can be up to 0xFFFFFFFF, which
 		// on a 32-bit platform would wrap to a negative int and slip past the guard.
-		if size < 0 || int64(start)+size > int64(len(body)) {
+		if int64(start)+size > int64(len(body)) {
 			// The frame declares more bytes than the tag holds. Stop and name it: what
 			// follows is unreadable, not padding. Report the id the rest of the output uses,
 			// so a v2.2 tag does not warn about a "TAL" frame that dump lists as TALB.
@@ -207,6 +233,232 @@ func landsOnHeader(body []byte, start int, size int64) bool {
 	}
 	h, rest := body[next:next+10], n-next-10
 	return frameSize(h, false) <= rest || frameSize(h, true) <= rest
+}
+
+// contentWindow is how many bytes [ContentEnd] reads at a time.
+const contentWindow = 64 << 10
+
+// ContentEnd reads what the ID3v2 tag at off in src holds, for a tag whose declared size may be
+// wrong: past the extended header where one is flagged, the frames, the zero padding behind them
+// and the footer of a v2.4 tag that flags one, each reading of their sizes ending where they do
+// ([core.ContentReading]). The frames are stepped header to header through a sliding window, so
+// no body is read and a cover of any size is passed. No frame is taken past bound. The walk stops
+// at the header of another tag and where a codec that skips leading ID3 sniffs its stream, "MPCK"
+// and the like being valid frame IDs.
+//
+// A v2.4 tag is walked with its frame sizes read sync-safe and, where one reads differently so,
+// plain: two readings. [v24FrameSizesArePlain] and [landsOnHeader] cannot choose between them, as
+// both judge by the end of the region. The likelier comes first: one whose walk ends at the bound
+// or where a stream or another tag begins beats one that ends on bytes no frame's, then one that
+// steps over more frames of a known ID, then the sync-safe one. [parseClipped] reads the tag as
+// the reading taken walked it.
+//
+// No reading is returned for a major version outside 2 to 4, the v2.2 compression flag or
+// whole-tag unsynchronisation, as such frames cannot be stepped over unread, nor for src holding
+// no tag at off.
+//
+// More than limits.MaxElements frames are refused as [parseFrames] refuses them, and a window
+// over limits.MaxAllocBytes as [bits.CheckAlloc] does.
+func ContentEnd(src core.ReaderAtSized, off, bound int64, limits bits.Limits) ([]core.ContentReading, error) {
+	w := &headWindow{src: src, bound: min(bound, src.Size()), limit: limits.MaxAllocBytes}
+	h, err := w.at(off)
+	if err != nil {
+		return nil, err
+	}
+	total, ok := TagSize(h)
+	if !ok {
+		return nil, nil
+	}
+	major, flags := h[3], h[5]
+	if w.frames = w.bound; flags&hdrFooter != 0 {
+		w.frames = min(w.frames, off+total-10) // where [ParseTag] ends the frames of such a tag
+	}
+	if major < 2 || major > 4 || major == 2 && flags&hdrCompression != 0 || major != 4 && flags&hdrUnsync != 0 {
+		return nil, nil
+	}
+	start := off + 10
+	if major != 2 && flags&hdrExtHeader != 0 {
+		ext, err := w.at(start)
+		if err != nil {
+			return nil, err
+		}
+		start += extHeaderLen(ext, major, w.frames-start)
+	}
+	for _, c := range core.Codecs() {
+		if c.SkipsLeadingID3() {
+			w.skippers = append(w.skippers, c)
+		}
+	}
+	footer := major == 4 && flags&hdrFooter != 0
+	safe, err := w.walk(start, major, false, footer, limits.MaxElements)
+	if err != nil {
+		return nil, err
+	}
+	readings := []core.ContentReading{{End: safe.end, Last: safe.last}}
+	if !safe.differs {
+		return readings, nil
+	}
+	plain, err := w.walk(start, major, true, footer, limits.MaxElements)
+	if err != nil {
+		return nil, err
+	}
+	alt := core.ContentReading{End: plain.end, Last: plain.last, Alt: true}
+	if plain.landed && !safe.landed || plain.landed == safe.landed && plain.known > safe.known {
+		return []core.ContentReading{alt, readings[0]}, nil
+	}
+	readings[0].Tied = plain.landed == safe.landed && plain.known == safe.known
+	return append(readings, alt), nil
+}
+
+// headWindow is the sliding window [ContentEnd] steps frame headers through.
+type headWindow struct {
+	src      core.ReaderAtSized
+	bound    int64 // where the tag ends at the latest
+	frames   int64 // no frame runs past it
+	limit    int64
+	skippers []core.Codec // the codecs that skip leading ID3
+	base     int64        // where buf sits in src
+	buf      []byte
+}
+
+// at returns the bytes of src from pos on that the window holds: as many as a sniff takes
+// ([core.SniffWindow]), fewer at the end of src. It reads on from pos where it holds fewer, no
+// further past bound than a sniff looks.
+func (w *headWindow) at(pos int64) ([]byte, error) {
+	left := w.src.Size() - pos
+	need := min(core.SniffWindow, left)
+	if pos >= w.base && pos+need <= w.base+int64(len(w.buf)) {
+		return w.buf[pos-w.base:], nil
+	}
+	n := min(contentWindow, max(w.bound-pos, 0)+core.SniffWindow, left)
+	if w.limit > 0 {
+		n = max(min(n, w.limit), need)
+	}
+	if err := bits.CheckAlloc(n, w.limit); err != nil {
+		return nil, err
+	}
+	if int64(cap(w.buf)) < n {
+		w.buf = make([]byte, n)
+	}
+	w.base, w.buf = pos, w.buf[:max(n, 0)]
+	if ok, err := bits.FillWithin(w.src, w.buf, pos); !ok {
+		w.buf = w.buf[:0]
+		return nil, err
+	}
+	return w.buf, nil
+}
+
+// stepped is what one walk of a tag's frames finds: where they, the zeros behind them and a flagged
+// footer end; where the first frame begins that is not followed by a frame of a known ID
+// ([core.ContentReading.Last]; [knownFrameIDs] holds no v2.2 ID); how many it steps over carry a
+// known ID; whether it ends at the bound or where a stream or another tag begins; and whether a
+// v2.4 size it meets reads differently the other way.
+type stepped struct {
+	end, last       int64
+	known           int
+	landed, differs bool
+}
+
+// walk steps the frames from pos by their headers, v2.4 sizes read plain or sync-safe.
+func (w *headWindow) walk(pos int64, major byte, plain, footer bool, maxElements int) (stepped, error) {
+	hdr, _ := frameHeaderLen(major)
+	r := stepped{last: pos}
+	vouched := true // every frame stepped over so far is followed by a frame of a known ID
+	for n := 0; pos+int64(hdr) <= w.frames; n++ {
+		b, err := w.at(pos)
+		if err != nil {
+			return stepped{}, err
+		}
+		if b[0] == 0 || w.opensStream(b[:min(len(b), core.SniffWindow)]) {
+			break
+		}
+		if err := bits.CheckElementCap(n, maxElements, "ID3 frames"); err != nil {
+			return stepped{}, err
+		}
+		id, size, _, ok := frameHead(b[:hdr], major, plain)
+		if !ok {
+			break
+		}
+		r.differs = r.differs || major == 4 && size != frameSize(b[:hdr], !plain)
+		if size > w.frames-pos-int64(hdr) {
+			break
+		}
+		if n > 0 {
+			if vouched = vouched && knownFrameIDs[id]; vouched {
+				r.last = pos
+			}
+		}
+		if knownFrameIDs[id] {
+			r.known++
+		}
+		pos += int64(hdr) + size
+	}
+	for pos < w.bound {
+		b, err := w.at(pos)
+		if err != nil {
+			return stepped{}, err
+		}
+		b = b[:min(int64(len(b)), w.bound-pos)]
+		pad := len(b) - len(bytes.TrimLeft(b, "\x00"))
+		pos += int64(pad)
+		if pad < len(b) {
+			break
+		}
+	}
+	if footer && pos+10 <= w.bound {
+		b, err := w.at(pos)
+		if err != nil {
+			return stepped{}, err
+		}
+		if opensFooter(b) {
+			pos += 10
+		}
+	}
+	r.end, r.landed = pos, pos >= w.bound
+	if !r.landed {
+		b, err := w.at(pos)
+		if err != nil {
+			return stepped{}, err
+		}
+		r.landed = w.opensStream(b[:min(len(b), core.SniffWindow)])
+	}
+	return r, nil
+}
+
+// opensStream reports whether b opens another ID3v2 tag or a stream one of the codecs sniffs.
+func (w *headWindow) opensStream(b []byte) bool {
+	if _, ok := TagSize(b); ok {
+		return true
+	}
+	for _, c := range w.skippers {
+		if c.Sniff(b) {
+			return true
+		}
+	}
+	return false
+}
+
+// opensFooter reports whether b opens with the footer of an ID3v2.4 tag. Its version byte is no
+// printable one, so a frame walk stops at a footer as at any ID that is no frame's.
+func opensFooter(b []byte) bool {
+	return len(b) >= 10 && b[0] == '3' && b[1] == 'D' && b[2] == 'I' && b[3] == 4
+}
+
+// extHeaderLen is the length of the extended header b opens with, in a frame region of n bytes of
+// a tag of major: v2.3's size field counts the bytes after it (6 or 10), v2.4's sync-safe size
+// the whole extended header. A malformed size gives 0, so no frame is discarded with it.
+func extHeaderLen(b []byte, major byte, n int64) int64 {
+	if len(b) < 4 || n < 4 {
+		return 0
+	}
+	size := 4 + int64(binary.BigEndian.Uint32(b[:4]))
+	if major == 4 {
+		size = syncSafe(b[:4])
+	}
+	if size < 4 || size > n {
+		return 0
+	}
+	return size
 }
 
 // reportedFrameID renders a frame identifier the way the decoded frame list does: a v2.2

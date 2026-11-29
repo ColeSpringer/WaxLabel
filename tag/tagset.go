@@ -271,6 +271,22 @@ func (p TagPatch) MapKeys(fn func(Key) Key) TagPatch {
 	return out
 }
 
+// Without returns a copy of the patch less every operation on keys, so applying it leaves
+// those keys as the base holds them.
+func (p TagPatch) Without(keys ...Key) TagPatch {
+	drop := make(map[Key]bool, len(keys))
+	for _, k := range keys {
+		drop[k] = true
+	}
+	out := TagPatch{ops: make([]patchOp, 0, len(p.ops))}
+	for _, op := range p.ops {
+		if !drop[op.key] {
+			out.ops = append(out.ops, op)
+		}
+	}
+	return out
+}
+
 // Apply returns a new TagSet that is base with the patch applied. base is not
 // modified.
 func (p TagPatch) Apply(base TagSet) TagSet {

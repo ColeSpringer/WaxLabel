@@ -169,15 +169,6 @@ func toJSONExportPicture(inPath, output string, p wl.Picture) jsonExportPicture 
 		SchemaVersion: schemaVersion,
 		File:          jsonFileName(inPath),
 		Output:        jsonFileName(output),
-		Picture: jsonPicture{
-			Type:        p.Type.String(),
-			MIME:        p.MIME,
-			Width:       p.Width,
-			Height:      p.Height,
-			Depth:       p.Depth,
-			Colors:      p.Colors,
-			Bytes:       len(p.Data),
-			Description: p.Description,
-		},
+		Picture:       toJSONPicture(p),
 	}
 }

@@ -265,20 +265,19 @@ func TestStrictRefusesDroppingADuplicateID3v2Tag(t *testing.T) {
 }
 
 // TestStrictRefusesDroppingUnreadableID3Bytes: a rewrite of an ID3v2 tag the frame walk could not
-// read to its end, or of a front tag declaring more bytes than the file holds, drops bytes it never
-// read: --strict refuses, a plain set warns malformed-tag-entry-dropped.
+// read to its end drops bytes it never read: --strict refuses, a plain set warns
+// malformed-tag-entry-dropped. A front tag declaring more bytes than the file holds, whose frames
+// end where the audio starts, is read whole, so its rewrite drops nothing and --strict lets it
+// through.
 func TestStrictRefusesDroppingUnreadableID3Bytes(t *testing.T) {
 	t.Parallel()
 	audio, err := os.ReadFile("../../testdata/notags.mp3")
 	if err != nil {
 		t.Fatal(err)
 	}
-	pastEnd := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Cut"))
-	copy(pastEnd[6:10], testfile.Syncsafe(len(audio)+1000))
 	for name, front := range map[string][]byte{
 		"control byte in an ID": testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Song"), testfile.TextFrame(3, "T\x01LW", "junk")),
 		"cut header":            testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Song"), []byte("TPE")),
-		"tag past the end":      pastEnd,
 	} {
 		file := writeTempFile(t, "unreadable.mp3", slices.Concat(front, audio))
 		if _, errb, code := runCLI(t, "set", file, "--strict", "--set", "ARTIST=Band"); code != 2 {
@@ -287,5 +286,15 @@ func TestStrictRefusesDroppingUnreadableID3Bytes(t *testing.T) {
 		if out, errb, code := runCLI(t, "set", file, "--set", "ARTIST=Band"); code != 0 || !strings.Contains(out, "malformed-tag-entry-dropped") {
 			t.Errorf("%s: set exit = %d, want 0 warning the drop:\n%s%s", name, code, out, errb)
 		}
+	}
+	pastEnd := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Cut"))
+	copy(pastEnd[6:10], testfile.Syncsafe(len(audio)+1000))
+	file := writeTempFile(t, "past-end.mp3", slices.Concat(pastEnd, audio))
+	if out, errb, code := runCLI(t, "set", file, "--strict", "--set", "ARTIST=Band"); code != 0 || strings.Contains(out, "malformed-tag-entry-dropped") {
+		t.Fatalf("tag past the end: strict exit = %d, want 0 with nothing dropped:\n%s%s", code, out, errb)
+	}
+	if jd := dumpJSON(t, file); !slices.Equal(tagValues(jd, "TITLE"), []string{"Cut"}) || !slices.Equal(tagValues(jd, "ARTIST"), []string{"Band"}) {
+		t.Errorf("tag past the end: after the set TITLE %q, ARTIST %q; want the tag's title kept beside the new artist",
+			tagValues(jd, "TITLE"), tagValues(jd, "ARTIST"))
 	}
 }

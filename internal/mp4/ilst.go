@@ -87,40 +87,31 @@ func decodeItem(it item) itemResult {
 	switch it.id() {
 	case "----":
 		return decodeFreeform(it)
-	case "trkn":
-		return decodePair(it, tag.TrackNumber, tag.TrackTotal)
-	case "disk":
-		return decodePair(it, tag.DiscNumber, tag.DiscTotal)
 	case "covr":
 		return decodeCover(it)
-	case "gnre":
-		return decodeGnre(it)
-	case "cpil":
-		return decodeBool(it, tag.Compilation)
-	case "stik":
-		return decodeInt(it, tag.MediaType)
-	case "rtng":
-		return decodeInt(it, tag.ITunesAdvisory)
-	case "tmpo":
-		return decodeInt(it, tag.BPM)
-	case "\xa9mvi":
-		return decodeInt(it, tag.Movement)
-	case "\xa9mvc":
-		return decodeInt(it, tag.MovementTotal)
-	case "pgap":
-		return decodeBool(it, tag.ITunesGapless)
-	case "shwm":
-		return decodeBool(it, tag.ShowMovement)
-	case "tves":
-		return decodeInt(it, tag.EpisodeNumber)
-	case "tvsn":
-		return decodeInt(it, tag.SeasonNumber)
+	}
+	if keys, ok := mapping.MP4NumericKeys(it.id()); ok {
+		return decodeNumeric(it, keys)
+	}
+	key, ok := mapping.MP4TextKey(it.id())
+	if !ok {
+		return itemResult{owned: false} // unknown atom: preserve verbatim
+	}
+	return decodeText(it, key)
+}
+
+// decodeNumeric decodes an atom whose data is a number by the keys it reads as: a number with its
+// total, the genre index of gnre, a flag, or an integer.
+func decodeNumeric(it item, keys []tag.Key) itemResult {
+	switch k := keys[0]; {
+	case len(keys) == 2:
+		return decodePair(it, k, keys[1])
+	case k == tag.Genre:
+		return decodeGnre(it, k)
+	case tag.IsBooleanKey(k):
+		return decodeBool(it, k)
 	default:
-		key, ok := mapping.MP4TextKey(it.id())
-		if !ok {
-			return itemResult{owned: false} // unknown atom: preserve verbatim
-		}
-		return decodeText(it, key)
+		return decodeInt(it, k)
 	}
 }
 
@@ -252,10 +243,10 @@ func coverMIMESupported(mime string) bool {
 }
 
 // decodeGnre decodes the legacy numeric genre atom (a 1-based ID3v1 genre index)
-// into a genre name, mirroring how iTunes/mutagen fold "gnre" into the text
+// into a genre name under key, mirroring how iTunes/mutagen fold "gnre" into the text
 // genre. A write keeps gnre only when the value is unchanged or NumericGenre is
 // set; otherwise it is rewritten as a text "\xa9gen" atom.
-func decodeGnre(it item) itemResult {
+func decodeGnre(it item, key tag.Key) itemResult {
 	atoms, ok := parseDataAtoms(it.payload)
 	if !ok {
 		return itemResult{owned: false}
@@ -270,7 +261,7 @@ func decodeGnre(it item) itemResult {
 		if !ok {
 			return itemResult{owned: false}
 		}
-		contribs = append(contribs, core.Contribution{Key: tag.Genre, Value: name, Source: "gnre"})
+		contribs = append(contribs, core.Contribution{Key: key, Value: name, Source: "gnre"})
 	}
 	return itemResult{contribs: contribs, numericGenre: true, owned: true}
 }
@@ -587,9 +578,11 @@ func invalidKeyWarnings(d *doc) []core.Warning {
 		// A keys item that holds no text shows under no key. Where that hides a value a key
 		// would show, the file says so; the other binary items a recorder writes are kept
 		// without a word.
-		if it.mdta() && !seen[it.key] && !owned(it) && hidesKey(it.key) {
-			seen[it.key] = true
-			ws = core.WarnInvalidKey(ws, it.key)
+		if it.mdta() && !seen[it.key] && !owned(it) {
+			if keys, hides := hiddenKeys(it.key); hides {
+				seen[it.key] = true
+				ws = core.WarnInvalidKey(ws, it.key, keys...)
+			}
 		}
 		if it.mdta() || it.id() != "----" {
 			continue
@@ -610,11 +603,13 @@ func invalidKeyWarnings(d *doc) []core.Warning {
 // appleUserRating is the keys name of QuickTime's star rating, a float no text key can show.
 const appleUserRating = "com.apple.quicktime.rating.user"
 
-// hidesKey reports whether an unreadable keys item of this name hides a value a canonical key
-// would show.
-func hidesKey(name string) bool {
-	k, ok := mapping.MP4MdtaKey(name)
-	return name == appleUserRating || ok && k.Known()
+// hiddenKeys reports whether an unreadable keys item of this name hides a value a canonical key
+// would show, and that key where it is a known one (none for Apple's rating).
+func hiddenKeys(name string) ([]tag.Key, bool) {
+	if k, ok := mapping.MP4MdtaKey(name); ok && k.Known() {
+		return []tag.Key{k}, true
+	}
+	return nil, name == appleUserRating
 }
 
 // owned reports whether the canonical rebuild owns an item. Items it does not own

@@ -51,6 +51,9 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 	if !tagsChanged && !picturesChanged && !chaptersChanged && !syncedLyricsChanged && !legacyChange && !opts.PaddingExplicit && !encodingRewrite {
 		return core.NoOpPlan(report, edited.Identity.Size, base), nil
 	}
+	if err := id3.CheckRewrite(d.id3, d.moved); err != nil {
+		return nil, err
+	}
 	// CTOC count check only when chapters change (unchanged keep source frames).
 	if chaptersChanged {
 		if err := id3.CheckChapterCount(edited.Chapters); err != nil {

@@ -24,8 +24,10 @@ type doc struct {
 	frontEnd int64
 
 	// firstFrameOff is the first MPEG frame: where the tags end, or past a gap, which a rewrite keeps
-	// after the new tag, out of the essence.
+	// after the new tag, out of the essence. moved is why a rewrite would leave it unfound
+	// ([id3.MovedOnRewrite]).
 	firstFrameOff int64
+	moved         string
 	firstHeader   [4]byte // first MPEG frame header, for the essence config
 	track         core.AudioTrack
 

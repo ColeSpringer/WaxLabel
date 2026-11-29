@@ -34,6 +34,10 @@ func (h adtsHeader) headerLen() int {
 // the fixed header; CRC (when present) sits inside frameLength and is copied on write.
 const adtsHeaderSize = 7
 
+// adtsSyncs reports whether b, of two bytes or more, opens with the ADTS syncword, 12 bits all 1,
+// and layer 00 (byte 1, bits 2..1).
+func adtsSyncs(b []byte) bool { return b[0] == 0xFF && b[1]&0xF6 == 0xF0 }
+
 // decodeADTS validates the ADTS fixed header at b. Shared by Sniff, the root
 // front-ID3 peek, and parse.
 //
@@ -41,15 +45,7 @@ const adtsHeaderSize = 7
 // layer == 00 (MP3 rejects this), non-reserved object type, sfIndex < 13, frame
 // length >= header size. ok is false on failure or short buffer.
 func decodeADTS(b []byte) (adtsHeader, bool) {
-	if len(b) < adtsHeaderSize {
-		return adtsHeader{}, false
-	}
-	// Syncword: 12 bits all 1.
-	if b[0] != 0xFF || b[1]&0xF0 != 0xF0 {
-		return adtsHeader{}, false
-	}
-	// Layer (byte 1, bits 2..1) must be 00 for ADTS.
-	if b[1]&0x06 != 0 {
+	if len(b) < adtsHeaderSize || !adtsSyncs(b) {
 		return adtsHeader{}, false
 	}
 	profile := int(b[2] >> 6)

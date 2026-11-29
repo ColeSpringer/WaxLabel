@@ -438,31 +438,44 @@ func TestCuesWithAnOverrunningChildAreNotRebuilt(t *testing.T) {
 	}
 }
 
-// A FLAC CodecPrivate fills only what the track lacks, and only when it starts with the marker
-// and a STREAMINFO block.
+// A FLAC CodecPrivate's STREAMINFO sets the track's geometry over what the Audio element states,
+// behind a block header or alone; the track's length stays the Segment's. Anything else leaves the
+// track as it is.
 func TestApplyFLACCodecPrivate(t *testing.T) {
-	// 44100 Hz, 2 channels, 16 bits.
+	// 44100 Hz, 2 channels, 16 bits, blocks of 4608 samples, one sample long.
 	info := make([]byte, 34)
+	info[0], info[2] = 0x12, 0x12
 	info[10], info[11], info[12], info[13] = 0x0A, 0xC4, 0x42, 0xF0
+	info[17] = 1
+	for i := range 16 {
+		info[18+i] = byte(i + 1)
+	}
+	streamInfo := core.AudioTrack{SampleRate: 44100, Channels: 2, BitsPerSample: 16, MinBlockSize: 4608, MaxBlockSize: 4608, MD5: [16]byte(info[18:])}
 	private := slices.Concat([]byte("fLaC"), []byte{0x80, 0, 0, 34}, info)
 	notInfo := slices.Clone(private)
 	notInfo[4] = 0x84
+	rateless := slices.Clone(info)
+	rateless[10], rateless[11], rateless[12] = 0, 0, 0x02
+	stated := core.AudioTrack{SampleRate: 48000, Channels: 6, BitsPerSample: 24}
 	for _, tc := range []struct {
 		name       string
 		private    []byte
 		have, want core.AudioTrack
 	}{
-		{"nothing stated", private, core.AudioTrack{}, core.AudioTrack{SampleRate: 44100, Channels: 2, BitsPerSample: 16}},
-		{"a rate and a channel count stated", private, core.AudioTrack{SampleRate: 48000, Channels: 6}, core.AudioTrack{SampleRate: 48000, Channels: 6, BitsPerSample: 16}},
-		{"a depth stated", private, core.AudioTrack{BitsPerSample: 24}, core.AudioTrack{SampleRate: 44100, Channels: 2, BitsPerSample: 24}},
-		{"no marker", slices.Concat([]byte("FLAC"), private[4:]), core.AudioTrack{}, core.AudioTrack{}},
-		{"another block first", notInfo, core.AudioTrack{}, core.AudioTrack{}},
-		{"cut short", private[:41], core.AudioTrack{}, core.AudioTrack{}},
+		{"nothing stated", private, core.AudioTrack{}, streamInfo},
+		{"a rate, a channel count and a depth stated", private, stated, streamInfo},
+		{"the STREAMINFO alone", info, stated, streamInfo},
+		{"other bytes in place of the marker", slices.Concat([]byte("FLAC"), private[4:]), stated, streamInfo},
+		{"another block first", notInfo, stated, stated},
+		{"cut short", private[:41], stated, stated},
+		{"the marker form cut to the length of a STREAMINFO", private[:34], stated, stated},
+		{"a STREAMINFO alone and a byte more", append(slices.Clone(info), 0), stated, stated},
+		{"a STREAMINFO of no rate", rateless, stated, stated},
 	} {
 		got := tc.have
 		applyFLACCodecPrivate(&got, tc.private)
 		if got != tc.want {
-			t.Errorf("%s: %d Hz, %d ch, %d-bit; want %d Hz, %d ch, %d-bit", tc.name, got.SampleRate, got.Channels, got.BitsPerSample, tc.want.SampleRate, tc.want.Channels, tc.want.BitsPerSample)
+			t.Errorf("%s:\n got %+v\nwant %+v", tc.name, got, tc.want)
 		}
 	}
 }

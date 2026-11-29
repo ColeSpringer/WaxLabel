@@ -193,11 +193,16 @@ func (d *doc) tagAncestors() []atomRef {
 
 // chunkTable returns the chunk-offset table read from stbl. The tables lie in file order.
 func (d *doc) chunkTable(stbl node) (offsetTable, bool) {
-	i, _ := slices.BinarySearchFunc(d.offTables, stbl.offset, func(t offsetTable, off int64) int { return cmp.Compare(t.offset, off) })
-	if i < len(d.offTables) && d.offTables[i].offset < stbl.end() {
+	if i, ok := d.chunkTableAt(stbl); ok {
 		return d.offTables[i], true
 	}
 	return offsetTable{}, false
+}
+
+// chunkTableAt is chunkTable's index into d.offTables.
+func (d *doc) chunkTableAt(stbl node) (int, bool) {
+	i, _ := slices.BinarySearchFunc(d.offTables, stbl.offset, func(t offsetTable, off int64) int { return cmp.Compare(t.offset, off) })
+	return i, i < len(d.offTables) && d.offTables[i].offset < stbl.end()
 }
 
 // ilstRegion returns the span a rebuilt ilst may fill: the ilst and the padding beside it.

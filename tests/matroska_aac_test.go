@@ -1,6 +1,7 @@
 package waxlabel_test
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"os"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	wl "github.com/colespringer/waxlabel"
 	"github.com/colespringer/waxlabel/internal/testfile"
 )
 
@@ -27,6 +29,20 @@ func mkAudioTrackFile(codecID string, private []byte, audioKids ...[]byte) []byt
 	}
 	seg := concat(testfile.AudioCluster(0), testfile.El(testfile.IDTracks, testfile.El(testfile.IDTrackEntry, entry)))
 	return concat(testfile.EBMLHeader("matroska"), testfile.El(testfile.IDSegment, seg))
+}
+
+// shortAndPadded reads the track of the file mkAudioTrackFile assembles around private, and of the
+// same file with 4 MiB behind private, parsed under a 1 MiB allocation limit that reading the
+// CodecPrivate whole would exceed.
+func shortAndPadded(t *testing.T, codecID string, private []byte, audioKids ...[]byte) (short, long wl.AudioTrack) {
+	t.Helper()
+	short = mustParseBytes(t, mkAudioTrackFile(codecID, private, audioKids...)).Properties().First()
+	padded := mkAudioTrackFile(codecID, concat(private, make([]byte, 4<<20)), audioKids...)
+	doc, err := wl.Parse(context.Background(), wl.BytesSource(padded), wl.WithLimits(wl.Limits{MaxAllocBytes: 1 << 20}))
+	if err != nil {
+		t.Fatalf("%s CodecPrivate padded with 4 MiB, under a 1 MiB allocation limit: %v", codecID, err)
+	}
+	return short, doc.Properties().First()
 }
 
 // An SBR track declares the core rate in SamplingFrequency and the played rate in
@@ -182,11 +198,7 @@ func TestMatroskaAACProfileFromCodecID(t *testing.T) {
 // a bounded prefix rather than allocated whole. The answer must be the same as for the short form.
 func TestMatroskaLargeCodecPrivateReadsPrefixOnly(t *testing.T) {
 	t.Parallel()
-	asc := mp4ASC(t, "2b920800")
-	padded := append(append([]byte(nil), asc...), make([]byte, 4<<20)...)
-	kids := []([]byte){mkFloat(idSampFreq, 22050), testfile.Uint(idChannels, 2)}
-	short := mustParseBytes(t, mkAudioTrackFile("A_AAC", asc, kids...)).Properties().First()
-	long := mustParseBytes(t, mkAudioTrackFile("A_AAC", padded, kids...)).Properties().First()
+	short, long := shortAndPadded(t, "A_AAC", mp4ASC(t, "2b920800"), mkFloat(idSampFreq, 22050), testfile.Uint(idChannels, 2))
 	if short.SampleRate != long.SampleRate || short.CodecProfile != long.CodecProfile {
 		t.Errorf("padded config read as %d Hz / %q, want the short form's %d / %q",
 			long.SampleRate, long.CodecProfile, short.SampleRate, short.CodecProfile)

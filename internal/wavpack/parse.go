@@ -25,14 +25,13 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	size := src.Size()
 	limit := opts.Limits.MaxAllocBytes
 	d := &doc{}
-	var warnings []core.Warning
 
 	// Optional leading ID3v2; preserved, never authoritative.
-	var err error
-	d.leadingID3, d.streamAt, warnings, err = id3.ReadFrontStray(src, size, limit, Codec{}, "WavPack")
+	stray, streamAt, warnings, err := id3.ReadFrontStray(src, size, limit, opts.Limits.MaxElements, Codec{}, "WavPack", opts.Leading)
 	if err != nil {
 		return nil, err
 	}
+	d.leadingID3, d.streamAt = stray.Raw, streamAt
 
 	head, err := bits.ReadSlice(src, d.streamAt, min(size-d.streamAt, blockHeaderLen), limit)
 	if fatal := bits.Fatal(err); fatal != nil {
@@ -46,6 +45,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		return nil, err
 	}
 	d.header = h
+	if d.stripRefusal, err = damagedBlockAhead(src, d.streamAt, h, limit); err != nil {
+		return nil, err
+	}
 
 	// The tags start past the first block.
 	var walk chain
@@ -62,7 +64,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	warnings = append(warnings, d.trailer.Warnings("after the WavPack stream")...)
 
 	media := &core.Media{Format: core.FormatWavPack, Native: d}
-	projected, audioLen, unread := d.trailer.Project(media, d.leadingID3, d.streamAt, opts.Limits.MaxElements)
+	projected, audioLen, unread := d.trailer.Project(media, stray, d.streamAt, opts.Limits.MaxElements)
 	d.leadingUnread = unread
 	warnings = append(warnings, projected...)
 

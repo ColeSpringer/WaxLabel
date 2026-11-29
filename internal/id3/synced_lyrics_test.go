@@ -3,6 +3,7 @@ package id3
 import (
 	"encoding/binary"
 	"errors"
+	"slices"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -160,6 +161,9 @@ func TestSYLTTruncationPrecision(t *testing.T) {
 	}
 	if !truncated(ws) {
 		t.Errorf("one line past the cap must warn truncated: %v", ws)
+	}
+	if len(ws) != 1 || !slices.Equal(ws[0].NativeNames, []string{"SYLT"}) {
+		t.Errorf("warnings %+v, want one naming the SYLT frame", ws)
 	}
 }
 

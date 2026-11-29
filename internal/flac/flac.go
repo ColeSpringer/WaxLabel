@@ -1,6 +1,7 @@
 package flac
 
 import (
+	"bytes"
 	"encoding/binary"
 	"time"
 
@@ -30,14 +31,18 @@ func (Codec) Sniff(header []byte) bool {
 
 // Resync finds the first "fLaC" in window followed by a STREAMINFO block header, the block the
 // parser requires first ([core.Resyncer]).
-func (c Codec) Resync(window []byte) (int, bool) {
-	for i := range window {
-		if b := window[i:]; c.Sniff(b) && len(b) >= 8 && b[4]&0x7F == blkStreamInfo &&
+func (Codec) Resync(window []byte) (int, bool) {
+	for i := 0; ; i++ {
+		j := bytes.Index(window[i:], flacMagic)
+		if j < 0 {
+			return 0, false
+		}
+		i += j
+		if b := window[i:]; len(b) >= 8 && b[4]&0x7F == blkStreamInfo &&
 			int(b[5])<<16|int(b[6])<<8|int(b[7]) >= streamInfoLen {
 			return i, true
 		}
 	}
-	return 0, false
 }
 
 // Capabilities: tags as Vorbis comments, art as PICTURE blocks, both fully writable.

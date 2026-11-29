@@ -125,6 +125,49 @@ func (r *reads) ReadAt(p []byte, off int64) (int, error) {
 	return n, err
 }
 
+// A block whose marker and size are damaged is one ahead of a stream's block by the rest of its
+// header: that block's version, the flags every block of the stream shares, whatever the others
+// hold, and an index of that block's sample group or of the group that ends where it begins.
+func TestBlockAheadIsKnownPastItsMarkerAndSize(t *testing.T) {
+	first, err := parseBlockHeader(wvBlock(100, 100, 300, nil), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	damaged := func(index uint64, samples uint32, flags uint32, version uint16) []byte {
+		b := wvBlock(index, samples, 300, nil)
+		copy(b, "xxxxxxxx")
+		binary.LittleEndian.PutUint32(b[24:28], binary.LittleEndian.Uint32(b[24:28])^flags)
+		binary.LittleEndian.PutUint16(b[8:10], version)
+		return b
+	}
+	for _, c := range []struct {
+		name string
+		b    []byte
+		want bool
+	}{
+		{"the group before", damaged(0, 100, 0, maxVersion), true},
+		{"the same group", damaged(100, 100, 0, maxVersion), true},
+		{"a group two before", damaged(0, 50, 0, maxVersion), false},
+		{"the group after", damaged(200, 100, 0, maxVersion), false},
+		{"another version", damaged(0, 100, 0, minVersion), false},
+		{"a header cut short", damaged(0, 100, 0, maxVersion)[:blockHeaderLen-1], false},
+	} {
+		if got := first.ahead(c.b); got != c.want {
+			t.Errorf("%s: ahead = %v, want %v", c.name, got, c.want)
+		}
+	}
+	for _, bit := range []uint32{1, 2, flagHybrid, flagFloat, 1 << flagRateIndexShift, 8 << flagRateIndexShift, flagDSD} {
+		if first.ahead(damaged(0, 100, bit, maxVersion)) {
+			t.Errorf("flag %#x changed: a block of another stream is ahead", bit)
+		}
+	}
+	for _, bit := range []uint32{flagMono, 0x10, 0x20, 0x100, flagInitialBlock, flagFinalBlock, 1 << flagShiftShift, 1 << 18, 1 << 30} {
+		if !first.ahead(damaged(0, 100, bit, maxVersion)) {
+			t.Errorf("flag %#x changed: the block ahead is not", bit)
+		}
+	}
+}
+
 // A stream whose every block states its total ends at the tags when the blocks in the window before
 // them run there and the last sample group among them reaches the total, metadata blocks of no
 // samples after it: then the first block and that window are all the end costs, however long the
@@ -312,5 +355,12 @@ func TestBlockChainEndTakesAJoinOnTheWindowsFirstHeader(t *testing.T) {
 	walk, werr := walkBlocks(context.Background(), core.BytesSource(joined), 0, int64(len(joined)), 1<<20, 0)
 	if err != nil || werr != nil || got.end != int64(len(joined)) || walk.end != int64(len(s)) {
 		t.Errorf("end %+v, %v, the walk's %+v, %v; want %d, and %d walked", got, err, walk, werr, len(joined), len(s))
+	}
+}
+
+// damagedBlockAhead looks for a block only where the high byte of a supported version lies.
+func TestSupportedVersionsShareTheirHighByte(t *testing.T) {
+	if minVersion>>8 != maxVersion>>8 {
+		t.Fatalf("versions %#x to %#x differ in the high byte damagedBlockAhead looks for", minVersion, maxVersion)
 	}
 }

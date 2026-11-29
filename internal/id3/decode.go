@@ -3,6 +3,7 @@ package id3
 import (
 	"strings"
 
+	"github.com/colespringer/waxlabel/internal/mapping"
 	"github.com/colespringer/waxlabel/tag"
 )
 
@@ -133,13 +134,10 @@ func decodeInvolvedPeople(body []byte) []involvedPerson {
 }
 
 // isDateFrame reports whether id is one of the date frames the projector
-// composes into the canonical date keys.
+// composes into the canonical date keys, those [mapping.ID3RuleFrameKeys] reads as a date.
 func isDateFrame(id string) bool {
-	switch id {
-	case "TYER", "TDAT", "TIME", "TORY", "TDRC", "TDRL", "TDOR":
-		return true
-	}
-	return false
+	keys, ok := mapping.ID3RuleFrameKeys(id)
+	return ok && tag.IsDateKey(keys[0])
 }
 
 // dateParts accumulates the date frames of either version so they can be
@@ -173,20 +171,21 @@ func (d *dateParts) add(id string, vals []string) {
 }
 
 func (d *dateParts) emit(emit func(tag.Key, string, string)) {
+	put := func(id, v string) { emit(ruleKeys(id)[0], v, id) }
 	switch {
 	case d.tdrc != "":
-		emit(tag.RecordingDate, d.tdrc, "TDRC")
+		put("TDRC", d.tdrc)
 	case d.tyer != "":
-		emit(tag.RecordingDate, composeV23Date(d.tyer, d.tdat, d.ttime), "TYER")
+		put("TYER", composeV23Date(d.tyer, d.tdat, d.ttime))
 	}
 	if d.tdrl != "" {
-		emit(tag.ReleaseDate, d.tdrl, "TDRL")
+		put("TDRL", d.tdrl)
 	}
 	switch {
 	case d.tdor != "":
-		emit(tag.OriginalDate, d.tdor, "TDOR")
+		put("TDOR", d.tdor)
 	case d.tory != "":
-		emit(tag.OriginalDate, d.tory, "TORY")
+		put("TORY", d.tory)
 	}
 }
 

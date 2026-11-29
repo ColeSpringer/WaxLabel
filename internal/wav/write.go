@@ -411,7 +411,7 @@ func assemble(d *doc, outs []outChunk) (segs []bits.Segment, lay outLayout, err 
 	for _, oc := range outs {
 		if oc.bodyLen > math.MaxUint32 && !rf64 {
 			return nil, lay, fmt.Errorf("%w: chunk %q body is %d bytes (max %d)",
-				waxerr.ErrSizeTooLarge, string(oc.id[:]), oc.bodyLen, int64(math.MaxUint32))
+				waxerr.ErrContentTooLarge, string(oc.id[:]), oc.bodyLen, int64(math.MaxUint32))
 		}
 		chunksTotal += 8 + oc.bodyLen + (oc.bodyLen & 1)
 	}
@@ -435,7 +435,7 @@ func assemble(d *doc, outs []outChunk) (segs []bits.Segment, lay outLayout, err 
 	lay.total = 8 + riffSize + d.outerLen
 	if riffSize > math.MaxUint32 && !rf64 {
 		return nil, lay, fmt.Errorf("%w: WAV output is %d bytes, exceeding the 4 GiB RIFF limit (use RF64)",
-			waxerr.ErrSizeTooLarge, lay.total)
+			waxerr.ErrContentTooLarge, lay.total)
 	}
 
 	var head [12]byte

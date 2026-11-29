@@ -2,7 +2,9 @@ package tail
 
 import (
 	"fmt"
+	"slices"
 
+	"github.com/colespringer/waxlabel/internal/ape"
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/id3"
@@ -55,24 +57,27 @@ func Operations(l Layout, strip bool) []string {
 }
 
 // Project fills m from l as the tail of a stream starting at start whose every tag is legacy: the
-// essence ([Layout.SetEssence]), the family view behind m.Tags, which is set first, and the opaque
-// flag. It returns the tail's warnings, [Warnings] with subject then legacy-ape for an APE tag, and
-// how many bytes the essence covers, the figure an average bitrate counts.
+// essence ([Layout.SetEssence]), the family view behind m.Tags, which is set first, the legacy
+// content and the opaque flag. It returns the tail's warnings, [Warnings] with subject, legacy-ape
+// for an APE tag, then what reading the APE tags raised ([legacyContent]), and how many bytes the
+// essence covers, the figure an average bitrate counts.
 func (l Layout) Project(m *core.Media, start int64, subject string) ([]core.Warning, int64) {
 	audioLen := l.SetEssence(m, start)
 	return l.ProjectLegacy(m, subject), audioLen
 }
 
 // ProjectLegacy is [Layout.Project] without the essence, for a stream that places its own: the
-// family view, the opaque flag and the warnings.
+// family view, the legacy content, the opaque flag and the warnings.
 func (l Layout) ProjectLegacy(m *core.Media, subject string) []core.Warning {
 	m.Families = append(m.Families, Families(m.Tags, l)...)
+	held, decoded := legacyContent(l)
+	m.Legacy = append(m.Legacy, held...)
 	m.LegacyOpaqueContent = l.Opaque()
 	ws := Warnings(l, subject)
 	if l.Tag() != nil {
 		ws = core.Warn(ws, core.WarnLegacyAPE, "APEv2 tag present; preserved")
 	}
-	return ws
+	return append(ws, decoded...)
 }
 
 // Entries lists the regions of l for the native view in file order, every tag in it legacy, and the
@@ -94,7 +99,7 @@ func (r Region) entry() core.NativeEntry {
 	switch r.Kind {
 	case KindAPEv2:
 		return core.NativeEntry{Kind: fmt.Sprintf("APEv%d", r.Tag.Version/1000), Size: int(r.Len),
-			Note: fmt.Sprintf("%d items, legacy, preserved", len(r.Tag.Items))}
+			Note: fmt.Sprintf("%d items, legacy, preserved", len(r.Tag.Items)) + core.UnparsedNote(int64(r.Tag.UnreadTail))}
 	case KindID3v1:
 		note := "legacy, preserved"
 		if r.Blocks > 1 {
@@ -127,6 +132,36 @@ func Families(auth tag.TagSet, l Layout) []core.FamilyValue {
 		}
 	}
 	return out
+}
+
+// legacyContent is the legacy content of l's tags in file order, each APE tag's covers, decoded as a
+// store decodes them ([ape.Project]), and what reading each APE tag raised as its store would, the
+// tag named legacy, by its place where l holds more than one: items left unread ([unreadWarnings]),
+// covers that do not decode, and the items' text and names ([ape.ItemWarnings]). A transcoder
+// stamp ([ape.EncoderNoise]) is the store's note alone, as it tells of the file's own tags. An
+// ID3v1 tag holds none, and Lyrics3 is never read.
+func legacyContent(l Layout) (out []core.LegacyContent, ws []core.Warning) {
+	n := 0
+	for _, r := range l.Regions {
+		if r.Kind == KindAPEv2 {
+			n++
+		}
+	}
+	i := 0
+	for _, r := range l.Regions {
+		if r.Kind != KindAPEv2 {
+			continue
+		}
+		i++
+		block := "APEv2 tag"
+		if n > 1 {
+			block = fmt.Sprintf("APEv2 tag %d of %d", i, n)
+		}
+		p := ape.Project(r.Tag)
+		out = core.AppendLegacy(out, core.LegacyContent{Family: core.FamilyAPEv2, Pictures: p.Pictures})
+		ws = append(ws, core.LegacyWarnings(slices.Concat(unreadWarnings(nil, r.Tag, false), p.Warnings, ape.ItemWarnings(r.Tag)), block)...)
+	}
+	return out, ws
 }
 
 // Warnings reports l: its ID3v1 tags with their count, in one warning however many runs hold them,

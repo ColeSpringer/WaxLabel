@@ -229,12 +229,19 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 		return nil, err
 	}
 
-	edits := []edit{{off: lay.regionStart, oldLen: lay.regionEnd - lay.regionStart, lit: lay.regionBytes}}
+	region := edit{off: lay.regionStart, oldLen: lay.regionEnd - lay.regionStart, lit: lay.regionBytes}
+	rel := newRelocation(d, newShifts([]edit{region}), delta)
+	edits := []edit{region}
 	if delta != 0 {
 		for _, anc := range lay.ancestors {
 			edits = append(edits, sizePatch(anc, delta))
 		}
-		es, err := patchTables(delta, lay.regionStart, nil, d.offTables, d.auxTables)
+	}
+	if err := checkChunks(d, edits, rel, nil); err != nil {
+		return nil, err
+	}
+	if rel.shift != nil {
+		es, err := patchTables(rel, nil, d.offTables, d.auxTables)
 		if err != nil {
 			return nil, err
 		}
@@ -247,9 +254,9 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 
 	report.BytesAfter = total
 	report.PaddingAfter = lay.freeContent
-	report.Operations = append(operations(d, lay, delta, len(edited.Pictures)), extraOps...)
+	report.Operations = append(operations(d, lay, delta, rel, len(edited.Pictures)), extraOps...)
 
-	result := buildResult(edited, d, newItems, lay)
+	result := buildResult(edited, d, newItems, rel)
 	// Collapse to a no-op when the ilst rebuild re-projected to base's values: an edit that
 	// stores nothing writes nothing. A size change stands only where the padding was asked for.
 	if np := core.DowngradeNoOp(core.FormatMP4, edited.Identity.Size, base, result, base.Tags.Equal(result.Tags), structural || opts.PaddingExplicit && delta != 0, report.Warnings); np != nil {
@@ -516,7 +523,7 @@ func checkSizes(ancestors []atomRef, delta int64) error {
 	for _, anc := range ancestors {
 		if anc.headerLen == 8 && anc.size+delta > math.MaxUint32 {
 			return fmt.Errorf("%w: atom %q would exceed the 4 GiB 32-bit size limit",
-				waxerr.ErrSizeTooLarge, anc.name)
+				waxerr.ErrContentTooLarge, anc.name)
 		}
 	}
 	return nil
@@ -528,7 +535,7 @@ func checkSizes(ancestors []atomRef, delta int64) error {
 func checkBoxSize32(name [4]byte, totalLen int64) error {
 	if totalLen > math.MaxUint32 {
 		return fmt.Errorf("%w: %s atom would exceed the 4 GiB 32-bit size limit",
-			waxerr.ErrSizeTooLarge, string(name[:]))
+			waxerr.ErrContentTooLarge, string(name[:]))
 	}
 	return nil
 }
@@ -580,21 +587,17 @@ func largestItemPayload(items []item) int64 {
 	return maxLen
 }
 
-// patchTables renders the offset-fixup edits for every table in the given groups,
-// skipping any the skip predicate rejects (nil skips none).
-func patchTables(delta, insertion int64, skip func(offsetTable) bool, groups ...[]offsetTable) ([]edit, error) {
-	return patchTablesBy(func(e uint64) (uint64, bool) { return shiftOffset(e, insertion, delta) }, skip, groups...)
-}
-
-// patchTablesBy is patchTables for any rule that moves a chunk offset.
-func patchTablesBy(shift func(uint64) (uint64, bool), skip func(offsetTable) bool, groups ...[]offsetTable) ([]edit, error) {
+// patchTables renders the offset-fixup edits for every table in the given groups, each entry
+// moved as rel has it, skipping any the skip predicate rejects (nil skips none).
+func patchTables(rel relocation, skip func(offsetTable) bool, groups ...[]offsetTable) ([]edit, error) {
 	var out []edit
 	for _, g := range groups {
 		for _, t := range g {
-			if skip != nil && skip(t) {
+			move := rel.of(t)
+			if skip != nil && skip(t) || move == nil {
 				continue
 			}
-			e, err := offsetPatch(t, shift)
+			e, err := offsetPatch(t, move)
 			if err != nil {
 				return nil, err
 			}
@@ -605,51 +608,175 @@ func patchTablesBy(shift func(uint64) (uint64, bool), skip func(offsetTable) boo
 }
 
 // closeMoov completes region edits that all lie inside moov: its size follows their summed length
-// change, and every chunk offset moves by that of the edits ahead of it.
-func closeMoov(d *doc, edits []edit) ([]edit, int64, error) {
+// change, and every chunk offset moves as the relocation returned has it, checkChunks refusing one it
+// would misplace.
+func closeMoov(d *doc, edits []edit) ([]edit, int64, relocation, error) {
 	delta := sumDelta(edits)
-	if delta == 0 {
-		return edits, 0, nil
-	}
 	if err := checkSizes([]atomRef{*d.moov}, delta); err != nil {
-		return nil, 0, err
+		return nil, 0, relocation{}, err
 	}
-	moved := newShifts(edits)
-	es, err := patchTablesBy(func(e uint64) (uint64, bool) {
-		if e > math.MaxInt64 {
-			return e, true
-		}
-		shifted := int64(e) + moved.at(int64(e))
-		return uint64(shifted), shifted >= 0
-	}, nil, d.offTables, d.auxTables)
+	if delta != 0 {
+		edits = append(slices.Clip(edits), sizePatch(*d.moov, delta))
+	}
+	rel := newRelocation(d, newShifts(edits), delta)
+	if err := checkChunks(d, edits, rel, nil); err != nil {
+		return nil, 0, relocation{}, err
+	}
+	if rel.shift == nil {
+		return edits, delta, rel, nil
+	}
+	es, err := patchTables(rel, nil, d.offTables, d.auxTables)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, relocation{}, err
 	}
-	return append(append(slices.Clip(edits), sizePatch(*d.moov, delta)), es...), delta, nil
+	return append(edits, es...), delta, rel, nil
 }
 
-// firstOffset returns the lowest offset an edit starts at, 0 for none.
-func firstOffset(edits []edit) int64 {
-	if len(edits) == 0 {
-		return 0
+// checkChunks refuses a write that would misplace a chunk, before any table is patched. A sound
+// chunk holding bytes the write replaces, removes or splits refuses it, as its samples would then read
+// others: it holds the bytes its sample sizes give it, up to the end of the mdat it starts in, as the
+// reader takes it, and none where its table gives no sizes. One whose sizes the parse did not read
+// holds all it could: the rest of that mdat, or every byte from its offset on. A chunk of another
+// track, or of sample-auxiliary data, whose sizes the parse does not read, holds the byte its offset
+// names, and refuses a write that removes or replaces it. One of a track whose
+// samples lie in another file holds none here, and its table is not patched. A write that would leave
+// an offset of this file among bytes behind the last atom that form no atom refuses, as the read-back
+// would. edits are the write's own, its table patches aside, and rel how it moves the tables skip
+// keeps (nil keeps all).
+func checkChunks(d *doc, edits []edit, rel relocation, skip func(offsetTable) bool) error {
+	var tables []offsetTable
+	for _, g := range [][]offsetTable{d.offTables, d.auxTables} {
+		for _, t := range g {
+			if skip == nil || !skip(t) {
+				tables = append(tables, t)
+			}
+		}
 	}
-	first := edits[0].off
-	for _, e := range edits[1:] {
-		first = min(first, e.off)
+	var spans [][2]int64
+	var points []int64
+	for _, e := range edits {
+		switch {
+		case e.oldLen > 0:
+			spans = append(spans, [2]int64{e.off, e.off + e.oldLen})
+		case len(e.lit) > 0:
+			points = append(points, e.off)
+		}
 	}
-	return first
+	if rel.shift != nil {
+		for _, t := range tables {
+			if len(t.entries) > 0 && rel.of(t) != nil {
+				spans = append(spans, entrySpan(t))
+			}
+		}
+	}
+	spans = mergeRanges(spans)
+	slices.Sort(points)
+	for _, t := range tables {
+		if d.elsewhere(t) {
+			continue
+		}
+		for c, length := range t.lengths {
+			start := int64(t.entries[c])
+			if length == 0 || start < 0 {
+				continue
+			}
+			end := int64(math.MaxInt64)
+			if length != unknownLength {
+				end = start + min(length, math.MaxInt64-start)
+			}
+			if i := mdatAt(d.mdats, start); i >= 0 {
+				end = min(end, d.mdats[i][0]+d.mdats[i][1])
+			}
+			i := sort.Search(len(spans), func(i int) bool { return spans[i][1] > start })
+			j := sort.Search(len(points), func(j int) bool { return points[j] > start })
+			if i < len(spans) && spans[i][0] < end || j < len(points) && points[j] < end {
+				return fmt.Errorf("%w: the chunk an offset in %s places at byte %d holds bytes this write rewrites",
+					waxerr.ErrInvalidData, t.id(), start)
+			}
+		}
+		if t.lengths != nil || t.sound {
+			continue
+		}
+		for _, e := range t.entries {
+			start := int64(e)
+			if i := sort.Search(len(spans), func(i int) bool { return spans[i][1] > start }); start >= 0 && i < len(spans) && spans[i][0] <= start {
+				return fmt.Errorf("%w: the chunk an offset in %s places at byte %d holds bytes this write rewrites",
+					waxerr.ErrInvalidData, t.id(), start)
+			}
+		}
+	}
+	tail := d.size - d.topLevel[len(d.topLevel)-1].end()
+	if tail < 8 {
+		return nil
+	}
+	last := rel.size - tail
+	for _, t := range tables {
+		if d.elsewhere(t) {
+			continue // the reader's rule leaves it out
+		}
+		move := rel.of(t)
+		for _, e := range t.entries {
+			if move != nil {
+				e = move(e)
+			}
+			if e >= uint64(last) {
+				return fmt.Errorf("%w: after this write the bytes at %d form no atom, and the chunk offsets would point behind them",
+					waxerr.ErrInvalidData, last)
+			}
+		}
+	}
+	return nil
 }
 
-// shiftedTableCount counts the tables patchTables moves an entry of: those the skip predicate
-// keeps that hold an entry past the insertion point.
-func shiftedTableCount(insertion int64, skip func(offsetTable) bool, groups ...[]offsetTable) int {
+// shiftBy moves a chunk offset as moved.at has the byte it names move, the rule the writes and their
+// results share. It is nil where no edit changes length. An offset that names no position an int64
+// holds, before or after the move, stays.
+func shiftBy(moved shifts) func(uint64) uint64 {
+	if !moved.moves() {
+		return nil
+	}
+	return func(e uint64) uint64 {
+		pos := int64(e)
+		by := moved.at(pos)
+		if pos < 0 || by > math.MaxInt64-pos {
+			return e
+		}
+		return uint64(pos + by)
+	}
+}
+
+// relocation is how a write moves the source's chunk offsets: each into this file as the byte it
+// names does, by shift. One into another file names no byte here, so it stays.
+type relocation struct {
+	d     *doc
+	moved shifts              // how the write moves the source's bytes
+	shift func(uint64) uint64 // shiftBy(moved): nil where no byte moves
+	size  int64               // the output's length
+}
+
+// newRelocation is the relocation of a write that moves the source's bytes as moved has it, delta
+// its change in length.
+func newRelocation(d *doc, moved shifts, delta int64) relocation {
+	return relocation{d: d, moved: moved, shift: shiftBy(moved), size: d.size + delta}
+}
+
+// of returns how the write moves t's entries, nil where it moves none.
+func (r relocation) of(t offsetTable) func(uint64) uint64 {
+	if r.d.elsewhere(t) {
+		return nil
+	}
+	return r.shift
+}
+
+// shiftedTableCount counts the tables rel moves an entry of, of those the skip predicate keeps.
+func shiftedTableCount(rel relocation, skip func(offsetTable) bool, groups ...[]offsetTable) int {
 	n := 0
 	for _, g := range groups {
 		for _, t := range g {
 			if skip != nil && skip(t) {
 				continue
 			}
-			if slices.ContainsFunc(t.entries, func(e uint64) bool { return e > uint64(insertion) }) {
+			if move := rel.of(t); move != nil && slices.ContainsFunc(t.entries, func(e uint64) bool { return move(e) != e }) {
 				n++
 			}
 		}
@@ -657,12 +784,12 @@ func shiftedTableCount(insertion int64, skip func(offsetTable) bool, groups ...[
 	return n
 }
 
-// appendShiftOp adds the report line for the offset tables a resize by delta moves an entry of.
-func appendShiftOp(ops []string, d *doc, delta, insertion int64, skip func(offsetTable) bool) []string {
-	if delta == 0 {
+// appendShiftOp adds the report line for the offset tables rel moves an entry of.
+func appendShiftOp(ops []string, d *doc, rel relocation, skip func(offsetTable) bool) []string {
+	if rel.shift == nil {
 		return ops
 	}
-	if n := shiftedTableCount(insertion, skip, d.offTables, d.auxTables); n > 0 {
+	if n := shiftedTableCount(rel, skip, d.offTables, d.auxTables); n > 0 {
 		ops = append(ops, fmt.Sprintf("%d offset table shift(s)", n))
 	}
 	return ops
@@ -671,18 +798,14 @@ func appendShiftOp(ops []string, d *doc, delta, insertion int64, skip func(offse
 // offsetPatch re-renders an offset table (a chunk-offset stco/co64, or a
 // sample-auxiliary saio) with every entry moved by shift, so the media resolves to its
 // new position after the metadata changed size.
-func offsetPatch(t offsetTable, shift func(uint64) (uint64, bool)) (edit, error) {
+func offsetPatch(t offsetTable, shift func(uint64) uint64) (edit, error) {
 	width := 4
 	if t.co64 {
 		width = 8
 	}
 	buf := make([]byte, len(t.entries)*width)
 	for i, e := range t.entries {
-		e, ok := shift(e)
-		if !ok {
-			return edit{}, fmt.Errorf("%w: an offset in %s does not resolve to a position in the rewritten file; it points inside the metadata region being replaced",
-				waxerr.ErrInvalidData, t.id())
-		}
+		e = shift(e)
 		if t.co64 {
 			binary.BigEndian.PutUint64(buf[i*8:], e)
 		} else {
@@ -691,29 +814,24 @@ func offsetPatch(t offsetTable, shift func(uint64) (uint64, bool)) (edit, error)
 				// but a version 0 saio widens to a version 1 saio, so "the file needs a co64"
 				// would be wrong for half the tables that reach here.
 				return edit{}, fmt.Errorf("%w: an offset in %s would exceed 4 GiB; the file needs 64-bit offset tables",
-					waxerr.ErrSizeTooLarge, t.id())
+					waxerr.ErrContentTooLarge, t.id())
 			}
 			binary.BigEndian.PutUint32(buf[i*4:], uint32(e))
 		}
 	}
-	// After the 4-byte version/flags, any per-box prefix (a saio's aux_info_type pair),
-	// and the 4-byte count.
-	entriesOff := t.offset + t.headerLen + 8 + t.entryPrefix
-	return edit{off: entriesOff, oldLen: int64(len(t.entries) * width), lit: buf}, nil
+	span := entrySpan(t)
+	return edit{off: span[0], oldLen: span[1] - span[0], lit: buf}, nil
 }
 
-// shiftOffset moves a chunk offset past the insertion point by delta, so the media chunk
-// resolves to its new position after the metadata changed size. Both the offset bytes
-// and the plan's result use it, so the two cannot disagree.
-func shiftOffset(e uint64, insertion, delta int64) (uint64, bool) {
-	if e > uint64(insertion) {
-		shifted := int64(e) + delta
-		if shifted < 0 {
-			return e, false
-		}
-		return uint64(shifted), true
+// entrySpan is where a table's entries lie: after the 4-byte version/flags, any per-box prefix (a
+// saio's aux_info_type pair), and the 4-byte count.
+func entrySpan(t offsetTable) [2]int64 {
+	width := int64(4)
+	if t.co64 {
+		width = 8
 	}
-	return e, true
+	off := t.offset + t.headerLen + 8 + t.entryPrefix
+	return [2]int64{off, off + int64(len(t.entries))*width}
 }
 
 // assemble turns the sorted, disjoint edits into a rewrite segment list: copy
@@ -750,7 +868,7 @@ func assemble(edits []edit, size int64) ([]bits.Segment, error) {
 }
 
 // operations describes the rewrite for the report.
-func operations(d *doc, lay layout, delta int64, pics int) []string {
+func operations(d *doc, lay layout, delta int64, rel relocation, pics int) []string {
 	var ops []string
 	switch {
 	case lay.created:
@@ -760,7 +878,7 @@ func operations(d *doc, lay layout, delta int64, pics int) []string {
 	default:
 		ops = append(ops, fmt.Sprintf("ilst rewrite (%+d bytes metadata)", delta))
 	}
-	ops = appendShiftOp(ops, d, delta, lay.regionStart, nil)
+	ops = appendShiftOp(ops, d, rel, nil)
 	if pics > 0 {
 		ops = append(ops, fmt.Sprintf("pictures: %d", pics))
 	}

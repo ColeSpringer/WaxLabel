@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"math"
+	"iter"
 	"unicode/utf16"
 
+	"github.com/colespringer/waxlabel/internal/bits"
+	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/waxerr"
 )
 
@@ -19,30 +21,59 @@ type object struct {
 	body []byte
 }
 
-// walkObjects splits a region into consecutive objects. Stops at the first that
-// will not fit. count > 0 caps how many are returned (Header child count).
-func walkObjects(b []byte, count int) []object {
-	var out []object
-	for pos := 0; pos+objectHeaderLen <= len(b); {
-		size := binary.LittleEndian.Uint64(b[pos+16 : pos+24])
-		if size < objectHeaderLen || size > uint64(len(b)-pos) {
-			break
-		}
-		var o object
-		copy(o.id[:], b[pos:pos+16])
-		o.body = b[pos+objectHeaderLen : pos+int(size)]
-		out = append(out, o)
-		pos += int(size)
-		if count > 0 && len(out) >= count {
-			break
-		}
-	}
-	return out
+// parent is a kind of object whose children are walked: its name, and the bytes of all such objects
+// in a parse that no object could be read from, warned once however many objects hold them.
+type parent struct {
+	name   string
+	unread int
 }
 
-// parseHeaderObject validates the leading Header Object and returns its children.
-// Prefix is object header + child count + two reserved bytes (30 bytes).
-func parseHeaderObject(b []byte) ([]object, error) {
+// warn appends the warning for the bytes of p no object could be read from.
+func (p parent) warn(ws []core.Warning) []core.Warning {
+	if p.unread == 0 {
+		return ws
+	}
+	return core.Warn(ws, core.WarnMalformedTagEntry,
+		fmt.Sprintf("%d byte(s) of the %s Object could not be read as objects", p.unread, p.name))
+}
+
+// walkObjects yields, by their sizes, the objects in b: the part of an object of kind p its children
+// fill, past the Header's count and reserved bytes or the Header Extension's reserved fields and
+// data size. It stops at a Data Object, never a header child but in reach of the window [parse]
+// reads for a header size past the end of the file; at the element limit, with a warning; and at
+// bytes that are not a whole object, which it adds to p's unread bytes.
+func (r *reading) walkObjects(p *parent, b []byte) iter.Seq[object] {
+	return func(yield func(object) bool) {
+		for n, pos := 0, 0; pos < len(b); n++ {
+			at := b[pos:]
+			if len(at) >= 16 && guid(at[:16]) == guidData {
+				return
+			}
+			size := uint64(0) // too few bytes for a prefix
+			if len(at) >= objectHeaderLen {
+				size = binary.LittleEndian.Uint64(at[16:24])
+			}
+			if size < objectHeaderLen || size > uint64(len(at)) {
+				p.unread += len(at)
+				return
+			}
+			if bits.CheckElementCap(n, r.maxElements, "ASF objects") != nil {
+				r.warnings = core.Warn(r.warnings, core.WarnElementCap,
+					"the "+p.name+" Object has more objects than the element limit allows; the rest are not read")
+				return
+			}
+			if !yield(object{id: guid(at[:16]), body: at[objectHeaderLen:size]}) {
+				return
+			}
+			pos += int(size)
+		}
+	}
+}
+
+// parseHeaderObject validates the leading Header Object and returns the bytes its children fill.
+// Prefix is object header + child count + two reserved bytes (30 bytes). The count is
+// not read: ffmpeg leaves its Marker Object out of it, so the header's size bounds the walk.
+func parseHeaderObject(b []byte) ([]byte, error) {
 	if len(b) < 30 {
 		return nil, fmt.Errorf("%w: ASF file shorter than a Header Object", waxerr.ErrInvalidData)
 	}
@@ -58,10 +89,7 @@ func parseHeaderObject(b []byte) ([]object, error) {
 	if size > uint64(len(b)) {
 		size = uint64(len(b)) // truncated: read what is present
 	}
-	// Clamp child count: on 32-bit, count > MaxInt32 becomes negative and walkObjects
-	// treats that as "no cap".
-	count := binary.LittleEndian.Uint32(b[24:28])
-	return walkObjects(b[30:size], int(min(count, math.MaxInt32))), nil
+	return b[30:size], nil
 }
 
 // utf16String decodes UTF-16LE up to the first NUL, as Windows reads a string: ASF counts the
