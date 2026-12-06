@@ -1,6 +1,7 @@
 package waxlabel_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -291,6 +293,23 @@ func ffmpegDecodedSamples(t *testing.T, path string, channels int) int {
 	return len(pcm) / 2 / channels
 }
 
+// An SV7 stream is as long as the frames a player plays, whether its header counts them or counts none:
+// ffmpeg decodes 40 frames of silence to 46,080 samples either way, reading on to the stream's end
+// where the count is 0, and the stream reads as long.
+func TestDifferentialSV7FrameCount(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	for _, count := range []uint32{40, 0} {
+		data := mpcSV7Silent(40, count)
+		path := filepath.Join(t.TempDir(), "silence.mpc")
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := mustParseBytes(t, data).Properties().First().TotalSamples, ffmpegDecodedSamples(t, path, 2); got != uint64(want) || want != 40*1152 {
+			t.Errorf("counting %d frames: %d samples, ffmpeg decodes %d", count, got, want)
+		}
+	}
+}
+
 // An MP3's length is what ffmpeg decodes: with the Info header libmp3lame writes, the frames less
 // the encoder's delay and padding; with no header, the whole frames its bytes hold at a constant
 // bitrate, or the frames themselves when the bitrate varies. ffprobe's own duration is no witness for
@@ -415,6 +434,21 @@ func TestDifferentialMP3JoinedDuration(t *testing.T) {
 	}
 }
 
+// A free-format stream joined behind an ordinary one counts toward the length. ffmpeg decodes no
+// free-format stream and only the first stream of such a join, so it witnesses that half, and the
+// samples mpg123 decodes from the free-format file, recorded beside it, the other.
+func TestDifferentialMP3FreeFormatJoin(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	path := filepath.Join(t.TempDir(), "joined.mp3")
+	if err := os.WriteFile(path, append(readFixture(t, notagsMP3), readFixture(t, freeformatMP3)...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := ffmpegDecodedSamples(t, notagsMP3, 1) + freeformatSamples
+	if got := mustParseFile(t, path).Properties().First().TotalSamples; got != uint64(want) {
+		t.Errorf("TotalSamples %d, want the %d ffmpeg decodes from notags.mp3 and mpg123 from the free-format file", got, want)
+	}
+}
+
 // ffprobeAudio reports the played sample rate, channel count and profile name of a
 // file's first audio stream.
 func ffprobeAudio(t *testing.T, path string) (rate, channels int, profile string) {
@@ -454,4 +488,80 @@ func equalFold(a, b string) bool {
 		}
 	}
 	return true
+}
+
+// ffmpegPCM is the 16-bit samples ffmpeg decodes from a file's first audio stream.
+func ffmpegPCM(t *testing.T, path string) []byte {
+	t.Helper()
+	pcm, err := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-i", path,
+		"-map", "0:a:0", "-f", "s16le", "-c:a", "pcm_s16le", "-").Output()
+	if err != nil {
+		t.Fatalf("ffmpeg decode %s: %v", path, err)
+	}
+	return pcm
+}
+
+// A file whose rewrite holds the bytes ahead of its audio in a GEOB frame of its leading tag plays as
+// the clean stream: ffmpeg decodes the same samples, and ffprobe's tags show none of the bytes the
+// frame holds. MP3 and ADTS behind a v2.3 tag, the GEOB its last frame, and a v2.4 one, its first;
+// FLAC behind a stray v2.4 tag read plain, whose GEOB carries a data-length indicator.
+func TestDifferentialKeptBytesInAFrame(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	requireTool(t, "ffprobe")
+	const marker = "kept bytes ahead of the audio "
+	kept := bytes.Repeat([]byte(marker), (70<<10)/len(marker)+1)
+	mp3, adts, flac := mp3Audio(t), readFixture(t, notagsAAC), readFixture(t, notagsFLAC)
+	for _, c := range []struct {
+		name     string
+		lead     []byte
+		stream   []byte
+		ext      string
+		geob     []byte
+		strayTag bool
+	}{
+		{"MP3, v2.3", testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title")), mp3, "mp3", keptFrame(3, kept), false},
+		{"MP3, v2.4", testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Tag Title")), mp3, "mp3", keptFrame(4, kept), false},
+		{"ADTS, v2.3", testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title")), adts, "aac", keptFrame(3, kept), false},
+		{"ADTS, v2.4", testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Tag Title")), adts, "aac", keptFrame(4, kept), false},
+		{"FLAC, a stray v2.4 tag read plain", testfile.ID3v2(4, plainFrames()), flac, "flac", keptFramePlain(kept), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			src := slices.Concat(declaring(c.lead, len(kept)+len(c.stream)+1000), kept, c.stream)
+			ed := mustParseBytes(t, src).Edit().Set(tag.Album, "Edited")
+			plan, err := ed.Prepare(wl.WithVerifyEssence())
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := applyToBytes(t, src, plan)
+			if !bytes.Contains(out, c.geob) {
+				t.Fatal("setup: the rewrite does not hold the bytes ahead of the audio in a GEOB frame")
+			}
+			dir := t.TempDir()
+			written, clean := filepath.Join(dir, "written."+c.ext), filepath.Join(dir, "clean."+c.ext)
+			if c.strayTag {
+				// The FLAC rewrite also writes the album into the stream's own comments.
+				clean = filepath.Join(dir, "clean-edited."+c.ext)
+				out := out[bytes.Index(out, []byte("fLaC")):]
+				if err := os.WriteFile(clean, out, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(clean, c.stream, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(written, out, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if got, want := ffmpegPCM(t, written), ffmpegPCM(t, clean); len(want) == 0 || !bytes.Equal(got, want) {
+				t.Errorf("ffmpeg decodes %d bytes of samples, want the clean stream's %d", len(got), len(want))
+			}
+			probe, err := exec.Command("ffprobe", "-hide_banner", "-loglevel", "error", "-show_entries",
+				"format_tags:stream_tags", "-of", "json", written).Output()
+			if err != nil {
+				t.Fatalf("ffprobe: %v", err)
+			}
+			if bytes.Contains(probe, []byte(strings.TrimSpace(marker))) || !bytes.Contains(probe, []byte("Edited")) {
+				t.Errorf("ffprobe's tags hold the kept bytes, or not the edit:\n%.2000s", probe)
+			}
+		})
+	}
 }

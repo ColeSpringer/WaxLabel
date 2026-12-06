@@ -440,8 +440,50 @@ func (s sparse) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
-// Eight of the largest ID3v2 tags, more than 2 GiB, between two joined ADTS streams are passed by
-// their headers: the walk goes on where the second stream starts, on 32-bit platforms too.
+// A tag between joined ADTS streams ends where its frames and padding end, as a leading tag does,
+// where frames of the stream open there and run on, frame by frame, to where its size lands: 180
+// frames behind a tag three frames over read 180, and a tag over a whole stream, landing on the
+// first frame of the next, hides none of it. A frame that runs on past where the size lands, or
+// frames of another stream, leave the tag as long as it declares. The tag lies inside the 64 KiB the
+// walk reads at a time or runs on past them.
+func TestAACJointTagOverstatingHidesNoStream(t *testing.T) {
+	samples := func(b []byte) uint64 { return mustParseBytes(t, b).Properties().First().TotalSamples }
+	over := func(n int) []byte {
+		tg := testfile.ID3v2(4, make([]byte, 90))
+		copy(tg[6:10], testfile.Syncsafe(90+n))
+		return tg
+	}
+	bare, b, c := adtsStream(2, 180, 200), adtsStream(2, 20, 200), adtsStream(2, 25, 200)
+	mono := adtsStream(1, 20, 200) // of another channel configuration
+	for _, ahead := range []struct {
+		name string
+		data []byte
+	}{
+		{"inside a read", adtsStream(2, 20, 200)},
+		// The tag opens 124 bytes short of the end of the walk's first 64 KiB.
+		{"running on past a read", adtsStream(2, 316, 200)},
+	} {
+		for _, s := range []struct {
+			name   string
+			tag    []byte
+			behind []byte
+			want   uint64 // the samples past the tag
+		}{
+			{"180 frames behind a tag three frames over", over(3 * 207), bare, 180 * 1024},
+			{"a tag over a whole stream", over(len(b)), slices.Concat(b, c), 45 * 1024},
+			{"a tag over a whole stream and part of a frame", over(len(b) + 100), slices.Concat(b, c), 0},
+			{"a tag over frames of another stream", over(len(mono)), slices.Concat(mono, c), 25 * 1024},
+		} {
+			if got, want := samples(slices.Concat(ahead.data, s.tag, s.behind)), samples(ahead.data)+s.want; got != want {
+				t.Errorf("%s, %s: %d samples, want %d", ahead.name, s.name, got, want)
+			}
+		}
+	}
+}
+
+// Eight of the largest ID3v2 tags, more than 2 GiB, between two joined ADTS streams are passed, the
+// zero padding they hold reaching their sizes: the walk goes on where the second stream starts, on
+// 32-bit platforms too.
 func TestAACJoinPastTwoGiBOfTags(t *testing.T) {
 	frames := adtsStream(2, 2, 0)
 	src := sparse{pieces: map[int64][]byte{0: frames}}

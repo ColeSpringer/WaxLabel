@@ -19,19 +19,27 @@ type LintFix struct {
 //   - stray-leading-id3 / trailing-id3v1 / legacy-ape: strip legacy containers
 //     ([WithLegacyPolicy] [LegacyStrip]) only when fully redundant with the
 //     canonical set: a key, a value under a shared key, or opaque content that
-//     only a legacy container holds keeps it. An explicit [LegacyStrip] strips
-//     unconditionally with a warning; this plan never triggers it.
+//     only a legacy container holds keeps it, as does a codec that refuses the
+//     strip. An explicit [LegacyStrip] strips whatever values they alone hold,
+//     with a warning; this plan never triggers it.
 //
 // The fix is planned for a file that refuses every write too, so that preparing
-// it reports the refusal; [Finding.Fixable] is false there.
+// it reports the refusal; [Finding.Fixable] is false there. On a file only a
+// legacy strip is written to (Capabilities.StripOnlyReason), or whose tags are
+// read-only (Capabilities.TagsReadOnlyReason), it is what a plan of the file
+// takes, the strip alone where the rest would be refused.
 //
 // No other findings are acted on. Derived from the parsed document only.
 func (d *Document) PlanLintFix() LintFix {
-	var out LintFix
 	if d.zero() {
-		return out
+		return LintFix{}
 	}
-	fix := d.safeFix(d.findings())
+	return d.lintFixOf(d.fixFor(d.findings()))
+}
+
+// lintFixOf is the patch and options that apply fix.
+func (d *Document) lintFixOf(fix safeFix) LintFix {
+	var out LintFix
 	if fix.encoder {
 		// Keep clean ENCODER values; clear when all are stamps.
 		switch {

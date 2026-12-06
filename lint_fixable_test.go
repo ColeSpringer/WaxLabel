@@ -1,6 +1,7 @@
 package waxlabel
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -134,6 +135,32 @@ func TestLegacyValueOfItsOwn(t *testing.T) {
 	} {
 		if got := legacyValueOfItsOwn(c.fams); got != c.want {
 			t.Errorf("%s: %v, want %v", name, got, c.want)
+		}
+	}
+}
+
+// A lint fix is saved to a file whose writes must strip its legacy containers only when the fix
+// strips them, and to one whose tags are read-only only when it leaves the stamps alone; to a
+// read-only file or one with no audio, none is.
+func TestLintFixWritable(t *testing.T) {
+	stripOnly := core.Capabilities{}.WithStripOnlyReason(errors.New("a rewrite that keeps the tag is refused"))
+	tagsReadOnly := core.Capabilities{}.WithTagsReadOnlyReason(errors.New("a rewrite of the tags is refused"))
+	for name, c := range map[string]struct {
+		caps    core.Capabilities
+		noAudio bool
+		fix     safeFix
+		want    bool
+	}{
+		"a writable file, a fix that keeps the containers":          {core.Capabilities{}, false, safeFix{encoder: true}, true},
+		"a file writes must strip, a fix that strips":               {stripOnly, false, safeFix{stripLegacy: true, encoder: true}, true},
+		"a file writes must strip, a fix that keeps the containers": {stripOnly, false, safeFix{encoder: true}, false},
+		"a file whose tags are read-only, a fix that strips alone":  {tagsReadOnly, false, safeFix{stripLegacy: true}, true},
+		"a file whose tags are read-only, a fix of the stamps":      {tagsReadOnly, false, safeFix{stripLegacy: true, encoder: true}, false},
+		"a read-only file, a fix that strips":                       {core.Capabilities{ReadOnly: true}, false, safeFix{stripLegacy: true}, false},
+		"no audio, a fix that strips":                               {core.Capabilities{}, true, safeFix{stripLegacy: true}, false},
+	} {
+		if got := fixWritable(c.caps, c.noAudio, c.fix); got != c.want {
+			t.Errorf("%s: writable %v, want %v", name, got, c.want)
 		}
 	}
 }

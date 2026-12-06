@@ -25,10 +25,7 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 	if !core.EqualChapters(base.Chapters, edited.Chapters) {
 		return nil, fmt.Errorf("%w: the Musepack writer copies the chapter packets verbatim and cannot apply a chapter change", waxerr.ErrUnsupportedTag)
 	}
-	w := tail.TrailingWrite{
-		Format: core.FormatMusepack, Trailer: d.trailer, Leading: d.leadingID3, StreamAt: d.streamAt,
-	}
-	return tail.PlanTrailingWrite(w, base, edited, opts, func(tp tail.TrailerPlan, audioStart, audioEnd int64) *core.Media {
+	return tail.PlanTrailingWrite(d.TrailingWrite(), base, edited, opts, func(tp tail.TrailerPlan, audioStart, audioEnd int64) *core.Media {
 		return buildResult(edited, d, tp, audioStart, audioEnd)
 	})
 }

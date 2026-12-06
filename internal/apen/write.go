@@ -19,8 +19,7 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 	if !ok || d == nil {
 		return nil, fmt.Errorf("apen: edited media has no Monkey's Audio native document")
 	}
-	w := tail.TrailingWrite{Format: core.FormatMonkeysAudio, Trailer: d.trailer, Leading: d.leadingID3, StreamAt: d.streamAt}
-	return tail.PlanTrailingWrite(w, base, edited, opts, func(tp tail.TrailerPlan, audioStart, audioEnd int64) *core.Media {
+	return tail.PlanTrailingWrite(d.TrailingWrite(), base, edited, opts, func(tp tail.TrailerPlan, audioStart, audioEnd int64) *core.Media {
 		return buildResult(edited, tp, audioStart, audioEnd)
 	})
 }

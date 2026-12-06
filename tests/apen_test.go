@@ -142,6 +142,20 @@ func legacyAPEHeader(version uint16, compressionLevel, formatFlags, channels uin
 	return b
 }
 
+// legacyAPEStream is a 3.97 stream of frames frames of size bytes each behind its seek table, which
+// places each from the stream's start; their bytes differ with seed.
+func legacyAPEStream(frames, size, seed int) []byte {
+	b := legacyAPEHeader(3970, 2000, 0, 2, 44100, uint32(frames), 1000)
+	first := len(b) + 4*frames
+	for i := range frames {
+		b = binary.LittleEndian.AppendUint32(b, uint32(first+i*size))
+	}
+	for i := range frames * size {
+		b = append(b, byte(i*7+i>>8+seed))
+	}
+	return b
+}
+
 // pre-3.98 layout: the geometry comes from the inline fields, and the frame size from the version,
 // so the sample count is (frames-1)*blocksPerFrame + finalFrameBlocks.
 func TestMonkeysAudioLegacyHeader(t *testing.T) {

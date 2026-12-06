@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"fmt"
 
-	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/tail"
 )
@@ -51,65 +49,72 @@ func (Codec) UnitLen(window []byte) (int, bool) {
 	return int(h.totalLen()), err == nil
 }
 
-// SameStream reports whether a and b open with blocks ([core.Chainer]). Every block's header is
-// confirmed on its own, so none is cut off from the stream by a damaged successor.
-func (c Codec) SameStream(a, b []byte) bool {
-	_, okA := c.UnitLen(a)
-	_, okB := c.UnitLen(b)
-	return okA && okB
+// SameStream reports whether the blocks a and b open with, a ahead of b, are of one stream
+// ([core.Chainer]): b is of a's version and [streamFlags], and its index does not go back, a's sample
+// group's where a is not that group's final block nor b an initial one, else a later group's. A block
+// of no samples holds the stream's metadata and belongs at any index.
+func (Codec) SameStream(a, b []byte) bool {
+	f, errA := parseBlockHeader(a, 0)
+	h, errB := parseBlockHeader(b, 0)
+	switch {
+	case errA != nil || errB != nil || h.version != f.version || h.flags&streamFlags != f.flags&streamFlags:
+		return false
+	case f.blockSamples == 0 || h.blockSamples == 0:
+		return true
+	case h.blockIndex == f.blockIndex:
+		return f.flags&flagFinalBlock == 0 && h.flags&flagInitialBlock == 0
+	}
+	return h.blockIndex > f.blockIndex
 }
 
-// damagedBlockAhead says why a strip of what lies ahead of the stream at streamAt, whose first block
-// is first, would drop a block of it: a block there whose marker is damaged, found by a stated
-// length that lands on streamAt ([Codec.StatedLen]) or, whatever its size, by the rest of its
-// header ([blockHeader.ahead]), as when the stream's first block is damaged behind a tag whose last
-// frame runs on into it. It is "" when no such block lies within the 1 MiB ahead of streamAt.
-func damagedBlockAhead(src core.ReaderAtSized, streamAt int64, first blockHeader, limit int64) (string, error) {
-	n := min(streamAt, 1<<20)
-	if limit > 0 {
-		n = min(n, limit)
+// OpensStream reports whether window opens with a block at index 0, which begins a stream
+// ([core.StreamEnder]).
+func (Codec) OpensStream(window []byte) bool {
+	h, err := parseBlockHeader(window, 0)
+	return err == nil && h.blockIndex == 0
+}
+
+// EndsStream reports whether window opens with the final block of the sample group whose samples
+// reach the total first, a stream's first block, states; stated is false where first states none
+// ([core.StreamEnder]).
+func (Codec) EndsStream(first, window []byte) (ends, stated bool) {
+	f, err := parseBlockHeader(first, 0)
+	total := f.statedTotal()
+	if err != nil || total == 0 {
+		return false, false
 	}
-	if n < blockHeaderLen {
-		return "", nil
+	h, err := parseBlockHeader(window, 0)
+	return err == nil && h.flags&flagFinalBlock != 0 && h.blockIndex+uint64(h.blockSamples) == total, true
+}
+
+// DamagedAhead reports whether window opens with a block whose marker or size is damaged that is of
+// the stream of the block head opens with, which may be damaged too, gap bytes behind it, and leads
+// into that block ([blockHeader.leadsInto]), or with a whole block, head's whole too, whose samples
+// end ahead of head's ([blockHeader.inSequence]), short of a total it states at index 0, its stated
+// end short of head: the bytes between hold a block damaged past its header fields
+// ([core.UnitStater]).
+func (Codec) DamagedAhead(window, head []byte, gap int) bool {
+	// The versions are compared first: the search asks at every offset.
+	if gap < blockHeaderLen || len(window) < blockHeaderLen || len(head) < blockHeaderLen || window[8] != head[8] || window[9] != head[9] {
+		return false
 	}
-	from := streamAt - n
-	window, err := bits.ReadSlice(src, from, n, n)
-	if err != nil {
-		return "", err
+	if x, err := parseBlockHeader(window, 0); err == nil {
+		h, err := parseBlockHeader(head, 0)
+		return err == nil && x.blockSamples > 0 && x.totalLen() < int64(gap) &&
+			x.inSequence(h, x.blockIndex+uint64(x.blockSamples), x.statedTotal())
 	}
-	// Both tests read a version this reader supports, whose high byte every supported version
-	// shares, so a block is looked for only where that byte lies.
-	for k := 9; k < len(window); k++ {
-		i := bytes.IndexByte(window[k:], byte(minVersion>>8))
-		if i < 0 {
-			break
-		}
-		k += i
-		p := k - 9
-		if p+blockHeaderLen > len(window) {
-			break
-		}
-		if string(window[p:p+4]) == blockMagic {
-			continue
-		}
-		if size, ok := (Codec{}).StatedLen(window[p:]); ok && from+int64(p+size) == streamAt || first.ahead(window[p:]) {
-			return fmt.Sprintf("a WavPack block whose marker is damaged lies %d bytes in, ahead of the stream, inside the bytes a strip of the leading ID3v2 tag would drop", from+int64(p)), nil
-		}
-	}
-	return "", nil
+	h, ok := damagedHeader(window)
+	return ok && h.leadsInto(fields(head))
 }
 
 // StatedLen is the length the block window opens with states past its marker, damaged or not
 // ([core.UnitStater]): its version must be one this reader supports and its size cover its header.
 func (Codec) StatedLen(window []byte) (int, bool) {
-	if len(window) < blockHeaderLen {
+	h, ok := damagedHeader(window)
+	if !ok || h.blockSize < blockHeaderLen-8 || h.blockSize > 1<<30 {
 		return 0, false
 	}
-	size, version := binary.LittleEndian.Uint32(window[4:8]), binary.LittleEndian.Uint16(window[8:10])
-	if version < minVersion || version > maxVersion || size < blockHeaderLen-8 || size > 1<<30 {
-		return 0, false
-	}
-	return int(size) + 8, true
+	return int(h.totalLen()), true
 }
 
 // Parse reads metadata from src into a Media.
@@ -118,8 +123,8 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 }
 
 // Capabilities is APEv2's shared definition. Trailing ID3v1 adds no capability.
-func (Codec) Capabilities(m *core.Media, _ core.WriteOptions) core.Capabilities {
-	return tail.Capabilities(core.FormatWavPack, m)
+func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabilities {
+	return tail.Capabilities(core.FormatWavPack, m, opts)
 }
 
 // EssenceExtent returns wavpack-v2 and decoder-critical fields from the first

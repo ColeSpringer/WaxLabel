@@ -127,7 +127,7 @@ func (d *Document) Lint() []Finding {
 		return nil
 	}
 	out, legacyOnly := d.findings()
-	d.markFixable(out, d.safeFix(out, legacyOnly))
+	d.markFixable(out, d.fixFor(out, legacyOnly))
 	return out
 }
 
@@ -168,7 +168,7 @@ func (d *Document) safeFix(fs []Finding, legacyOnly []tag.Key) safeFix {
 		case "inherited-encoder":
 			fix.encoder = true
 		case "stray-leading-id3", "trailing-id3v1", "legacy-ape":
-			fix.stripLegacy = len(legacyOnly) == 0 && !d.HasOpaqueLegacyContent() && !legacyValueOfItsOwn(d.media.Families)
+			fix.stripLegacy = len(legacyOnly) == 0 && !d.HasOpaqueLegacyContent() && !legacyValueOfItsOwn(d.media.Families) && stripRefusal(d.media) == nil
 		}
 	}
 	if fix.encoder {
@@ -204,6 +204,38 @@ func (d *Document) safeFix(fs []Finding, legacyOnly []tag.Key) safeFix {
 	return fix
 }
 
+// fixFor is safeFix narrowed, on a file only a legacy strip is written to
+// ([Capabilities.StripOnlyReason]) or whose tags are read-only ([Capabilities.TagsReadOnlyReason]),
+// to what a plan of the file takes: a codec may refuse a strip that writes more, as Ogg does one
+// that rebuilds the header pages over bytes the read passed over, so a fix so refused is the strip
+// alone, and none where that is refused too.
+func (d *Document) fixFor(fs []Finding, legacyOnly []tag.Key) safeFix {
+	fix := d.safeFix(fs, legacyOnly)
+	caps := d.Capabilities()
+	if !fix.stripLegacy || caps.StripOnlyReason() == nil && caps.TagsReadOnlyReason() == nil || d.fixPlans(fix) {
+		return fix
+	}
+	if strip := (safeFix{stripLegacy: true}); d.fixPlans(strip) {
+		return strip
+	}
+	return safeFix{}
+}
+
+// fixPlans reports whether a plan of the lint fix that applies fix is made for d's file.
+func (d *Document) fixPlans(fix safeFix) bool {
+	lf := d.lintFixOf(fix)
+	_, err := d.Edit().Apply(lf.Patch).Prepare(lf.Options...)
+	return err == nil
+}
+
+// stripRefusal is why the codec refuses a legacy strip of m's file where it writes it otherwise.
+func stripRefusal(m *core.Media) error {
+	if r, ok := m.Native.(core.StripRefuser); ok {
+		return r.RefuseStrip()
+	}
+	return nil
+}
+
 // legacyValueOfItsOwn reports a legacy container holding, under a key the tags hold too, a
 // value they do not. A transcoder stamp is no such value: the fix exists to remove those.
 func legacyValueOfItsOwn(fams []core.FamilyValue) bool {
@@ -213,9 +245,10 @@ func legacyValueOfItsOwn(fams []core.FamilyValue) bool {
 }
 
 // markFixable sets Fixable on the findings fix removes. On a file no edit can be saved to (a
-// read-only format or stream, no audio) that is none.
+// read-only format or stream, no audio), or one only a legacy strip is saved to where fix does not
+// strip, that is none.
 func (d *Document) markFixable(fs []Finding, fix safeFix) {
-	writable := !d.Capabilities().ReadOnly && !hasNoAudioWarning(d.media)
+	writable := fixWritable(d.Capabilities(), hasNoAudioWarning(d.media), fix)
 	for i := range fs {
 		switch fs[i].Code {
 		case "inherited-encoder":
@@ -230,6 +263,14 @@ func (d *Document) markFixable(fs []Finding, fix safeFix) {
 			fs[i].Fixable = writable && fs[i].Key == tag.Encoder && fix.stamped && len(fix.left) <= 1
 		}
 	}
+}
+
+// fixWritable reports whether fix can be saved to a file of caps, which has no audio where
+// noAudio: one that is not read-only, where a fix that keeps the legacy containers is refused
+// ([core.Capabilities.StripOnlyReason]) only if fix strips them, and one that changes the tags
+// ([core.Capabilities.TagsReadOnlyReason]) only if fix leaves the stamps alone.
+func fixWritable(caps core.Capabilities, noAudio bool, fix safeFix) bool {
+	return !caps.ReadOnly && !noAudio && (caps.StripOnlyReason() == nil || fix.stripLegacy) && (caps.TagsReadOnlyReason() == nil || !fix.encoder)
 }
 
 // settles reports whether the fix leaves no entry of key in conflict.
@@ -337,13 +378,14 @@ func lintLegacyOnly(keys []tag.Key) []Finding {
 		Message: fmt.Sprintf("%d tag(s) present only in a legacy container; see dump --native", len(keys))}}
 }
 
-// lintOpaqueLegacy reports non-tag legacy content that keeps the container on --fix.
+// lintOpaqueLegacy reports legacy content the canonical view does not show, which keeps the container
+// on --fix.
 func lintOpaqueLegacy(opaque bool) []Finding {
 	if !opaque {
 		return nil
 	}
 	return []Finding{{Severity: LintInfo, Code: "legacy-opaque-content",
-		Message: "a legacy container holds non-tag content (picture, chapter, binary item, Lyrics3 block, leading bytes, or unreadable bytes) not shown; see dump --native"}}
+		Message: "a legacy container holds content not shown (picture, chapter, binary item, Lyrics3 block, chained tag, leading bytes, or unreadable bytes); see dump --native"}}
 }
 
 // Shared wording for duplicate-picture / multiple-front-covers (lint and editor).

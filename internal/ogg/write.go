@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
@@ -47,7 +48,7 @@ func (c Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Wri
 	gain := edited.Properties.First().OutputGain
 	gainChanged := d.kind == kindOpus && gain != base.Properties.First().OutputGain
 	stripLegacy := opts.Legacy == core.LegacyStrip
-	legacyChange := stripLegacy && (len(d.leadingID3) > 0 || d.layout.HasTags())
+	legacyChange := stripLegacy && (len(d.stray.Raw) > 0 || d.layout.HasTags())
 	// headerChanged: the comment header is rebuilt. Chapters/synced-lyrics-only edits count.
 	headerChanged := tagsChanged || picturesChanged || chaptersChanged || syncedLyricsChanged || vendorChanged || unreadRemoved
 
@@ -62,13 +63,23 @@ func (c Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Wri
 	if err := d.refuseWrite(); err != nil {
 		return nil, err
 	}
-	if gainChanged && len(d.idPacket) < 18 {
-		return nil, fmt.Errorf("%w: OpusHead is %d bytes; it holds no output gain to patch", waxerr.ErrInvalidData, len(d.idPacket))
+	if stripLegacy {
+		if err := d.layout.StripRefusal(); err != nil {
+			return nil, err
+		}
+	} else if _, stripOnly := d.refusals(); stripOnly != nil {
+		return nil, stripOnly
+	}
+	if gainChanged && !d.holdsGain() {
+		return nil, d.noGain()
 	}
 
 	// A gain or legacy-tag change alone: no header re-pagination.
 	if !headerChanged {
 		return d.keptHeaderPlan(edited, gain, gainChanged, stripLegacy, report), nil
+	}
+	if err := d.rebuildRefusal(); err != nil {
+		return nil, err
 	}
 
 	// Rebuild comments: tags, owned chapters/synced lyrics, then picture comments.
@@ -242,9 +253,19 @@ func (c Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Wri
 	}, nil
 }
 
-// refuseWrite is why d cannot be rewritten: a stream shape that cannot be edited safely. Plan
-// refuses with it and the capabilities report it.
+// refuseWrite is why d cannot be rewritten: a stream shape that cannot be edited safely
+// ([doc.streamRefusal]), or its stray tag and the bytes the read passed over refusing every write
+// ([doc.refusals]). Plan refuses with it and the capabilities report it.
 func (d *doc) refuseWrite() error {
+	if err := d.streamRefusal(); err != nil {
+		return err
+	}
+	readOnly, _ := d.refusals()
+	return readOnly
+}
+
+// streamRefusal is why no rewrite of d's stream shape is safe, a legacy strip among them.
+func (d *doc) streamRefusal() error {
 	switch {
 	case d.chained:
 		return fmt.Errorf("%w: refusing to rewrite an Ogg file of chained streams", waxerr.ErrChainedStream)
@@ -266,6 +287,51 @@ func (d *doc) refuseWrite() error {
 			waxerr.ErrUnalignedStream, between, core.ResyncWindow)
 	}
 	return nil
+}
+
+// refusals says which rewrites of d its stray tag refuses ([id3.Stray.Refusals]): one that keeps it
+// (stripOnly), or every one (readOnly). Bytes the read passed over refuse a write that rebuilds the
+// header pages ([doc.rebuildRefusal]), and every one where no write that rebuilds none is left: no
+// output gain to change, and a strip refused or with nothing to remove.
+func (d *doc) refusals() (readOnly, stripOnly error) {
+	strip := d.layout.StripRefusal()
+	if readOnly, stripOnly = d.stray.Refusals(strip); readOnly != nil || stripOnly != nil {
+		return readOnly, stripOnly
+	}
+	switch {
+	case d.passedGap == "", d.holdsGain():
+		return nil, nil
+	case strip != nil:
+		return fmt.Errorf("%w: %s; refusing a rewrite, and %s", waxerr.ErrInvalidData, d.passedGap, core.RefusalText(strip)), nil
+	case len(d.stray.Raw) == 0 && !d.layout.HasTags():
+		return fmt.Errorf("%w: %s; cannot rewrite safely", waxerr.ErrInvalidData, d.passedGap), nil
+	}
+	return nil, nil
+}
+
+// noGain is why d's OpusHead takes no output gain: it is too short to hold one.
+func (d *doc) noGain() error {
+	return fmt.Errorf("%w: OpusHead is %d bytes; it holds no output gain to patch", waxerr.ErrInvalidData, len(d.idPacket))
+}
+
+// rebuildRefusal is why a write of d that rebuilds the header pages, as a change of its tags does,
+// is refused: bytes among them that the read passed over ([doc.pagesPassedOver]), which such a write
+// could complete. One that rebuilds none, an output-gain change or a legacy strip, adds no byte
+// behind them, so the page they open stays cut; a gain change rebuilds none only where it leaves
+// the R128 gain tags alone, which it otherwise rebases. nil where none are.
+func (d *doc) rebuildRefusal() error {
+	if d.passedGap == "" {
+		return nil
+	}
+	var kept []string
+	if d.holdsGain() {
+		kept = append(kept, "an output-gain change that leaves any R128 gain tag alone (WithKeepR128Gains, --keep-r128)")
+	}
+	if (len(d.stray.Raw) > 0 || d.layout.HasTags()) && d.layout.StripRefusal() == nil {
+		kept = append(kept, "a legacy strip")
+	}
+	return fmt.Errorf("%w: %s; refusing to rebuild the header pages, as a change of the tags does; %s rebuilds none and is written",
+		waxerr.ErrInvalidData, d.passedGap, strings.Join(kept, " or "))
 }
 
 // writeAllocLimit: per-header-packet ceiling, floored at the largest existing header
@@ -303,19 +369,21 @@ func (d *doc) keptHeaderPlan(edited *core.Media, gain int, gainChanged, strip bo
 	return &core.WritePlan{Segments: segs, Report: report, Result: result}
 }
 
-// leadingSegments copies what precedes the first page, and names what becomes of a leading
-// ID3v2 tag: a strip takes it and the bytes behind it.
+// leadingSegments writes what precedes the first page, a stray tag's size true
+// ([id3.Stray.Head]), and names what becomes of a leading ID3v2 tag: a strip takes it and the
+// bytes behind it.
 func (d *doc) leadingSegments(strip bool, report *core.WriteReport) []bits.Segment {
 	switch {
 	case d.streamStart == 0:
 		return nil
-	case len(d.leadingID3) > 0 && strip:
-		report.Operations = append(report.Operations, core.LeadingStripOp(int64(len(d.leadingID3)), d.streamStart))
+	case len(d.stray.Raw) > 0 && strip:
+		report.Operations = append(report.Operations, core.LeadingStripOp(int64(len(d.stray.Raw)), d.streamStart))
 		return nil
-	case len(d.leadingID3) > 0:
+	case len(d.stray.Raw) > 0:
 		report.Operations = append(report.Operations, "leading ID3v2 preservation")
+		report.Operations = append(report.Operations, d.stray.Operations()...)
 	}
-	return []bits.Segment{bits.Copy(0, d.streamStart)}
+	return d.stray.Head(d.streamStart)
 }
 
 // appendTail adds what follows the stream: the junk always, the legacy tags unless strip.
@@ -340,7 +408,8 @@ func (d *doc) buildCommentPacket(vendor string, comments []vorbis.Comment) []byt
 }
 
 // buildResult builds the plan's result: the canonical view a fresh parse of the output reads, and
-// the audio page bodies, which the rewrite moves by shift without changing them.
+// the audio page bodies, which the rewrite moves by shift without changing them. As in the parse, an
+// empty body is no range.
 func buildResult(edited *core.Media, base *doc, newComments []vorbis.Comment, shift int64) *core.Media {
 	tags, _ := vorbis.Project(newComments)
 	media := &core.Media{
@@ -354,6 +423,9 @@ func buildResult(edited *core.Media, base *doc, newComments []vorbis.Comment, sh
 		AudioEnd:     base.audioEnd + shift,
 	}
 	for _, ap := range base.audioPages {
+		if ap.bodyLen == 0 {
+			continue
+		}
 		start := ap.bodyOff() + shift
 		media.AudioRanges = append(media.AudioRanges, [2]int64{start, start + ap.bodyLen})
 	}

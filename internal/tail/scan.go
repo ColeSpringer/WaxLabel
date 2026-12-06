@@ -6,6 +6,7 @@ package tail
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"slices"
 
@@ -13,6 +14,7 @@ import (
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/id3"
+	"github.com/colespringer/waxlabel/waxerr"
 )
 
 // Scan takes at most maxRegions tags, each ID3v1 block counting as one, and searches the
@@ -78,37 +80,57 @@ type Layout struct {
 	// misplaced is an APE footer where the peel stopped that places its tag's start below the
 	// floor: Off is that start.
 	misplaced Region
+	// stripMoves is why the tail a strip leaves is refused, for a reason [reread] names
+	// ([Layout.StripRefusal]).
+	stripMoves string
+	// spent records that the scan took as many tags as it takes, so the bytes before them went
+	// unsearched, which a strip, taking tags out, may search.
+	spent bool
 }
 
 // AudioEnd reports where a codec's audio ends in src, given boundary, the offset where the regions
 // Scan peeled from the end of the file begin. A negative end means the codec cannot tell. src is the
-// file, or the view of it without its tags that [ScanLegacy] asks over: every read goes through it.
+// file, which is asked first, or a view of it as a write lays its tail out: every read goes through
+// it.
 type AudioEnd func(src core.ReaderAtSized, boundary int64) (int64, error)
 
-// Scan reads the tail of src, size bytes long. floor is the end of the first audio unit or header,
-// and no region starts before it. Scan peels tags off the end of the file in any order, reading an
-// APE footer as leniently as [ape.ParseAt] does. A footer whose tag would start below floor stops
-// the peel, and [Warnings] reports it. end, nil when the codec cannot tell, says where the audio
-// ends. The stretch from there to the peeled tags holds APE tags and junk. Without an end, or with
-// one below floor or past the peeled tags, the stretch starts at floor and the bytes before its
-// first tag stay audio. In the stretch, tags are found by [ape.Search], by a header record where a
-// known end or a found tag ends, and by a footer where a found tag starts. Every read is refused
-// over limit with [waxerr.ErrSizeTooLarge], and so is a search whose candidates' items pass it
-// together; a read past the end of the file finds nothing, and one that fails inside it is an
-// error.
-func Scan(src core.ReaderAtSized, size, floor, limit int64, maxElements int, end AudioEnd) (Layout, error) {
-	return scan(src, size, floor, limit, maxElements, end, false)
+// Scan reads the tail of src, size bytes long, of a stream whose audio starts at start. floor is the
+// end of the first audio unit or header, and no region starts before it. Scan peels tags off the end
+// of the file in any order, reading an APE footer as leniently as [ape.ParseAt] does. A footer whose
+// tag would start below floor stops the peel, and [Warnings] reports it. end, nil when the codec
+// cannot tell, says where the audio ends. The stretch from there to the peeled tags holds APE tags
+// and junk. Without an end, or with one below floor or past the peeled tags, the stretch starts at
+// floor and the bytes before its first tag stay audio. In the stretch, tags are found by
+// [ape.Search], by a header record where a known end or a found tag ends, and by a footer where a
+// found tag starts. Every read is refused over limit with [waxerr.ErrSizeTooLarge], and so is a
+// search whose candidates' items pass it together; a read past the end of the file finds nothing,
+// and one that fails inside it is an error. A tag the stretch holds is one a strip takes out from
+// among the junk, joining what lay around it, so the tail is read again as a strip leaves it
+// ([Layout.StripRefusal]).
+func Scan(src core.ReaderAtSized, size, start, floor, limit int64, maxElements int, end AudioEnd) (Layout, error) {
+	return scan(src, size, start, floor, limit, maxElements, end, false, true)
 }
 
 // ScanLegacy scans as [Scan] does for a stream whose every tail tag is legacy, which a strip removes
 // leaving the audio and the junk. Its search starts at floor even when end is known, and a tag it
 // finds below that end wins over the audio the codec claims there: the audio ends at the tag, as
-// with an unknown end. When the stretch before the peeled tags holds a tag, end is asked again over
-// the file without the tags, as a strip leaves it, and the junk the audio then runs into stays in the
-// essence: the essence does not depend on the tags being there, so a strip keeps the digest and the
-// plan of one predicts what the stripped file reads.
-func ScanLegacy(src core.ReaderAtSized, size, floor, limit int64, maxElements int, end AudioEnd) (Layout, error) {
-	return scan(src, size, floor, limit, maxElements, end, true)
+// with an unknown end. When the stretch before the peeled tags holds a tag, end is asked again, last,
+// over the file without the tags, as a strip leaves it, and the junk the audio then runs into stays
+// in the essence: the essence does not depend on the tags being there, so a strip keeps the digest
+// and the plan of one predicts what the stripped file reads. A strip reads the tail otherwise than
+// the file does where the stretch holds a tag, as [Scan] has it, and also where the scan took as many
+// tags as it takes, which a strip gives back to search the stretch with: the tail is read as the strip
+// leaves it before that last asking ([Layout.StripRefusal]), and with no tag in the stretch the last
+// asking is over the file again.
+func ScanLegacy(src core.ReaderAtSized, size, start, floor, limit int64, maxElements int, end AudioEnd) (Layout, error) {
+	return scan(src, size, start, floor, limit, maxElements, end, true, true)
+}
+
+// TagsStart returns where the tags [ScanLegacy] finds with no audio end begin, its read of the tail
+// as a strip leaves it left out.
+func TagsStart(src core.ReaderAtSized, size, floor, limit int64, maxElements int) (int64, error) {
+	l, err := scan(src, size, floor, floor, limit, maxElements, nil, true, false)
+	return l.Start, err
 }
 
 // Peeled returns where the tags [Scan] peels off the end of src begin, size when there are none,
@@ -121,7 +143,9 @@ func Peeled(src core.ReaderAtSized, size, floor, limit int64) (int64, error) {
 	return b, err
 }
 
-func scan(src core.ReaderAtSized, size, floor, limit int64, maxElements int, end AudioEnd, legacy bool) (Layout, error) {
+// scan reads the tail as [Scan] and [ScanLegacy] do, and with strip reads it again as a strip leaves
+// it where the strip may read it otherwise.
+func scan(src core.ReaderAtSized, size, start, floor, limit int64, maxElements int, end AudioEnd, legacy, strip bool) (Layout, error) {
 	s := &scanner{src: src, floor: floor, limit: limit, maxElements: maxElements, steps: maxRegions}
 	rs, b, err := s.peel(size)
 	if err != nil {
@@ -133,20 +157,106 @@ func scan(src core.ReaderAtSized, size, floor, limit int64, maxElements int, end
 	}
 	rs = append(rs, before...)
 	slices.Reverse(rs)
-	l := Layout{Regions: rs, Start: size, EndKnown: known, misplaced: s.misplaced}
+	l := Layout{Regions: rs, Start: size, EndKnown: known, misplaced: s.misplaced, spent: s.steps == 0}
 	if len(rs) > 0 {
 		l.Start = rs[0].Off
 	}
 	l.place(known, l.Start)
-	if legacy && end != nil && slices.ContainsFunc(before, func(r Region) bool { return r.Kind != KindJunk }) {
-		v := l.stripped(src)
-		e, err := end(v, v.size)
-		if err != nil {
+	stretched := slices.ContainsFunc(before, func(r Region) bool { return r.Kind != KindJunk })
+	strip = strip && (stretched || legacy && l.spent)
+	if !strip && !(legacy && end != nil && stretched) {
+		return l, nil
+	}
+	v := l.stripped(src)
+	var read Layout
+	var why string
+	if strip {
+		if read, why, err = reread(v, start, floor, limit, maxElements, end, legacy); err != nil {
 			return Layout{}, err
 		}
-		l.place(e >= floor && e <= v.size, e)
+	}
+	if legacy && end != nil {
+		if stretched {
+			e, err := end(v, v.size)
+			if err != nil {
+				return Layout{}, err
+			}
+			l.place(e >= floor && e <= v.size, e)
+		} else if _, err := end(src, b); err != nil {
+			return Layout{}, err
+		}
+	}
+	if strip {
+		if why == "" {
+			why = l.movedEnd(read, start)
+		}
+		if why != "" {
+			l.stripMoves = "once a strip takes the tags out, " + why
+		}
 	}
 	return l, nil
+}
+
+// StripRefusal is why a legacy strip of the file is refused: the tail it leaves, the tags it takes
+// out gone, is refused for a reason [reread] names. nil when it is not.
+func (l Layout) StripRefusal() error {
+	if l.stripMoves == "" {
+		return nil
+	}
+	return fmt.Errorf("%w: %s; refusing to strip", waxerr.ErrInvalidData, l.stripMoves)
+}
+
+// reread scans v, the file as a write lays its tail out, as the file was scanned, but for a strip's
+// read of its own. Such a layout is refused for one of two reasons: the written file would not read
+// back, where a read of v is refused over the limits or v reads as invalid data, which is the reason
+// returned; or, read, the audio's byte ranges differ from the ones the write plans
+// ([Layout.movedEnd]). An error is a failed read of the file.
+func reread(v *view, start, floor, limit int64, maxElements int, end AudioEnd, legacy bool) (Layout, string, error) {
+	l, err := scan(v, v.size, start, floor, limit, maxElements, end, legacy, false)
+	if errors.Is(err, waxerr.ErrSizeTooLarge) || errors.Is(err, waxerr.ErrInvalidData) {
+		return Layout{}, fmt.Sprintf("the file would not read back (%v)", err), nil
+	}
+	return l, "", err
+}
+
+// movedEnd compares read, the tail as a write lays it out, with the essence the write plans, of a
+// stream whose audio starts at start: the audio up to Start, then the junk the essence keeps, joined
+// to it. It says where the audio would read when their byte ranges differ in any way, and is "" when
+// they agree.
+func (l Layout) movedEnd(read Layout, start int64) string {
+	got, want := joined(read.Essence(start)), joined([][2]int64{{start, start + covered(l.Essence(start))}})
+	if slices.Equal(got, want) {
+		return ""
+	}
+	return fmt.Sprintf("the audio would read as %s, not %s", spans(got), spans(want))
+}
+
+// spans words ranges as offsets: "bytes [0, 4)", "bytes [0, 4) and [8, 12)", or "no bytes".
+func spans(ranges [][2]int64) string {
+	if len(ranges) == 0 {
+		return "no bytes"
+	}
+	parts := make([]string, len(ranges))
+	for i, r := range ranges {
+		parts[i] = fmt.Sprintf("[%d, %d)", r[0], r[1])
+	}
+	return "bytes " + andList(parts)
+}
+
+// joined drops the empty ranges and joins the adjacent ones, so two lists covering the same bytes
+// are equal however they are split.
+func joined(ranges [][2]int64) [][2]int64 {
+	var out [][2]int64
+	for _, r := range ranges {
+		switch n := len(out); {
+		case r[1] <= r[0]:
+		case n > 0 && out[n-1][1] == r[0]:
+			out[n-1][1] = r[1]
+		default:
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // place marks the junk the essence keeps, given the audio end e, known or not, measured over
@@ -204,40 +314,63 @@ func (l Layout) Essence(start int64) [][2]int64 {
 
 // stripped is src as a legacy strip leaves it: the bytes up to Start, then each junk region in file
 // order, the tags cut out.
-func (l Layout) stripped(src core.ReaderAtSized) *stripped {
-	v := &stripped{src: src, keep: [][2]int64{{0, l.Start}}, size: l.Start}
+func (l Layout) stripped(src core.ReaderAtSized) *view {
+	v := &view{src: src}
+	v.add(0, l.Start)
 	for _, r := range l.Regions {
 		if r.Kind == KindJunk {
-			v.keep = append(v.keep, [2]int64{r.Off, r.Off + r.Len})
-			v.size += r.Len
+			v.add(r.Off, r.Len)
 		}
 	}
 	return v
 }
 
-// stripped reads the kept ranges of a file, in order, as one.
-type stripped struct {
-	src  core.ReaderAtSized
-	keep [][2]int64
-	size int64
+// view reads ranges of a file and literal bytes, in order, as one file: the file as a write lays
+// out its tail.
+type view struct {
+	src    core.ReaderAtSized
+	pieces []piece
+	size   int64
 }
 
-func (v *stripped) Size() int64 { return v.size }
+// piece is n bytes of the file from off, or lit where it is set.
+type piece struct {
+	off, n int64
+	lit    []byte
+}
 
-// ReadAt fills p from off across the kept ranges; a read past the end returns what it got and
-// io.EOF, as [io.ReaderAt] asks.
-func (v *stripped) ReadAt(p []byte, off int64) (int, error) {
+// add appends the n bytes of the file from off.
+func (v *view) add(off, n int64) {
+	v.pieces = append(v.pieces, piece{off: off, n: n})
+	v.size += n
+}
+
+// addLit appends b.
+func (v *view) addLit(b []byte) {
+	v.pieces = append(v.pieces, piece{n: int64(len(b)), lit: b})
+	v.size += int64(len(b))
+}
+
+func (v *view) Size() int64 { return v.size }
+
+// ReadAt fills p from off across the pieces; a read past the end returns what it got and io.EOF,
+// as [io.ReaderAt] asks.
+func (v *view) ReadAt(p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, errors.New("tail: negative offset")
 	}
 	n := 0
-	at := int64(0) // where the current range sits in the view
-	for _, k := range v.keep {
-		kl := k[1] - k[0]
-		if n < len(p) && off+int64(n) < at+kl {
+	at := int64(0) // where the current piece sits in the view
+	for _, k := range v.pieces {
+		if n < len(p) && off+int64(n) < at+k.n {
 			skip := off + int64(n) - at
-			want := min(len(p)-n, int(kl-skip))
-			m, err := v.src.ReadAt(p[n:n+want], k[0]+skip)
+			want := min(len(p)-n, int(k.n-skip))
+			if k.lit != nil {
+				n += copy(p[n:n+want], k.lit[skip:])
+				at += k.n
+				continue
+			}
+			m, err := v.src.ReadAt(p[n:n+want], k.off+skip)
 			n += m
 			if m < want {
 				if err == nil {
@@ -249,7 +382,7 @@ func (v *stripped) ReadAt(p []byte, off int64) (int, error) {
 				return n, err
 			}
 		}
-		at += kl
+		at += k.n
 	}
 	if n < len(p) {
 		return n, io.EOF

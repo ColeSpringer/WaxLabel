@@ -616,6 +616,44 @@ func TestChapterEditFlattensNestedCTOCWarning(t *testing.T) {
 	}
 }
 
+// A CHAP subframe whose size holds a byte of 0x80 or more reads that size plain, so a 200-character
+// chapter title reads whole, and a tag holding the chapter sizes the subframe sync-safe; so do the
+// plain subframes behind it.
+func TestCHAPSubframeSizeWithAHighByteReadsPlain(t *testing.T) {
+	title := bytes.Repeat([]byte("T"), 200)
+	sub := slices.Concat([]byte("TIT2"), binary.BigEndian.AppendUint32(nil, 201), []byte{0, 0, encUTF8}, title)
+	body := slices.Concat([]byte("ch0\x00"), make([]byte, 4), binary.BigEndian.AppendUint32(nil, 1000), bytes.Repeat([]byte{0xFF}, 8), sub)
+	if _, ch, whole, ok := decodeCHAP(body, 4); !ok || !whole || ch.Title != string(title) {
+		t.Errorf("chapter %+v, whole %v, ok %v; want the 200-character title read whole", ch, whole, ok)
+	}
+	var sz [4]byte
+	putSyncSafe(sz[:], int64(len(body)))
+	frame := slices.Concat([]byte("CHAP"), sz[:], []byte{0, 0}, body)
+	putSyncSafe(sz[:], int64(len(frame)))
+	tg, err := ParseTag(slices.Concat([]byte("ID3\x04\x00\x00"), sz[:], frame), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b := tg.Frames()[0].Body; !bytes.Contains(b, []byte("TIT2\x00\x00\x01\x49")) {
+		t.Errorf("the chapter's title sub-frame reads %q, want it sized sync-safe", b[len(b)-len(sub):][:10])
+	}
+
+	// A plain picture sub-frame behind that title, which read sync-safe would end on ten zeros, as
+	// padding does, is read plain too and rewritten whole.
+	img := slices.Concat([]byte("\x00image/png\x00\x03\x00"), bytes.Repeat([]byte{0xAB}, 159), make([]byte, 10), bytes.Repeat([]byte{0xCD}, 118))
+	pic := slices.Concat([]byte("APIC"), binary.BigEndian.AppendUint32(nil, uint32(len(img))), []byte{0, 0}, img)
+	body = append(body, pic...)
+	putSyncSafe(sz[:], int64(len(body)))
+	frame = slices.Concat([]byte("CHAP"), sz[:], []byte{0, 0}, body)
+	putSyncSafe(sz[:], int64(len(frame)))
+	if tg, err = ParseTag(slices.Concat([]byte("ID3\x04\x00\x00"), sz[:], frame), 0); err != nil {
+		t.Fatal(err)
+	}
+	if b := tg.Frames()[0].Body; !bytes.HasSuffix(b, slices.Concat([]byte("APIC\x00\x00\x02\x2c\x00\x00"), img)) {
+		t.Errorf("the chapter's picture sub-frame is not read whole and sized sync-safe: %d-byte body", len(b))
+	}
+}
+
 // FuzzDecodeCHAP asserts the CHAP body parser never panics and never yields an
 // invalid-UTF-8 title, at either subframe version.
 func FuzzDecodeCHAP(f *testing.F) {
@@ -626,6 +664,8 @@ func FuzzDecodeCHAP(f *testing.F) {
 	f.Add(append([]byte("\x00"), make([]byte, 16)...)) // empty element ID (dup/empty-ID regression)
 	good, _ := encodeCHAP("chp0", core.Chapter{Start: time.Second, End: 2 * time.Second, Title: "Tî"}, 4)
 	f.Add(good)
+	// A title subframe whose size holds a byte of 0x80 or more, read plain.
+	f.Add(slices.Concat([]byte("ch0\x00"), make([]byte, 16), []byte("TIT2\x00\x00\x00\xc9\x00\x00\x03"), bytes.Repeat([]byte("T"), 200)))
 	f.Fuzz(func(t *testing.T, body []byte) {
 		for _, major := range []byte{3, 4} {
 			if _, ch, _, ok := decodeCHAP(body, major); ok && !utf8.ValidString(ch.Title) {
@@ -642,6 +682,8 @@ func FuzzDecodeCTOC(f *testing.F) {
 	f.Add([]byte("toc\x00"))
 	f.Add([]byte("toc\x00\x03\x02a\x00b\x00"))
 	f.Add(encodeCTOC("toc", []string{"a", "b", "c"}))
+	// A title subframe whose size holds a byte of 0x80 or more.
+	f.Add(slices.Concat([]byte("toc\x00\x03\x01ch0\x00TIT2\x00\x00\x00\xc9\x00\x00\x03"), bytes.Repeat([]byte("T"), 200)))
 	f.Fuzz(func(t *testing.T, body []byte) {
 		c, ok := decodeCTOC(body)
 		if ok && len(c.children) > 255 {

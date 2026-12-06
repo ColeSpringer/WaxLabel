@@ -111,6 +111,12 @@ func LeadingID3Entry(n int, unread int64) NativeEntry {
 	return NativeEntry{Kind: "ID3v2", Size: n, Note: "leading, legacy, preserved" + UnparsedNote(unread)}
 }
 
+// ChainedID3Entry describes an n-byte ID3v2 tag chained behind a stray leading one, whose legacy view
+// reads that one alone.
+func ChainedID3Entry(n int64) NativeEntry {
+	return NativeEntry{Kind: "ID3v2", Size: int(n), Note: "leading, chained, preserved"}
+}
+
 // NativeDoc is a codec's editable native document (clone + describe only).
 type NativeDoc interface {
 	Format() Format
@@ -127,6 +133,12 @@ type PaddingReporter interface {
 // RefuseEssence says why a digest of its essence would not stand for the file, or nil.
 type EssenceRefuser interface {
 	RefuseEssence() error
+}
+
+// StripRefuser is a native document whose legacy strip may be refused where its other writes are
+// not (optional): RefuseStrip says why, or nil.
+type StripRefuser interface {
+	RefuseStrip() error
 }
 
 // LegacyContent is what one legacy container holds beside the values its family entries show.
@@ -173,7 +185,7 @@ type Media struct {
 	AudioStart int64
 	AudioEnd   int64
 
-	// AudioRanges is multi-segment essence when non-nil (Ogg, split mdat). Else use AudioStart/End.
+	// AudioRanges is multi-segment essence when non-empty (Ogg, split mdat). Else use AudioStart/End.
 	AudioRanges [][2]int64
 }
 

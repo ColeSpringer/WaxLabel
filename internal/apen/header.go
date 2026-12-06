@@ -24,10 +24,15 @@ const (
 	legacyLen     = 32
 )
 
-// Legacy-layout format flags. From 3.98 bit depth is an explicit field.
+// Legacy-layout format flags. From 3.98 bit depth is an explicit field. Behind the header lie a peak
+// level and a count of the seek table's entries where their flags say so, the WAV header unless the
+// decoder creates one, then the seek table.
 const (
-	flag8Bit  = 1 << 0
-	flag24Bit = 1 << 3
+	flag8Bit         = 1 << 0
+	flagPeakLevel    = 1 << 2
+	flag24Bit        = 1 << 3
+	flagSeekElements = 1 << 4
+	flagCreatesWAV   = 1 << 5
 )
 
 // Legacy frame sizes (not stored on disk). At 3.8, extra-high compression uses the
@@ -152,6 +157,35 @@ func parseDescriptorHeader(hd []byte, h header) header {
 	h.channels = binary.LittleEndian.Uint16(hd[18:20])
 	h.sampleRate = binary.LittleEndian.Uint32(hd[20:24])
 	return h
+}
+
+// legacyLastFrame returns where the last frame of the pre-3.98 stream b opens with starts, from the
+// stream's start, as its seek table places it. ok is false where b holds no entry for it, or the
+// stream states no frames.
+func legacyLastFrame(b []byte) (int64, bool) {
+	if len(b) < legacyLen {
+		return 0, false
+	}
+	flags := binary.LittleEndian.Uint16(b[8:10])
+	frames := int64(binary.LittleEndian.Uint32(b[24:28]))
+	entries, pos := frames, int64(legacyLen)
+	if flags&flagPeakLevel != 0 {
+		pos += 4
+	}
+	if flags&flagSeekElements != 0 {
+		if pos+4 > int64(len(b)) {
+			return 0, false
+		}
+		entries, pos = int64(binary.LittleEndian.Uint32(b[pos:])), pos+4
+	}
+	if flags&flagCreatesWAV == 0 {
+		pos += int64(binary.LittleEndian.Uint32(b[16:20]))
+	}
+	at := pos + 4*(frames-1)
+	if frames == 0 || frames > entries || at+4 > int64(len(b)) {
+		return 0, false
+	}
+	return int64(binary.LittleEndian.Uint32(b[at:])), true
 }
 
 // parseLegacyHeader: pre-3.98 32-byte geometry; frame size is derived.

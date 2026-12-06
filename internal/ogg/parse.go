@@ -2,6 +2,7 @@ package ogg
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -40,7 +41,7 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 	if err != nil {
 		return nil, err
 	}
-	d.leadingID3, d.streamStart = stray.Raw, streamStart
+	d.stray, d.streamStart = stray, streamStart
 	walkStart := d.streamStart
 
 	// Where tags at the end of the file seem to begin; the walk settles whether they are tags.
@@ -68,10 +69,13 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 	hp := r.hdr.hp
 	d.pagesEnd, d.gaveUp = end, at == stopBound
 	d.startGranule = r.start
+	if d.passedGap, err = d.pagesPassedOver(src, limit); err != nil {
+		return nil, err
+	}
 
 	// What follows the pages: legacy tags in any order, and junk, copied on write. None
 	// starts inside a page. A page the file ends inside runs up to the tags.
-	d.layout, err = tail.Scan(src, size, end, limit, maxElements, func(_ core.ReaderAtSized, boundary int64) (int64, error) {
+	d.layout, err = tail.Scan(src, size, d.audioStart, end, limit, maxElements, func(_ core.ReaderAtSized, boundary int64) (int64, error) {
 		if partial {
 			return boundary, nil
 		}
@@ -135,8 +139,8 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 	d.leadingUnread = lead.Unread
 	media.Families = append(media.Families, lead.Families...)
 	media.Legacy = slices.Concat(lead.Content, media.Legacy)
-	leadingGap := d.streamStart - int64(len(d.leadingID3))
-	media.LegacyOpaqueContent = media.LegacyOpaqueContent || lead.Opaque || len(d.leadingID3) > 0 && leadingGap > 0
+	leadingGap := d.streamStart - int64(len(d.stray.Raw))
+	media.LegacyOpaqueContent = media.LegacyOpaqueContent || lead.Opaque || len(d.stray.Raw) > 0 && leadingGap > 0
 	warnings = append(warnings, lead.Warnings...)
 
 	owned := vorbis.ProjectOwned(d.comments)
@@ -166,8 +170,12 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 	}
 	warnings = append(warnings, tailWarnings...)
 
-	// Audio page bodies, interleaved with page headers, so not one contiguous run.
+	// Audio page bodies, interleaved with page headers, so not one contiguous run. Pages that hold no
+	// byte hold no audio, as when header pages stand alone: their span is no essence.
 	media.AudioRanges = r.ranges
+	if len(r.ranges) == 0 {
+		media.AudioEnd = media.AudioStart
+	}
 
 	// Positions that go down add nothing.
 	lastPage := uint64(0)
@@ -175,12 +183,61 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 		lastPage = r.lastGranule - r.prevGranule
 	}
 	media.Properties = d.properties(r.lastGranule, lastPage, &warnings)
+	if w, ok := d.stray.Warning(cmp.Or(d.streamRefusal(), d.layout.StripRefusal())); ok {
+		warnings = slices.Insert(warnings, 0, w)
+	}
 	media.Warnings = warnings
 	if err := core.SetIdentity(src, media); err != nil {
 		return nil, err
 	}
 	core.SyncTextItems(media)
 	return media, nil
+}
+
+// pagesPassedOver says why bytes the walk passed over among the header pages could read as a page in
+// the output of a rewrite that rebuilds those pages: it writes them as one run ahead of the pages it
+// builds, with other bytes behind them than the file's, which can complete a page they open of the
+// stream that begins none, taken unverified there ([pageReader.suspect]); a run too short to hold
+// the fields that tell is taken for such a page. "" where it is none. Bytes ahead of the first page
+// are none: they stay in place, and so does the first page behind them whose checksum holds, among
+// them or the stream's first, which continues no stream they begin or begins inside the page they
+// open, so the read passes over them whatever follows ([walker.ownFirstPage]).
+func (d *doc) pagesPassedOver(src core.ReaderAtSized, limit int64) (string, error) {
+	if len(d.headerGaps) == 0 {
+		return "", nil
+	}
+	run, err := runHead(src, d.headerGaps, 18, limit)
+	if err != nil || !opensPage(run) || len(run) >= 18 && (run[5]&flagBOS != 0 || binary.LittleEndian.Uint32(run[14:18]) != d.serial) {
+		return "", err
+	}
+	return fmt.Sprintf("the bytes at offset %d, among the Ogg header pages, are shaped as a page of the stream that the read passed over, which a rewrite moving them ahead of the header pages it builds could complete", d.headerGaps[0].off), nil
+}
+
+// runHead returns up to n of the first bytes of runs laid end to end.
+func runHead(src core.ReaderAtSized, runs []span, n, limit int64) ([]byte, error) {
+	var head []byte
+	for _, r := range runs {
+		if int64(len(head)) >= n {
+			break
+		}
+		b, err := bits.ReadSlice(src, r.off, min(r.len, n-int64(len(head))), limit)
+		if err != nil {
+			return nil, err
+		}
+		head = append(head, b...)
+	}
+	return head, nil
+}
+
+// beginsKnownStream reports whether head, the first bytes of a page's first packet, begins a stream
+// the read knows: Vorbis, Opus, FLAC, or a Skeleton beside one.
+func beginsKnownStream(head []byte) bool {
+	return slices.ContainsFunc([][]byte{vorbisID, opusHead, flacID, skeletonID}, func(id []byte) bool { return bytes.HasPrefix(head, id) })
+}
+
+// opensPage reports whether b opens with the capture pattern and stream structure version 0.
+func opensPage(b []byte) bool {
+	return len(b) > len(oggMagic) && bytes.Equal(b[:len(oggMagic)], oggMagic) && b[len(oggMagic)] == 0
 }
 
 // maxStreams bounds the streams a file may open with: past it the file reads as chained.
@@ -217,9 +274,11 @@ type pageReader struct {
 }
 
 // suspect is what the walk holds against p. The first page has to begin a stream detection
-// knows, or it is bytes ahead of the stream. A page that straddles where tags seem to begin may
-// be one cut short that a tag only seems to complete, and a page that would end the read of the
-// stream, by beginning another or belonging to one that never began, may be junk shaped like one.
+// knows, or it is bytes ahead of the stream; with its checksum failing it counts unverified only as
+// the stream's own, and is those bytes too otherwise ([walker.ownFirstPage]). A page that straddles
+// where tags seem to begin may be one cut short that a tag only seems to complete, and a page that
+// would end the read of the stream, by beginning another or belonging to one that never began, may
+// be junk shaped like one.
 func (r *pageReader) suspect(p rawPage) (doubt, error) {
 	if r.pages == 0 {
 		if p.flags&flagBOS == 0 {
@@ -229,14 +288,16 @@ func (r *pageReader) suspect(p rawPage) (doubt, error) {
 		if err != nil {
 			return trusted, err
 		}
-		if !slices.ContainsFunc([][]byte{vorbisID, opusHead, flacID, skeletonID}, func(id []byte) bool { return bytes.HasPrefix(head, id) }) {
+		if !beginsKnownStream(head) {
 			return refused, nil
 		}
 	}
 	switch {
 	case p.off < r.tags && p.off+p.total() > r.tags:
 		return cut, nil
-	case r.pages == 0 || r.chained:
+	case r.pages == 0:
+		return opening, nil
+	case r.chained:
 		return trusted, nil
 	case p.flags&flagBOS != 0, p.serial != r.d.serial && !slices.Contains(r.serials, p.serial):
 		return forged, nil

@@ -14,22 +14,25 @@
 package wavpack
 
 import (
-	"slices"
+	"fmt"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 	"github.com/colespringer/waxlabel/internal/tail"
+	"github.com/colespringer/waxlabel/waxerr"
 )
 
 // doc is the native document: first-block config, optional leading ID3v2, the trailing tags.
 // trailer.Start is the end of audio. Implements core.NativeDoc.
 type doc struct {
-	leadingID3 []byte // stray ID3v2 before the first block, preserved
-	// leadingUnread is how many bytes of leadingID3 the parse could not read.
+	stray id3.Stray // stray ID3v2 before the first block, preserved
+	// leadingUnread is how many bytes of stray.Raw the parse could not read.
 	leadingUnread int64
-	streamAt      int64 // first block offset: past leadingID3 and any leading bytes kept with it
-	// stripRefusal is why a legacy strip, which drops the bytes ahead of streamAt, would drop a
-	// block of the stream ([damagedBlockAhead]); empty when it would not.
-	stripRefusal string
+	streamAt      int64 // first block offset: past the stray tag and any leading bytes kept with it
+	// stripRefusal is why a legacy strip, which drops the bytes ahead of streamAt, is refused
+	// ([doc.refusal]); nil when it is not.
+	stripRefusal error
+	damaged      damage // blocks of the stream whose marker or size is damaged
 
 	trailer tail.Trailer
 
@@ -37,25 +40,76 @@ type doc struct {
 	track  core.AudioTrack
 }
 
-// StoreTrailer returns the trailer whose APE tag is the tag store ([tail.Capabilities]).
-func (d *doc) StoreTrailer() tail.Trailer {
+// TrailingWrite is what a rewrite of the file rewrites ([tail.PlanTrailingWrite]); its trailer holds
+// the tag store ([tail.Capabilities]).
+func (d *doc) TrailingWrite() tail.TrailingWrite {
 	if d == nil {
-		return tail.Trailer{}
+		return tail.TrailingWrite{}
 	}
-	return d.trailer
+	return tail.TrailingWrite{Format: core.FormatWavPack, Trailer: d.trailer, Leading: d.stray, StreamAt: d.streamAt,
+		LeadingStripRefusal: d.leadingStripRefusal()}
 }
 
 func (d *doc) Format() core.Format { return core.FormatWavPack }
 
+// RefuseStrip is why a legacy strip is refused: it would leave the file opening with a damaged
+// block or drop bytes that may hold the stream's first samples ([doc.refusal]), or read the tail
+// otherwise ([tail.Layout.StripRefusal]).
+func (d *doc) RefuseStrip() error {
+	if err := d.leadingStripRefusal(); err != nil {
+		return err
+	}
+	return d.trailer.StripRefusal()
+}
+
+// leadingStripRefusal is why a strip of the stray tag, which drops the bytes ahead of the stream, is
+// refused ([doc.refusal]), nil where it is not.
+func (d *doc) leadingStripRefusal() error {
+	if d.stray.Raw == nil {
+		return nil
+	}
+	return d.stripRefusal
+}
+
+// refusal is why a strip of the bytes ahead of the stream at streamAt, whose first block's marker is
+// damaged where marker is false, is refused, nil where it is not: the file the strip writes opens
+// with that block and is not recognized; or the stream starts past its first sample with bytes ahead
+// of it, between where the frames and padding of the leading tags end, framesEnd
+// ([id3.Stray.FramesEnd]), and the stream, that could hold a block, where the samples its index says
+// lie ahead may be, in a block damaged past its header; or, the allocation limit keeping the tag
+// that end lies in from being read, capped, the refusal of that read.
+func (d *doc) refusal(marker bool, framesEnd int64, capped error) error {
+	switch {
+	case !marker:
+		return fmt.Errorf("%w: the WavPack stream's first block, at offset %d, opens with a damaged marker, "+
+			"so the file a strip of the leading ID3v2 tag writes, opening with that block, is not recognized as WavPack; refusing to strip",
+			waxerr.ErrInvalidData, d.streamAt)
+	case d.header.blockIndex == 0:
+		return nil
+	case capped != nil:
+		return fmt.Errorf("%w; the WavPack stream starts at sample %d, so where that tag's frames end, and whether its samples "+
+			"ahead of that lie in the bytes a strip of the tags would drop, is not known; refusing to strip under that limit", capped, d.header.blockIndex)
+	case d.streamAt-framesEnd >= blockHeaderLen:
+		return fmt.Errorf("%w: the WavPack stream starts at sample %d, so its samples ahead of that may lie in the %d bytes "+
+			"between the end of the leading ID3v2 tags' frames and the stream, which a strip of the tags would drop; refusing to strip",
+			waxerr.ErrInvalidData, d.header.blockIndex, d.streamAt-framesEnd)
+	}
+	return nil
+}
+
 // Clone deep-copies so Document accessors stay detached.
 func (d *doc) Clone() core.NativeDoc {
 	c := *d
-	c.leadingID3 = slices.Clone(d.leadingID3)
+	c.stray = d.stray.Clone()
 	c.trailer = d.trailer.Clone()
 	return &c
 }
 
 // Describe summarizes native structure for dump/native views.
 func (d *doc) Describe() []core.NativeEntry {
-	return d.trailer.Describe(d.leadingID3, d.leadingUnread, d.streamAt, "WavPack blocks", d.track.Codec)
+	note := d.track.Codec
+	if d.damaged.n > 0 {
+		note += fmt.Sprintf(", %d block(s) whose marker or size is damaged", d.damaged.n)
+	}
+	return d.trailer.Describe(d.stray, d.leadingUnread, d.streamAt, "WavPack blocks", note)
 }

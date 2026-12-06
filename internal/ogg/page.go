@@ -14,10 +14,12 @@ import (
 
 var oggMagic = []byte("OggS")
 
-// Page header_type flags and sizes. EOS (0x04) unused; final granule from last page.
+// Page header_type flags and sizes. The final granule is the last page's, EOS read only to tell a
+// chain from a copy of a stream's first pages ([Codec.Ends]).
 const (
 	flagContinued = 0x01 // first packet on the page continues from the previous page
 	flagBOS       = 0x02 // beginning of stream
+	flagEOS       = 0x04 // end of stream
 	pageFixedHdr  = 27   // bytes before the segment table
 	maxSegments   = 255  // a lacing value of 255 means "packet continues"
 )
@@ -59,6 +61,7 @@ type doubt uint8
 
 const (
 	trusted doubt = iota // counts unverified
+	opening              // counts if its checksum holds, else unverified only as its stream's own ([walker.ownFirstPage]), else junk
 	forged               // counts only if its checksum holds, else it is junk
 	cut                  // counts only if its checksum holds, else it is a page the file ends inside
 	refused              // is no page of this walk, whatever its checksum: junk
@@ -76,7 +79,8 @@ const (
 // walkPages hands fn each page of src from start and returns where it ended and at what. A page
 // follows the one before it, verified only where suspect doubts it; where none does, the walk
 // skips to the first page within [core.ResyncWindow] that suspect does not refuse and whose
-// checksum holds.
+// checksum holds. An [opening] page whose checksum fails counts unverified as its stream's own
+// first page ([walker.ownFirstPage]) and is junk otherwise.
 func walkPages(ctx context.Context, src core.ReaderAtSized, start, size, limit int64, suspect func(rawPage) (doubt, error), fn func(rawPage) error) (end int64, at stop, err error) {
 	w, err := newWalker(src, size, limit)
 	if err != nil {
@@ -99,6 +103,14 @@ func walkPages(ctx context.Context, src core.ReaderAtSized, start, size, limit i
 			switch why {
 			case refused:
 				whole, opens = false, false
+			case opening:
+				if whole, err = w.checksumHolds(p); err == nil && !whole {
+					whole, err = w.ownFirstPage(off, p, suspect)
+				}
+				if err != nil {
+					return off, stopTail, err
+				}
+				opens = false
 			case forged, cut:
 				if whole, err = w.checksumHolds(p); err != nil {
 					return off, stopTail, err
@@ -190,10 +202,7 @@ func (w *walker) pageAt(off int64) (p rawPage, whole, opens bool, err error) {
 // does not refuse and whose checksum holds. One gap past maxGaps, or out of candidates to try,
 // it gives up (bounded).
 func (w *walker) resync(off int64, suspect func(rawPage) (doubt, error)) (rawPage, bool, error) {
-	p, ok, err := w.seek(off, 1, func(p rawPage) (bool, error) {
-		why, err := suspect(p)
-		return why != refused, err
-	})
+	p, ok, err := w.seek(off, 1, takenBy(suspect))
 	switch {
 	case err != nil:
 		return rawPage{}, false, err
@@ -206,6 +215,40 @@ func (w *walker) resync(off int64, suspect func(rawPage) (doubt, error)) (rawPag
 	}
 	w.gaps++
 	return p, true, nil
+}
+
+// ownFirstPage reports whether p, the page at off whose checksum fails, counts unverified as its
+// stream's own first page: the next page whose checksum holds continues its stream, beginning where
+// p ends or past it, or a resync from it finds no page. Otherwise it is bytes ahead of the page the
+// resync finds, as where that next page begins inside p: no page of a stream lies inside the one it
+// continues, so p's lacing values overstate it. It spends none of the resync budget and keeps the
+// page header last read, which p holds its lacing values in.
+func (w *walker) ownFirstPage(off int64, p rawPage, suspect func(rawPage) (doubt, error)) (bool, error) {
+	misses, hdr := w.misses, slices.Clone(w.hdr)
+	defer func() {
+		w.misses = misses
+		copy(w.hdr, hdr)
+	}()
+	if next, ok, err := w.seek(off, 1, anyPage); err != nil || ok && next.continues(p.serial) {
+		return err == nil && next.off >= p.off+p.total(), err
+	}
+	w.misses = misses
+	_, ok, err := w.seek(off, 1, takenBy(suspect))
+	return !ok, err
+}
+
+// continues reports whether p continues the stream of serial: a page of it that begins none.
+func (p rawPage) continues(serial uint32) bool { return p.serial == serial && p.flags&flagBOS == 0 }
+
+// anyPage accepts every page.
+func anyPage(rawPage) (bool, error) { return true, nil }
+
+// takenBy accepts a page suspect does not refuse.
+func takenBy(suspect func(rawPage) (doubt, error)) func(rawPage) (bool, error) {
+	return func(p rawPage) (bool, error) {
+		why, err := suspect(p)
+		return why != refused, err
+	}
 }
 
 // seek finds the first page that starts first bytes or more past off, no further than

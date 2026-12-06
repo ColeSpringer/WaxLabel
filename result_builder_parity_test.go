@@ -479,6 +479,11 @@ func parityInputs(t *testing.T) []parityInput {
 	// The first audio page's checksum fails: it reads only as the page that follows a header page.
 	damaged := gapped("sample.oga")
 	damaged[bytes.LastIndex(oga, []byte("OggS"))+len(gap)-1] ^= 0x01
+	// An Opus stream's header pages, ahead of audio pages built for it.
+	const opusSerial = 0x4f707573
+	opusHeaders := slices.Concat(
+		testfile.OggPage(0x02, 0, opusSerial, 0, slices.Concat([]byte("OpusHead\x01\x02"), testfile.LE16(312), testfile.LE32(48000), make([]byte, 3))),
+		testfile.OggPage(0, 0, opusSerial, 1, slices.Concat([]byte("OpusTags"), testfile.LE32(4), []byte("test"), testfile.LE32(0))))
 	// MP4 atoms a file holds more than one of, the first read; a final mdat declared open-ended, which
 	// a chapter write sizes; tables that place no chunk in any mdat; and bytes after the last atom,
 	// which a chapter mdat goes ahead of, as it does where the chunk offset lies past them.
@@ -703,6 +708,9 @@ func parityInputs(t *testing.T) []parityInput {
 		parityInput{name: "gapped-damaged.oga", data: damaged, edits: []parityEdit{longTitle(70000)}},
 		parityInput{name: "cut-page.oga", data: slices.Concat(oga[:len(oga)-100], v1a),
 			edits: []parityEdit{longTitle(70000), tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
+		// Opus whose last page holds no byte, behind a page that does: it adds nothing to the essence.
+		parityInput{name: "empty-last-page.opus", data: slices.Concat(opusHeaders, testfile.OggPage(0, 960, opusSerial, 2, []byte("AUDIO")),
+			testfile.OggPage(0x04, 960, opusSerial, 3, nil)), edits: []parityEdit{longTitle(70000)}},
 		parityInput{name: "stray-tags-two-vc.flac", data: slices.Concat(
 			testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Stray Title")),
 			testfile.FLAC(testfile.CommentBlock("test", "TITLE=x"), testfile.CommentBlock("test", "ALBUM=y"),
@@ -819,13 +827,14 @@ func parityInputs(t *testing.T) []parityInput {
 			fixture["notags.mp3"])},
 		// Front tags whose declared size is not believed. One declaring more than the file holds is read
 		// up to where its frames end ahead of the stream: kept, a duplicate, or a stray tag. With a frame
-		// running on into the stream it is its header alone. One overstating inside the file ends so too.
+		// running on into the stream it is read up to that frame. One overstating inside the file ends
+		// so too.
 		parityInput{name: "past-end-tag.mp3", data: slices.Concat(pastEnd, fixture["notags.mp3"])},
 		parityInput{name: "past-end-tag.aac", data: slices.Concat(pastEnd, fixture["notags.aac"])},
 		parityInput{name: "past-end-dup.mp3", data: slices.Concat(v2Title, pastEnd, fixture["notags.mp3"])},
-		parityInput{name: "past-end-header.mp3", data: slices.Concat(pastEnd, overrun, fixture["notags.mp3"], v1a),
+		parityInput{name: "past-end-runs-on.mp3", data: slices.Concat(pastEnd, overrun, fixture["notags.mp3"], v1a),
 			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
-		parityInput{name: "past-end-header.aac", data: slices.Concat(pastEnd, overrun, fixture["notags.aac"])},
+		parityInput{name: "past-end-runs-on.aac", data: slices.Concat(pastEnd, overrun, fixture["notags.aac"])},
 		parityInput{name: "overstated-tag.mp3", data: slices.Concat(overstated, fixture["notags.mp3"])},
 		// Bytes between such a tag's frames and the stream: the tag ends at its frames.
 		parityInput{name: "overstated-gap.mp3", data: slices.Concat(overstated, gap, fixture["notags.mp3"], v1a),
@@ -838,7 +847,7 @@ func parityInputs(t *testing.T) []parityInput {
 			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
 		parityInput{name: "past-end-tag.wv", data: slices.Concat(pastEnd, fixture["sample.wv"]),
 			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
-		parityInput{name: "past-end-header.wv", data: slices.Concat(pastEnd, overrun, fixture["sample.wv"]),
+		parityInput{name: "past-end-runs-on.wv", data: slices.Concat(pastEnd, overrun, fixture["sample.wv"]),
 			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},
 		parityInput{name: "overstated-tag.ogg", data: slices.Concat(overstated, fixture["sample.ogg"]),
 			edits: []parityEdit{tags("artist", setTag(tag.Artist, "New Artist"), strip)}},

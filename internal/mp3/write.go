@@ -53,8 +53,13 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 	if !tagsChanged && !picturesChanged && !chaptersChanged && !syncedLyricsChanged && !legacyChange && !opts.PaddingExplicit && !encodingRewrite {
 		return core.NoOpPlan(report, edited.Identity.Size, base), nil
 	}
-	if err := id3.CheckRewrite(d.id3, d.moved); err != nil {
+	if err := id3.CheckRewrite(d.id3); err != nil {
 		return nil, err
+	}
+	if stripLegacy {
+		if err := d.layout.StripRefusal(); err != nil {
+			return nil, err
+		}
 	}
 	// Re-check the ID3 CTOC count at the codec boundary. Only a chapter edit re-renders
 	// the CTOC, so unchanged chapters can keep their source frames.
@@ -76,7 +81,15 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 			SyncedLyricsCleared: opts.SyncedLyricsCleared,
 			MediaDuration:       edited.Properties.Duration(),
 		}, wopts)
-	if err := id3.CheckSize(version, newFrames, bits.DefaultLimits.MaxElements); err != nil {
+	edit := id3.FrontTagEdit{
+		SrcTag: srcTag, Front: d.id3, Version: version, Frames: newFrames, Info: info, Padding: opts.Padding,
+		SrcTagLen: d.id3Len, Gap: d.firstFrameOff - d.frontEnd, InFrame: d.inFrame,
+		TagsChanged:     tagsChanged,
+		PicturesChanged: picturesChanged, Pictures: len(edited.Pictures),
+		ChaptersChanged: chaptersChanged, Chapters: len(edited.Chapters),
+		SyncedLyricsChanged: syncedLyricsChanged, SyncedLyrics: len(edited.SyncedLyrics),
+	}
+	if err := id3.CheckFrontSize(edit, bits.DefaultLimits.MaxElements); err != nil {
 		return nil, err
 	}
 	if err := id3.RebuildError(info); err != nil {
@@ -84,15 +97,7 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 	}
 
 	// Render front tag; drop empty (shared id3.RenderFrontTag policy).
-
-	ft := id3.RenderFrontTag(id3.FrontTagEdit{
-		SrcTag: srcTag, Front: d.id3, Version: version, Frames: newFrames, Info: info, Padding: opts.Padding,
-		SrcTagLen: d.id3Len, Gap: d.firstFrameOff - d.frontEnd,
-		TagsChanged:     tagsChanged,
-		PicturesChanged: picturesChanged, Pictures: len(edited.Pictures),
-		ChaptersChanged: chaptersChanged, Chapters: len(edited.Chapters),
-		SyncedLyricsChanged: syncedLyricsChanged, SyncedLyrics: len(edited.SyncedLyrics),
-	})
+	ft := id3.RenderFrontTag(edit)
 	report.PaddingAfter = ft.Padding
 	report.Operations = append(report.Operations, ft.Operations...)
 	report.Warnings = append(report.Warnings, ft.Warnings...)
@@ -101,7 +106,7 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 	}
 	// Compare the rendered front-tag size with the source region. When padding is the
 	// only request, a changed size is the edit.
-	regionDiffers := int64(len(ft.Bytes)) != d.id3Len
+	regionDiffers := ft.InFrame || int64(len(ft.Bytes)) != d.id3Len
 	if regionDiffers && !tagsChanged && !picturesChanged && !chaptersChanged && !syncedLyricsChanged && !legacyChange {
 		report.Operations = append(report.Operations, core.PaddingOp(id3.FrontTagPadding(d.id3), ft.Padding))
 	}
@@ -111,18 +116,14 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 
 	// Assemble the output: the new ID3v2 tag (when any), the bytes between the duplicates and the
 	// first frame and the verbatim audio, then the tail, its legacy tags preserved or stripped.
-	var segs []bits.Segment
-	if ft.Bytes != nil {
-		segs = append(segs, bits.Lit(ft.Bytes))
-	}
-	segs = append(segs, bits.Copy(d.frontEnd, d.layout.Start-d.frontEnd))
+	segs := ft.Segments(d.frontEnd, d.firstFrameOff, d.layout.Start)
 	segs = append(segs, tail.Segments(d.layout, stripLegacy)...)
 	report.Operations = append(report.Operations, tail.Operations(d.layout, stripLegacy)...)
 
 	newSize := bits.OutputLen(segs)
 	report.BytesAfter = newSize
 
-	result := buildResult(edited, d, ft.Tag, int64(len(ft.Bytes)), stripLegacy)
+	result := buildResult(edited, d, ft.Tag, ft.Ahead(d.firstFrameOff-d.frontEnd), stripLegacy)
 	// Surface ID3 rebuild losses the bytes cannot show. MP3 has no other tag container, so
 	// an ID3 date drop or reduction is always a file-level loss.
 	report.Warnings = id3.AppendRebuildWarnings(report.Warnings, info, result.Tags)
@@ -137,9 +138,9 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 }
 
 // buildResult constructs the plan's result. The written frames are re-projected, so the
-// canonical view equals a fresh parse of the bytes, and the essence moves to just past the new tag
-// of tagLen bytes and the bytes kept before the first frame.
-func buildResult(edited *core.Media, base *doc, newTag *id3.Tag, tagLen int64, strip bool) *core.Media {
+// canonical view equals a fresh parse of the bytes, and the essence moves to at, past the new tag
+// and the bytes kept before the first frame ([id3.FrontTag.Ahead]).
+func buildResult(edited *core.Media, base *doc, newTag *id3.Tag, at int64, strip bool) *core.Media {
 	proj := id3.Project(newTag)
 	m := &core.Media{
 		Format:       core.FormatMP3,
@@ -152,7 +153,7 @@ func buildResult(edited *core.Media, base *doc, newTag *id3.Tag, tagLen int64, s
 		Comments:     proj.Comments,
 		Lyrics:       proj.Lyrics,
 	}
-	base.layout.SetMovedEssence(m, base.firstFrameOff, tagLen+base.firstFrameOff-base.frontEnd, strip)
+	base.layout.SetMovedEssence(m, base.firstFrameOff, at, strip)
 	core.SyncTextItems(m)
 	return m
 }

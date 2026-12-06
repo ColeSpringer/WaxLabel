@@ -1,9 +1,14 @@
 package main
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"os"
+	"slices"
 	"strings"
 	"testing"
+
+	"github.com/colespringer/waxlabel/internal/testfile"
 )
 
 // TestCLISetOutputGainOpus: plan/set/dump/verify round-trip; verify digest ignores header gain.
@@ -152,6 +157,34 @@ func TestCapsOutputGainLevel(t *testing.T) {
 		if !capLine(t, out, "output gain:", c.want) {
 			t.Errorf("caps --format %s should report output gain %s:\n%s", c.format, c.want, out)
 		}
+	}
+}
+
+// An Ogg Opus file whose OpusHead is 16 bytes holds no output gain: caps says none, and why, in
+// text and JSON.
+func TestCapsSaysWhyAnOpusFileTakesNoGain(t *testing.T) {
+	const reason = "OpusHead is 16 bytes; it holds no output gain to patch"
+	opus, err := os.ReadFile(td("sample.opus"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page0 := 27 + int(opus[26])
+	for _, n := range opus[27 : 27+int(opus[26])] {
+		page0 += int(n)
+	}
+	head := opus[27+int(opus[26]) : page0][:16]
+	path := writeTempFile(t, "short.opus", slices.Concat(testfile.OggPage(opus[5], 0, binary.LittleEndian.Uint32(opus[14:18]), 0, head), opus[page0:]))
+	out, _, code := runCLI(t, "caps", path)
+	if code != 0 || !capLine(t, out, "output gain:", "none") || !strings.Contains(out, "(output gain not written: ") || !strings.Contains(out, reason) {
+		t.Errorf("caps: exit %d, output:\n%s", code, out)
+	}
+	out, _, _ = runCLI(t, "--json", "caps", path)
+	var items []jsonCaps
+	if err := json.Unmarshal([]byte(out), &items); err != nil || len(items) != 1 {
+		t.Fatalf("--json caps: %v\n%s", err, out)
+	}
+	if c := items[0]; c.OutputGain != "none" || !strings.Contains(c.OutputGainReason, reason) {
+		t.Errorf("outputGain %q, outputGainReason %q; want none and the reason", c.OutputGain, c.OutputGainReason)
 	}
 }
 

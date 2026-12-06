@@ -9,6 +9,7 @@ import (
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/tag"
+	"github.com/colespringer/waxlabel/waxerr"
 )
 
 // AccessLevel grades support (none, partial, full). Read and write can diverge.
@@ -233,7 +234,8 @@ type Capabilities struct {
 	SyncedLyrics Capability
 	// Padding: full (FLAC), partial (MP3/MP4/AAC front tag), none (Ogg/WAV/Matroska).
 	Padding AccessLevel
-	// OutputGain: Opus AccessFull; muxed Opus in other containers is not decoded here.
+	// OutputGain: Opus AccessFull, but for a file whose OpusHead holds none
+	// ([Capabilities.OutputGainReason]); muxed Opus in other containers is not decoded here.
 	OutputGain      AccessLevel
 	GenericField    Capability             // default for canonical keys
 	perField        map[tag.Key]Capability // overrides
@@ -246,6 +248,12 @@ type Capabilities struct {
 	maxValueBytes  int64
 	valueSizeStore string
 	readOnlyReason error // codec write refusal; unexported for JSON
+	// stripOnlyReason: see [Capabilities.StripOnlyReason]; unexported for JSON.
+	stripOnlyReason error
+	// tagsReadOnlyReason: see [Capabilities.TagsReadOnlyReason]; unexported for JSON.
+	tagsReadOnlyReason error
+	// outputGainReason: see [Capabilities.OutputGainReason]; unexported for JSON.
+	outputGainReason error
 }
 
 // FieldClassifier overrides transfer grading for one field (cardinality, reserved keys,
@@ -354,6 +362,47 @@ func (c Capabilities) WithReadOnlyReason(err error) Capabilities {
 
 // ReadOnlyReason returns attached write refusal, or nil.
 func (c Capabilities) ReadOnlyReason() error { return c.readOnlyReason }
+
+// WithStripOnlyReason attaches why the codec refuses a write that keeps the file's legacy
+// containers, which one that strips them ([LegacyStrip]) is not refused for.
+func (c Capabilities) WithStripOnlyReason(err error) Capabilities {
+	c.stripOnlyReason = err
+	return c
+}
+
+// StripOnlyReason returns why a write that keeps the file's legacy containers is refused, where a
+// legacy strip ([LegacyStrip]) is written, or nil. Such a file is not read-only: under the strip
+// policy the capabilities report no such reason.
+func (c Capabilities) StripOnlyReason() error { return c.stripOnlyReason }
+
+// WithTagsReadOnlyReason attaches why the codec refuses a write that changes the file's tags, which
+// one that changes only its output gain or its legacy containers is not refused for.
+func (c Capabilities) WithTagsReadOnlyReason(err error) Capabilities {
+	c.tagsReadOnlyReason = err
+	return c
+}
+
+// TagsReadOnlyReason returns why a write that changes the file's tags, pictures, chapters, synced
+// lyrics or encoder stamps is refused, where one that changes only its output gain, as
+// [Capabilities.OutputGain] says, or strips its legacy containers ([LegacyStrip]) and changes nothing
+// else, is written, or nil. Such a file is not read-only.
+func (c Capabilities) TagsReadOnlyReason() error { return c.tagsReadOnlyReason }
+
+// WithOutputGainReason attaches why the file stores no output gain where its format does.
+func (c Capabilities) WithOutputGainReason(err error) Capabilities {
+	c.outputGainReason = err
+	return c
+}
+
+// OutputGainReason returns why the file stores no output gain where its format does
+// ([Capabilities.OutputGain] none for it), or nil.
+func (c Capabilities) OutputGainReason() error { return c.outputGainReason }
+
+// RefusalText is the text of err, a refusal of class [waxerr.ErrInvalidData], without its class,
+// for a refusal that gives it as a second reason and names the class once.
+func RefusalText(err error) string {
+	return strings.TrimPrefix(err.Error(), waxerr.ErrInvalidData.Error()+": ")
+}
 
 // Field returns the capability for key, falling back to GenericField when
 // there is no specific override.

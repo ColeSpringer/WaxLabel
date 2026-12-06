@@ -180,10 +180,10 @@ func (d *Document) LegacyOnlyKeys() []tag.Key {
 	return core.LegacyOnlyKeys(d.media.Families, d.media.Tags)
 }
 
-// HasOpaqueLegacyContent reports non-tag legacy content (APEv2 binary, a Lyrics3
-// block, leading ID3v2 pictures/chapters/lyrics or bytes kept with that tag, or
-// unreadable container). Safe fix keeps it. [Document.LegacyContent] returns the
-// legacy content that is read.
+// HasOpaqueLegacyContent reports legacy content the tags do not show (APEv2 binary,
+// a Lyrics3 block, leading ID3v2 pictures/chapters/lyrics, tags chained behind that
+// tag or bytes kept with it, or unreadable container). Safe fix keeps it.
+// [Document.LegacyContent] returns the legacy content that is read.
 func (d *Document) HasOpaqueLegacyContent() bool {
 	if d.zero() {
 		return false

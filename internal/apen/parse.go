@@ -1,8 +1,10 @@
 package apen
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
@@ -30,7 +32,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if err != nil {
 		return nil, err
 	}
-	d.leadingID3, d.streamAt = stray.Raw, streamAt
+	d.stray, d.streamAt = stray, streamAt
 
 	head, err := bits.ReadSlice(src, d.streamAt, min(size-d.streamAt, headerWindow), limit)
 	if fatal := bits.Fatal(err); fatal != nil {
@@ -47,12 +49,11 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	// The tags start past the layout's documented header length, and a declared header must end
 	// before them: a rewrite replaces the tags, which would otherwise change the header.
 	end := descriptorEnd(head, version, d.streamAt)
-	layout, err := tail.Scan(src, size, d.streamAt+documentedHeaderLen(version), limit, opts.Limits.MaxElements,
+	d.trailer, err = tail.ScanTrailer(src, size, d.streamAt, d.streamAt+documentedHeaderLen(version), limit, opts.Limits.MaxElements,
 		func(core.ReaderAtSized, int64) (int64, error) { return end, nil })
 	if err != nil {
 		return nil, err
 	}
-	d.trailer = tail.Trailer{Layout: layout}
 	warnings = append(warnings, d.trailer.Warnings("after the Monkey's Audio stream")...)
 	h, err := readHeader(src, head, version, d.streamAt, d.trailer.Start, size, limit)
 	if err != nil {
@@ -72,6 +73,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 			"the Monkey's Audio header declares no frames; the file may not be audio")
 	}
 
+	if w, ok := d.stray.Warning(cmp.Or(d.trailer.RewriteRefusal(), d.trailer.StripRefusal())); ok {
+		warnings = slices.Insert(warnings, 0, w)
+	}
 	media.Warnings = warnings
 	if err := core.SetIdentity(src, media); err != nil {
 		return nil, err

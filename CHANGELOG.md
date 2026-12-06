@@ -6,40 +6,164 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
-- A FLAC, WavPack, Monkey's Audio, Musepack, Ogg, ADTS or MP3 stream behind a leading ID3v2 tag
-  whose declared size runs past the end of the file or past its frames and padding reads as
-  itself, with the clean file's properties and digest unless stale frames of its own format lie
-  inside that size; it read as an MP3, often with no audio, or lost the audio the size took in.
-  The tag is read to where its frames and padding end, the bytes up to the stream and the size
-  are reported (`leading-bytes`, `malformed-tag-entry`); one whose frames run on into the stream,
-  or cannot be stepped over unread, is its 10-byte header.
-- No save takes recognized stream bytes for such a tag's: `--legacy strip` of a stray tag writes
-  the stream as it is alone, and an MP3 or ADTS rewrite of a tag read to its frames' end keeps
-  its frames and ID3 version, with a true size, and every byte after them; one read as its header
-  is replaced as before. A tag past the end of the file was replaced by one of the default
-  version (`malformed-tag-entry-dropped`, which `--strict` refused), and a save dropped the audio
-  inside the size of one that overstated. An MP3 or ADTS edit is refused (`invalid-data`, exit 4)
-  where the tag's size cannot be settled or a rewrite would move the audio, and a WavPack strip
-  where a block of the stream with a damaged marker lies in the bytes it would drop. Such an MP3
-  or ADTS file reports itself read-only for that reason, and `lint` marks none of its findings
-  fixable.
-- An MP3 whose frames no Xing, Info or VBRI header counts reads the length of its whole frames:
-  a last frame the file cuts short no longer counts, a stream that never sets the padding bit is
+- A FLAC, WavPack, Monkey's Audio, Musepack, Ogg, ADTS or MP3 stream, free-format MP3 included,
+  behind a leading ID3v2 tag whose declared size runs past the end of the file or past its frames
+  and padding reads as itself, with the clean file's properties and digest; it read as an MP3,
+  often with no audio, or lost the audio the size took in. The tag is read to where its frames
+  and padding end, the bytes up to the stream and the size are reported (`leading-bytes`,
+  `malformed-tag-entry`). One whose frames run on into the stream is read up to the first frame
+  nothing bears out, its earlier frames kept: a frame of a known ID, v2.2's too, bears out the
+  frame ahead of it, and units of the stream in a frame's body that end where it ends bear out
+  that frame. With no frame ahead of that one, its v2.4 sizes parting ahead of it, or frames that
+  cannot be stepped over unread, the tag is its 10-byte header.
+- Units of the stream's own format inside such a tag's size, ahead of the stream, are told from
+  its start by what they are. Units in the body of a frame of the tag that end where it ends are
+  that frame's. Units the stream does not agree with (MPEG frames of another version, layer or
+  sample rate, ADTS frames of another profile, rate or channel layout, WavPack blocks of another
+  version or format or whose index goes back) are passed over, bytes between them and the stream
+  or none, where they span 16 KiB or less, or two WavPack blocks and 16 KiB more; a longer run is
+  a stream of its own, so the first of two MPEG or ADTS streams of different configurations joined
+  behind such a tag, which state no end, reads as stale where it is that short. A copy of an MPEG,
+  ADTS or WavPack stream's head, from its first bytes or partway in, cut short or holding a break,
+  that the stream holds again exactly once behind it, as a tag writer that moved the stream
+  leaves, by up to about half the allocation limit, is passed over too, as are an Ogg stream's
+  first pages copied there, which a page beginning a stream of the same serial number follows
+  within 64 KiB with no page ending that stream between, and a FLAC, Monkey's Audio or Musepack
+  stream's first bytes, or such a stream cut short, which a marker of the stream's kind follows
+  within 64 KiB with no end of that stream between; a copy of silence alone, or of one or two
+  units right ahead of where they recur, is a stream's own bytes. A stream whole to its end, or joined to itself, is never passed over, and no
+  write drops it: an Ogg, FLAC, Monkey's Audio, Musepack or WavPack stream that ends ahead of
+  another, short or long, wherever the tag's size ends (a WavPack stream whose blocks from index 0
+  reach the total its first block states), or whose units, where its header states no end (a FLAC
+  STREAMINFO of no total, an SV7 frame count of 0, an unknown WavPack total), chain whole up to
+  the next stream; and an MPEG, ADTS or WavPack stream joined to itself, no more of the stream
+  behind where the second holds it again. Units that agree with the stream and that it does not
+  hold again are its start, a stream with a break to any reader. A stale `fLaC`, `MAC `, `MP+` or
+  `MPCK` marker behind such a tag's frames, or a marker of the stream's format in its last unit
+  that bytes behind the audio make whole, no longer starts the parse there.
+- A leading ID3v2.4 tag of such a size whose frame sizes read two ways, sync-safe and plain, is
+  settled by the frame where the readings part, its bytes ranked ahead of where either reading
+  lands: a data-length indicator stating the plain reading, a size byte of 0x80 or more in a
+  frame ahead, a cover whose image ends where one reading ends it, a character the sync-safe
+  reading cuts, zero padding behind the frame, or remains of an older tag behind a text frame.
+  Where the frame tells nothing, where the walks end decides; where both end short of the stream,
+  the tag reads sync-safe, as the specification says, and warns that its sizes read two ways. The
+  less likely reading, reaching the declared end through zeros of the stream's own, believes the
+  size only where a tag or a stream opens there: a FLAC behind a stray tag whose cover's plain
+  size runs into its padding reads as FLAC, and an MP3 edit no longer writes its Info frame into
+  a comment. A tag of a true size whose frame sizes read two ways is read by the reading that
+  reaches its end, not by a count of frame IDs: a private frame whose body holds a frame header
+  no longer reads as a bogus album and an unreadable tail. One as long as it declares, the stream
+  behind it, whose readings both end short of that, is read by the reading its frame settles, as
+  one of a size in doubt is: an edit keeps a comment the sync-safe reading cuts in a character.
+- No save takes recognized stream bytes for such a tag's. An MP3 or ADTS rewrite of a tag read to
+  its frames' end keeps its frames and ID3 version, with a true size, and every byte after them;
+  one read as its header is replaced as before. A rewrite gives a stray tag ahead of FLAC, Ogg,
+  WavPack, Monkey's Audio or Musepack the size it is read to, writing its size field and footer
+  and keeping every other byte, and `--legacy strip` writes the stream as it is alone; a tag
+  whose size ends where the stream starts, behind zeros only, is kept as it is. Where a tag of
+  its true size would leave the stream where detection does not find it (more than 64 KiB of
+  bytes ahead of the audio, stale frames of another format or sample rate, a first frame whose
+  successor is damaged), the bytes ahead of the audio go into one GEOB frame of the tag, its
+  first in v2.4 and its last otherwise, described `bytes ahead of the audio` in an MP3's or ADTS
+  file's `dump --native`, and the stream follows the tag. A tag past the end of the file was
+  replaced by one of the default version (`malformed-tag-entry-dropped`, which `--strict`
+  refused), and a save dropped the audio inside the size of one that overstated.
+- An MP3 or ADTS edit is refused (`invalid-data`, exit 4) only where the tag's v2.4 sizes read
+  two ways nothing settles; such a file reports itself read-only for that reason, and `lint`
+  marks none of its findings fixable. A stray tag so tied, or one that takes no frame (a v2.4 tag
+  flagging every frame unsynchronised, an undefined version, an extended header stating a CRC or
+  restrictions, a tag past the parse limits), or whose GEOB would overrun a size field, leaves
+  its file strip-only: an edit that keeps the tag is refused, `--legacy strip` is written, `caps`
+  says so, the `stray-leading-id3` warning names the strip, and `lint --fix` strips alone,
+  marking fixable only what that removes. Where the strip is refused too, the file is read-only
+  with both reasons.
+- Detection passes a leading tag chained past the eighth by its declared size where another tag
+  or a stream opens at its end, and keeps its search for the stream within the allocation limit:
+  nine leading tags ahead of FLAC read as FLAC, not MP3.
+- A WavPack block whose marker or size is damaged no longer ends the stream or is left ahead of
+  it: where its header places it in the stream (the stream's version and flags, an index leading
+  into the block behind), the stream goes on past it, or starts at it behind a stray ID3v2 tag,
+  its bytes stay in the essence, and a warning (`trailing-bytes`) names it and its samples, which
+  a decoder may skip, stop at or refuse the file for. A 1.50 s file whose first block's marker is
+  damaged, behind a tag, read 1.00 s, and a strip dropped that block. Nor does a block damaged
+  past its header fields end the stream: it goes on at the next whole block in sequence, the
+  bytes between named as a damaged block holding the samples that block's index passes over,
+  which a stream stating no total counts in its length, and behind a stray tag a whole block in
+  sequence ahead of the damage starts the stream. sample.wv with its second block's header gone
+  read its first block alone, 41266 bytes behind it belonging to no tag, and behind a tag
+  declaring its end on the third block read 500 ms from there, a strip dropping the first two.
+  With no whole block ahead of it, a first block damaged past its header fields is none of the
+  stream, which starts past sample 0 behind it. Bytes too few to hold a block, under 32, between
+  two blocks are named as bytes between blocks, not a damaged block; the stream ended at them.
+- A `--legacy strip` of a stray tag ahead of WavPack is refused where its output would open with
+  a damaged block, which no reader recognizes, or where the stream starts past sample 0 behind 32
+  bytes or more past the tags' frames and padding, inside a tag's declared size too, as a block
+  holding the samples ahead may lie there; 1.9.0 wrote it, dropping those bytes. The unread tail
+  of an unsynchronised tag counts the bytes the file holds. Where a chained tag is too large to
+  read under the allocation limit, the refusal names the limit (`ErrSizeTooLarge`).
+- The unreadable tail of an ID3v2.2 or v2.3 tag unsynchronised as a whole is counted in the
+  file's bytes, each `FF 00` pair two of them, in the `malformed-tag-entry` warning and
+  `dump --native`: 20 such pairs read 20 bytes, now 40.
+- An MP3 whose frames no Xing, Info or VBRI header counts reads the length of its whole frames: a
+  last frame the file cuts short no longer counts, a stream that never sets the padding bit is
   measured by its frames' own length, which bytes over bitrate read short, and an uncut one can
-  move by under a frame, to the count ffmpeg decodes.
-- Such an MP3's frames are counted, reading them, behind a header that states no frame count
-  (its frame no audio, its delay and padding taken off), where the last frames hold another
-  bitrate than the first, and where tags or other bytes lie among or in place of the last
-  frames, which the estimate counted as audio. Counted frames of one bitrate report that
-  bitrate, and a stream that opens with a free-format frame reads the length of the frames
-  behind it, where it read none.
-- An ID3 tag between joined MP3 streams whose size ends where no frame or tag opens, or runs on
-  by whole frames into the headed stream behind it, no longer hides that stream, which counts
-  toward the length, and toward the digest where it read as trailing bytes outside the essence;
-  one that runs on ends where its frames and padding do, at that stream's header frame, as a
-  leading tag does. The `trailing-bytes` warning for ID3 tags between joined MPEG streams counts
-  those at every joint, not only at the first and in the last 64 KiB, and a Layer I or II frame
-  is no longer read for a Xing header.
+  move by under a frame, to the count ffmpeg decodes. A damaged header among the frames costs no
+  more than its own frame.
+- Such an MP3's frames are counted, reading them, behind a header that states no frame count (its
+  frame no audio, its delay and padding taken off), where the last frames hold another bitrate
+  than the first, and where tags or other bytes lie among or in place of the last frames, which
+  the estimate counted as audio. Counted frames of one bitrate report that bitrate.
+- A free-format MP3, whose frames state no bitrate, is measured by the frame length its stream
+  shows: one with no header reads a length, where it read none, its frames counted where they
+  pad, and a free-format stream joined behind another counts toward the length and the essence,
+  where it read as trailing bytes (a 2.00 s file and a 1.00 s free-format one joined read
+  3.00 s). A free-format frame opens a stream only as LAME writes one: Layer III, its CRC
+  checking where it has one, the side information of it and the two frames behind within the
+  standard's limits, so text and pictures in a tag are not taken for one.
+- An ID3 tag between joined MP3 or ADTS streams whose size overstates ends as a leading tag does,
+  where its frames and padding end, when a header frame of the stream opens there or frames of it
+  run on from there to where the size lands: 180 frames behind a tag three frames over count 180,
+  where ADTS counted 177, and a tag over a whole stream, for MP3 a headed one, hides none of it,
+  which counts toward the length, and toward the digest where it read as trailing bytes outside
+  the essence. One whose v2.4 sizes read two ways nothing settles, or whose frames pass the
+  element limit, is as long as it declares. The `trailing-bytes` warning for ID3 tags between
+  joined MPEG streams counts those at every joint, not only at the first and in the last 64 KiB,
+  and a Layer I or II frame is no longer read for a Xing header.
+- Every write's read-back refuses (`invalid-data`, exit 4), committing nothing, output whose
+  audio a fresh parse finds elsewhere than the plan placed it, which only `--verify`
+  (`WithVerifyEssence`) checked: a write that moved the audio was committed unseen, its digest
+  changed. For a Document parsed under limits below the defaults it is still checked only under
+  `WithVerifyEssence`.
+- A WavPack, Monkey's Audio or Musepack file whose tail, once a rewrite moves its trailing bytes
+  ahead of the APE tag and drops its duplicate tags, would read its audio as other bytes is
+  read-only for that reason (`invalid-data`, exit 4, at `plan` too), and `lint` marks none of its
+  findings fixable; such an edit changed the audio digest. A `--legacy strip` that alone would
+  read the audio as other bytes, or leave a file that does not read back, is refused the same
+  way, the file staying writable, in those formats and in MP3, ADTS, FLAC and Ogg; `lint` leaves
+  a refused strip out of its fix, and the `legacy-conflict` warning no longer advises it.
+- A Musepack SV7 stream whose header counts 0 frames states no length, as ffmpeg reads it: its
+  duration is its frames walked to the stream's end, 1152 samples each, and an edit or a
+  `--legacy strip` writes it, keeping every byte of the stream and its digest, behind a stray
+  leading tag too. 1.9.0 read it as no audio (`no-audio`, no duration) and refused every write
+  (`invalid-data`, exit 4).
+- An Ogg file with a page beginning a Vorbis, Opus or FLAC stream ahead of its first page, its
+  checksum failing, reads as the stream behind it, as ffmpeg reads it, the page reported as
+  `leading-bytes` and kept by a write; it was refused (`invalid-data`:
+  `incomplete Ogg header packets` or a header signature error). A failing first page whose next
+  good page continues its stream from where it ends is the stream's own and reads as before.
+  Bytes ahead of the first page shaped as a page beginning a stream, cut short by the end of the
+  file or continued from inside the body its lacing values state, are passed over whatever a
+  write puts behind them: a rewrite that completed such a page failed its read-back (exit 4).
+- An Ogg file whose bytes among its header pages are shaped as a page of the stream, which the
+  read passes over, reports its tags read-only (`caps`), and an edit of its tags, which rebuilds
+  the header pages, is refused at `plan` (`invalid-data`, exit 4): a rewrite that grew enough to
+  complete that page failed its read-back. A change of an Opus file's output gain and a legacy
+  strip, which rebuild none, are written, and `lint` marks fixable only a strip; with neither,
+  the file is read-only.
+- An Ogg stream whose audio pages hold no byte reads as having no audio (`no-audio`), as one of
+  header pages alone does, so `verify` and every write refuse it; its digest was taken over page
+  headers, which a rewrite renumbers.
 - An ID3v2 `CHAP` frame whose end comes before its start reads as an open chapter, as Matroska
   reads such an end, not with that end, which `Prepare` refused (`invalid-data`) where the
   chapter was set on another file.
@@ -101,10 +225,28 @@ All notable changes to this project are documented here.
   chapter timed by its playback can start past the end (`chapter-past-duration`). Headed streams
   cost a few reads each; the `Duration` doc lists the joins a parse that does not read the whole
   file cannot see.
+- An MP3 with an Info header reports the bitrate of its frames, as ffprobe does (64000 for a
+  64 kbps file that read 64712), alone and among joined streams, and one with a Xing or VBRI
+  header its audio frames' bytes over their length, the header's own frame left out. A
+  free-format stream reports the bitrate its frame length gives.
+- MPEG frames lying raw in an ID3 tag behind the audio, outside any frame of it, that run on to
+  where its size lands are a stream joined there, as at the head of a file, so the length, the
+  audio and its digest take them in; behind a stream with a header they were bytes after the
+  audio. Frames inside a frame of such a tag behind a stream with no header are the tag's,
+  outside the length and the digest, which took them in.
 - An MP3 or ADTS file whose leading ID3v2 tag declares more than its frames and padding fill,
   with the audio starting inside that size, starts its essence at its first frame, as with a tag
   of a true size, so its digest differs from 1.9.0's; the `mp3-frames-v2` and `aac-adts-v2`
   labels stay. A tag whose frames and padding fill its size reads as before.
+- An ID3v2.4 frame size holding a byte of 0x80 or more is read as a plain integer, as TagLib
+  reads it, wherever ID3v2.4 is read (MP3, ADTS, WAV and AIFF tags, a stray leading tag, chapter
+  subframes); it was masked and read sync-safe. Such a frame ahead of a larger one whose size
+  reads both ways has that one read plain too.
+- Stray ID3v2 tags chained ahead of a FLAC, Ogg, WavPack, Monkey's Audio or Musepack stream are
+  each listed in `dump --native`, those behind the first as `leading, chained`; they were listed
+  as leading bytes. `leading-bytes` counts only the bytes behind the last of them, the
+  `stray-leading-id3` warning says how many are chained behind the first, and the note of `dump`
+  and `lint` on legacy content not shown names a chained tag. What a write keeps is unchanged.
 - A refusal of chapter or synced-lyrics text no writer stores reads as a transfer reason does
   (`a chapter title contains a NUL byte`), the warning for ID3v2 frames of a non-standard ID
   lists each ID once, and the one for an APEv2 item that is not UTF-8 quotes its name shortened
@@ -113,6 +255,10 @@ All notable changes to this project are documented here.
   cannot label (a GIF in MP4) is dropped as `WithAllowUnwritableDrop()` drops one: a
   `ClearPictures` whose every added picture is dropped leaves the file's pictures, which it
   removed, and a dropped `ReplacePictures` puts back what it took out, which was lost.
+- An Ogg Opus file whose OpusHead is too short to hold an output gain reports none (`caps`), and
+  under `WithAllowUnsupportedDrop()` a gain change is dropped with that reason
+  (`output-gain-unsupported`) and the rest of the edit written; the whole edit was refused
+  (`invalid-data`), as it still is without the option.
 
 ### Added
 
@@ -155,6 +301,15 @@ All notable changes to this project are documented here.
   Matroska `track`, `album`, `info`) and the keys it reads as, a number's total among them, none
   for a name a reader leaves out. Names read by a rule of the reader's own are rows too (`trkn`,
   `TRCK`, the date frames, a MusicBrainz `UFID`).
+- `Capabilities.StripOnlyReason` (and `WithStripOnlyReason`): why a write that keeps the file's
+  legacy containers is refused where a legacy strip is written. `Capabilities.TagsReadOnlyReason`
+  (and `WithTagsReadOnlyReason`): why a change of the tags is refused where an output-gain change
+  that leaves the R128 gain tags alone (`--keep-r128`), or a legacy strip, is written.
+  `Capabilities.OutputGainReason` (and `WithOutputGainReason`): why a file of a format that stores
+  an output gain holds none. `caps` prints each, `stripOnlyReason`, `tagsReadOnlyReason` and
+  `outputGainReason` in JSON; a file whose tags are read-only lists no editable keys.
+- Plan operation lines `leading ID3v2 size corrected (N declared, M read)`, where a rewrite gives
+  a stray tag its true size, and `N leading byte(s) moved into a GEOB frame`.
 
 ## [1.9.0]
 

@@ -118,7 +118,7 @@ func TestDumpNoteNamesLeadingBytes(t *testing.T) {
 		t.Fatalf("dump exit = %d", code)
 	}
 	for line := range strings.Lines(out) {
-		if strings.Contains(line, "a legacy container holds non-tag content") {
+		if strings.Contains(line, "a legacy container holds content not shown") {
 			if !strings.Contains(line, "leading bytes") {
 				t.Errorf("the opaque-content note does not name the leading bytes: %q", line)
 			}
@@ -126,6 +126,22 @@ func TestDumpNoteNamesLeadingBytes(t *testing.T) {
 		}
 	}
 	t.Errorf("dump missing the opaque-content note:\n%s", out)
+}
+
+// TestDumpNoteNamesChainedTags: a stray tag chained behind another, whose frames no legacy view reads,
+// is opaque legacy content, and the dump note and the lint finding name it.
+func TestDumpNoteNamesChainedTags(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "chained.flac")
+	lead := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Lead Title"))
+	if err := os.WriteFile(path, slices.Concat(lead, lead, testfile.TaggedFLAC("test")), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"dump", "lint"} {
+		out, _, _ := runCLI(t, cmd, path)
+		if !strings.Contains(out, "a legacy container holds content not shown") || !strings.Contains(out, "chained tag") {
+			t.Errorf("%s output does not name the chained tag as content not shown:\n%s", cmd, out)
+		}
+	}
 }
 
 // TestDumpAndLintSurfaceLegacyOnly: dump legacy note and lint legacy-only-tags for legacy-only tag.
@@ -163,7 +179,7 @@ func TestDumpShowsBothLegacyNotes(t *testing.T) {
 	if !strings.Contains(out, "only in a legacy container") {
 		t.Errorf("dump missing the legacy-only-tags note:\n%s", out)
 	}
-	if !strings.Contains(out, "a legacy container holds non-tag content") {
+	if !strings.Contains(out, "a legacy container holds content not shown") {
 		t.Errorf("dump missing the opaque-content note (shadowed?):\n%s", out)
 	}
 

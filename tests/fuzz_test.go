@@ -195,6 +195,50 @@ func FuzzParse(f *testing.F) {
 		f.Add(append(testfile.ID3v2(3, testfile.TextFrame(3, "MVIN", "ab/cd/12")), b...)) // garbage MVIN pair: projects verbatim, round-trips, no panic
 		chap := slices.Concat([]byte("ch0\x00"), testfile.BE32(2000), testfile.BE32(1000), bytes.Repeat([]byte{0xFF}, 8))
 		f.Add(append(testfile.ID3v2(3, testfile.ID3Frame(3, "CHAP", chap)), b...)) // a CHAP that ends before it starts: reads open
+		// A copy of the stream's first bytes ahead of it, and of its bytes from 1200 on, as a tag grown in
+		// place leaves them, in a tag past the end of the file.
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), b[:1000]), len(b)+1000), b))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), b[1200:1200+5*417+100]), len(b)+1000), b))
+		// A v2.4 tag of a true size, a PRIV holding two MPEG frames ahead of a TALB that runs on.
+		f.Add(slices.Concat(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "T"), testfile.ID3Frame(4, "PRIV", slices.Concat([]byte("o\x00"), mp3Frames(2))),
+			[]byte("TALB"), testfile.Syncsafe(110), []byte{0, 0}, []byte("\x00Tag Album")), b))
+	}
+	// Copies of a stream of frames no two alike in a tag past the end of the file, and a stream that
+	// opens with frames alike.
+	{
+		var distinct, broken []byte
+		for i := range 40 {
+			fr := slices.Concat([]byte{0xFF, 0xFB, 0x90, 0x00}, make([]byte, 413))
+			for k := 4; k < len(fr); k += 8 {
+				fr[k] = byte(i + 1)
+			}
+			distinct = append(distinct, fr...)
+			if broken = append(broken, fr...); i == 9 {
+				broken = append(broken, "JUNKJUN"...)
+			}
+		}
+		title := testfile.TextFrame(3, "TIT2", "T")
+		for _, c := range []struct{ lead, stream []byte }{
+			{slices.Concat(title, distinct[:16*417]), distinct},                                                                                  // its first 16 frames
+			{slices.Concat(title, distinct[417:16*417], []byte{1, 1, 1}), distinct},                                                              // frames from its second, bytes no frame holds behind
+			{slices.Concat(title, broken[417:30*417+7]), broken},                                                                                 // holding a break of its own, 20 frames behind it
+			{title, slices.Concat(mp3Frames(3), distinct)},                                                                                       // no copy: three frames alike open the stream
+			{title, slices.Concat(paddedSilence(24, 70), distinct)},                                                                              // silence that repeats with its padding, cut ahead of its short frame
+			{slices.Concat(title, paddedSilence(0, 36), distinct[:4*417]), slices.Concat(paddedSilence(0, 36), distinct)},                        // a copy opening in silence
+			{title, slices.Concat(markedFrame(false, 500), markedFrame(false, 501), markedFrame(false, 500), markedFrame(false, 501), distinct)}, // two frames that alternate, twice
+		} {
+			f.Add(slices.Concat(declaring(testfile.ID3v2(3, c.lead), len(c.stream)+1000), c.stream))
+		}
+	}
+	// ADTS frames of 8000 bytes, a run of them resuming inside the second's body, ahead of frames of
+	// another channel layout, behind a tag past the end of the file.
+	{
+		run := make([]byte, 36000)
+		for _, at := range []int{0, 8000, 12000, 20000, 28000} {
+			copy(run[at:], adtsStream(2, 1, 7993)[:7])
+		}
+		audio := slices.Concat(run, adtsStream(3, 40, 200))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), len(audio)+1000), audio))
 	}
 	for _, damaged := range damagedMatroska() {
 		f.Add(damaged)
@@ -228,7 +272,7 @@ func FuzzParse(f *testing.F) {
 	// Streams behind a leading tag whose declared size cannot be right: past the end of the file and
 	// overstating inside it; with padding, a v2.4 footer, v2.4 frame sizes plain and sync-safe, a
 	// frame running on into the stream, and the v2.2 frame IDs "MPC" and "MAC" that stream markers
-	// read as; and a tag the end of the file cuts.
+	// read as; free-format streams; and a tag the end of the file cuts.
 	{
 		small := testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "x"))
 		long := slices.Concat([]byte("\x00eng\x00"), bytes.Repeat([]byte("c"), 300))
@@ -247,6 +291,27 @@ func FuzzParse(f *testing.F) {
 		f.Add(slices.Concat(declaring(slices.Concat(small, []byte("TALB"), testfile.BE32(40), []byte{0, 0}), 1<<20), wvBlock(1|wvRate44k|wvFinal, 4410, make([]byte, 16))))
 		f.Add(slices.Concat(declaring(v22, 1<<20), mpcSV8(44100, 0, 0, 2)))
 		f.Add(slices.Concat(declaring(v22, 1<<20), monkeys))
+		// A free-format stream behind a tag overstating inside it, behind bytes no frame holds, and its
+		// second header damaged behind a tag past the end; a tag frame holding free-format frames to its end.
+		free := mp3FreeFrames(6, 96, true)
+		f.Add(slices.Concat(declaring(small, len(free)/2), free))
+		f.Add(slices.Concat(declaring(small, len(free)/2+3), []byte{1, 2, 3}, free))
+		damaged := slices.Clone(free)
+		damaged[97] = 0
+		f.Add(slices.Concat(declaring(small, 1<<20), damaged))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(4, testfile.ID3Frame(4, "PRIV", mp3FreeFrames(4, 96, false)), []byte("ZZZZ\x00\x00\x00\x40\x00\x00")), 1<<20), free))
+		if crc, err := os.ReadFile(freeformatCRCMP3); err == nil {
+			f.Add(slices.Concat(declaring(small, len(crc)/2), crc)) // its frames protected by a CRC
+		}
+		// UTF-16 synced lyrics, each line behind a byte-order mark and a newline, in a tag past the end.
+		lyrics := slices.Concat([]byte{1}, []byte("eng"), []byte{2, 1}, utf16Text("", false, true))
+		for i := range 4 {
+			lyrics = slices.Concat(lyrics, utf16Text("\nline "+string(rune('0'+i)), false, true), testfile.BE32(1000*(i+1)))
+		}
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.ID3Frame(3, "SYLT", lyrics)), 1<<20), mp3Frames(3)))
+		// A picture whose pixels spell Layer III headers a frame apart, in a tag past the end.
+		picture := slices.Concat([]byte{0}, []byte("image/bmp\x00"), []byte{3, 0}, bmpImage(0, 0xFB, 0xFF))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(4, testfile.ID3Frame(4, "APIC", picture)), 1<<20), mp3Frames(3)))
 		f.Add(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "cut by the end of the file"))[:30])
 		// A tag of no known version declaring past the end of the file, a byte, then FLAC: an edit grows the file until the tag's size fits.
 		f.Add([]byte("ID3000\x00\x00000fLaC\x00\x00\x00\"0000000000000000000000000000000000\x81\x00\x00\x000"))
@@ -268,6 +333,23 @@ func FuzzParse(f *testing.F) {
 		f.Add(ogg[:len(ogg)-100])
 		f.Add(slices.Concat(ogg[:len(ogg)-100], v1))
 		f.Add(slices.Concat(testfile.OggPage(2, 0, 7, 0, []byte("fishead\x00\x03\x00")), ogg, testfile.OggPage(4, 0, 7, 1, nil)))
+		f.Add(oggCutFirstPage(ogg))                   // bytes ahead of the first page shaped as one beginning a stream
+		f.Add(slices.Concat(forgedVorbisPage(), ogg)) // a page beginning a stream, its checksum failing, ahead of the first
+		// Opus whose bytes among its header pages are shaped as a page of the stream that a header
+		// rebuild could complete, ahead of an ID3v1 tag, with its OpusHead or one of 16 bytes; and Opus
+		// behind a page beginning a stream whose lacing values overstate it past a page continuing it.
+		if opus, err := os.ReadFile(sampleOpus); err == nil {
+			first := oggPages(opus)[0].len
+			cut := slices.Concat([]byte("OggS\x00\x00"), make([]byte, 8), opus[14:18], testfile.LE32(1), make([]byte, 4), []byte{255}, bytes.Repeat([]byte{255}, 255))
+			f.Add(slices.Concat(opus[:first], cut, opus[first:], v1))
+			short := testfile.OggPage(opus[5], 0, binary.LittleEndian.Uint32(opus[14:18]), 0, opus[27+int(opus[26]) : first][:16])
+			f.Add(slices.Concat(short, cut, opus[first:], v1))
+			f.Add(slices.Concat(short, opus[first:])) // an OpusHead of 16 bytes, which holds no gain
+			for _, n := range []int{20, 255} {
+				f.Add(slices.Concat([]byte("OggS\x00\x02"), make([]byte, 8), testfile.LE32(7), make([]byte, 8), []byte{byte(n)}, bytes.Repeat([]byte{255}, n),
+					[]byte("OpusHead"), testfile.OggPage(0, 0, 7, 1, []byte("x")), opus))
+			}
+		}
 	}
 	// Streams joined past the ID3 tags a file opens with, and a truncated MP3 with a tag after its last
 	// whole frame.
@@ -279,6 +361,13 @@ func FuzzParse(f *testing.F) {
 	// Behind such a tag, an ID3v1 tag and a tag whose body holds frames.
 	f.Add(slices.Concat(mp3InfoStream(3, 128, 576, 700), []byte("ID3\x04\x00\x00\x00\x00\x08\x00"), testfile.ID3v1("t", "", "", "", "", 255), testfile.ID3v2(4, mp3Frames(2)),
 		mp3InfoStream(3, 128, 576, 700)))
+	f.Add(slices.Concat(mp3InfoStream(3, 128, 576, 700), mp3FreeInfoStream(4, 208, 576, 700, true), mp3FreeFrames(3, 96, false))) // free-format streams, headed and not, joined behind one that states its bitrate
+	// A tag between joined streams whose size overstates by three frames of a stream with no header
+	// behind it, and one over a whole stream, in MP3 and in ADTS.
+	f.Add(slices.Concat(mp3InfoStream(3, 128, 576, 700), overBy(3*417), mp3Frames(6)))
+	f.Add(slices.Concat(mp3InfoStream(3, 128, 576, 700), overBy(3*417), mp3InfoStream(2, 128, 576, 0), mp3InfoStream(2, 128, 576, 0)))
+	f.Add(slices.Concat(adtsStream(2, 2, 16), overBy(3*23), adtsStream(2, 6, 16)))
+	f.Add(slices.Concat(adtsStream(2, 2, 16), overBy(2*23), adtsStream(2, 2, 16), adtsStream(2, 2, 16)))
 	truncated := mp3VBRStream(4, 6)
 	truncated[43] = 3 // frame count and byte count present
 	binary.BigEndian.PutUint32(truncated[48:52], 6*417)
@@ -360,6 +449,80 @@ func FuzzParse(f *testing.F) {
 	// Ogg Opus whose first audio packet shares the OpusTags page: it parses but is not
 	// page-aligned, so an edit's Prepare refuses with ErrUnalignedStream (accept-listed below).
 	f.Add([]byte("OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x004\x12\x00\x00\x00\x00\x00\x00\x16\xbb\xdb\t\x01\x13OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x00OggS\x00\x00\xc0\x03\x00\x00\x00\x00\x00\x004\x12\x00\x00\x01\x00\x00\x00\xe3K\x9c\x11\x02\x10\nOpusTags\x00\x00\x00\x00\x00\x00\x00\x00AUDIOPKT!!"))
+	// Ogg Opus whose one audio page holds no byte: no audio, so an edit is refused at Prepare.
+	f.Add([]byte("OggS\x00200000000d\x0f\x06d00000000\x01\x13OpusHead00000000000OggS\x00000000000d\x0f\x06d00000000\x01=OpusTags\f\x00\x00\x00000000000000\x01\x00\x00\x00\x1d\x00\x00\x0000000000000000000000000000000OggS\x00000000000d\x0f\x06d00000000\x00"))
+	f.Add(relaidJoin)     // Musepack whose audio and trailing bytes a rewrite joins into an APE footer
+	f.Add(relaidOverlap)  // Musepack whose older tag a rewrite uncovers, dropping the duplicate over it
+	f.Add(relaidOverlaps) // the same behind trailing bytes, a Lyrics3 block and an ID3v1 tag
+	f.Add(relaidBudget)   // Musepack whose ID3v1 tags spend the tags a scan takes, which only a strip gives back
+	f.Add(relaidADTS)     // ADTS whose stream runs on from the tag a strip uncovers, which the strip's read must not count
+	// Streams behind a stray tag whose declared size a rewrite writes true, and Ogg read-only for bytes
+	// between its header pages shaped as a page of the stream.
+	f.Add(strayFramePastTheEnd)   // FLAC, a frame of the tag past the end of the file
+	f.Add(strayExtHeaderFLAC)     // FLAC, the tag's extended header past the end
+	f.Add(strayExtHeaderAPE)      // Monkey's Audio, the tag's extended header past the end
+	f.Add(strayOverStream())      // FLAC, a frame of the tag over the stream inside the file
+	f.Add(oggCutPageAmongHeaders) // Ogg FLAC
+	f.Add(slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), bytes.Repeat([]byte{1}, 8), []byte("fLaC\x00\x00\x00\x22"), bytes.Repeat([]byte{1}, 8)),
+		[]byte(flacTail+"\xff\xf8\x19\x18\x00\xed\x00\x12\x34\x00\x12\x34\x60\x78"))) // FLAC behind a stray tag of a true size holding a stale marker
+	f.Add(cutMarkerAtDeclaredEnd) // WavPack whose block holds a marker cut short where the stray tag declares its end
+	// The same with an APE tag, and with zeros, behind the audio, which make the marker's header whole.
+	f.Add(slices.Concat(cutMarkerAtDeclaredEnd, apeTagText(map[string]string{"Title": "Behind"})))
+	f.Add(slices.Concat(cutMarkerAtDeclaredEnd, make([]byte, 64)))
+	f.Add(markerPastTheAudio) // WavPack whose block holds a marker whose header runs past the audio into the tags
+	// WavPack block headers back to back behind a tag past the end, each holding the rest in its body.
+	headers := wvBlock(1|wvRate44k|wvInitial|wvFinal, 4410, nil)
+	binary.LittleEndian.PutUint32(headers[4:8], 64*32+8)
+	f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), 2*64*32+1100), bytes.Repeat(headers, 64),
+		bytes.Repeat([]byte{0xFF, 0xF1, 0x50, 0x80, 0x00, 0xFF, 0xFC}, 2), make([]byte, 64*32+64)))
+	// MPEG frames behind a tag past the end of the file, the 31st stating 48 kHz, its rate damaged.
+	flipped := mp3Frames(60)
+	flipped[30*417+2] = 0x94
+	f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), len(flipped)+1000), flipped))
+	// Two MPEG streams joined, 44.1 kHz then 48 kHz, behind a tag past the end of the file.
+	joined := slices.Concat(mp3Frames(60), []byte("no frame's bytes"), bytes.Repeat(slices.Concat([]byte{0xFF, 0xFB, 0x94, 0x00}, make([]byte, 380)), 40))
+	f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), len(joined)+1000), joined))
+	// MPEG frames at 48 kHz right ahead of a stream at 44.1 kHz, in a tag declaring its end where it
+	// begins; and a copy from its second frame of a stream broken behind its tenth, ending where a
+	// frame ends, in a tag past the end of the file.
+	stale48 := bytes.Repeat(slices.Concat([]byte{0xFF, 0xFB, 0x94, 0x00}, make([]byte, 380)), 3)
+	f.Add(slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), stale48), mp3Frames(20)))
+	var broken []byte
+	for i := range 30 {
+		frame := slices.Concat([]byte{0xFF, 0xFB, 0x90, 0x00}, bytes.Repeat([]byte{byte(i)}, 413))
+		if broken = append(broken, frame...); i == 9 {
+			broken = append(broken, "JUNKJUN"...)
+		}
+	}
+	f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), broken[417:16*417+7]), len(broken)+1000), broken))
+	if wv, err := os.ReadFile(sampleWV); err == nil {
+		// The stream's first block cut 1000 bytes short ahead of it, its first two blocks and its third
+		// so cut, and its first block whole, in a tag past the end of the file.
+		first := int(binary.LittleEndian.Uint32(wv[4:8])) + 8
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), wv[:first-1000]), len(wv)+1000), wv))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), wv[:56010-1000]), len(wv)+1000), wv))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), wv[:first]), len(wv)+1000), wv))
+		// The first block's marker damaged, behind a tag whose last frame runs on into it and behind one
+		// of a true size; the second block's marker and size damaged.
+		damaged := slices.Clone(wv)
+		copy(damaged, "xxxx")
+		f.Add(slices.Concat(declaring(overrunningTag(3, 30), len(wv)+1000), damaged))
+		f.Add(slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), damaged))
+		damaged = slices.Clone(wv)
+		copy(damaged[first:], "xxxxxxxx")
+		f.Add(damaged)
+		// The second block's size, its marker whole, running 100 bytes on into the third.
+		damaged = slices.Clone(wv)
+		binary.LittleEndian.PutUint32(damaged[first+4:], binary.LittleEndian.Uint32(damaged[first+4:])+100)
+		f.Add(damaged)
+		// The second block's 32 header bytes gone, alone and behind a tag whose last frame runs on into
+		// the first block, declaring its end on the third.
+		third := first + int(binary.LittleEndian.Uint32(wv[first+4:first+8])) + 8
+		damaged = slices.Clone(wv)
+		copy(damaged[first:], make([]byte, 32))
+		f.Add(damaged)
+		f.Add(slices.Concat(declaring(overrunningTag(3, 30), third), damaged))
+	}
 	f.Add([]byte{})
 	f.Add(flacCommentPictureSeed()) // FLAC with a base64 METADATA_BLOCK_PICTURE comment (regression)
 	// Owned comments nothing reads: a time that does not parse, a repeated chapter, a stray title,
@@ -378,7 +541,87 @@ func FuzzParse(f *testing.F) {
 		// Comment and lyrics frames with descriptions, a shared, an undefined and a garbage language.
 		f.Add(append(testfile.ID3v2(4, commFrame(4, "eng", "", "a\x00b"), commFrame(4, "eng", "", "c"), commFrame(4, "XXX", "d", "e"),
 			commFrame(4, "\xff\xfe\x01", "iTunNORM", "f"), usltFrame(4, "deu", "d", "g"), usltFrame(4, "deu", "d", "g")), b...))
+		// v2.4 tags whose frame sizes read two ways: one overstating its size, whose tie a character
+		// the sync-safe reading cuts settles plain, and one of a true size the plain reading reaches,
+		// a PRIV holding a frame where its size read sync-safe ends.
+		euros := slices.Concat([]byte("COMM\x00\x00\x01\x2b\x00\x00\x03eng\x00"), bytes.Repeat([]byte("\xe2\x82\xac"), 98))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Title"), euros), len(b)/2), bytes.Repeat([]byte("stale tag bytes "), 30), b))
+		priv := slices.Concat([]byte("PRIV\x00\x00\x01\x31\x00\x00"), make([]byte, 177), []byte("TALB\x00\x00\x00\x32\x00\x00"), bytes.Repeat([]byte("x"), 118))
+		f.Add(slices.Concat(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Title"), priv), b))
+		// A frame size holding a byte of 0x80 or more ahead of the frame where the readings part.
+		high := slices.Concat([]byte("USLT\x00\x00\x00\xc8\x00\x00\x00eng\x00"), bytes.Repeat([]byte("l"), 195),
+			[]byte("COMM\x00\x00\x01\x2c\x00\x00\x00eng\x00"), bytes.Repeat([]byte("c"), 295))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Title"), high), len(b)/2), bytes.Repeat([]byte("stale tag bytes "), 30), b))
+		// A sync-safe cover of 700 bytes whose image ends where it does, then 640 stale bytes, as many
+		// as its size read plain adds, ending where the stream begins.
+		cover := slices.Concat([]byte("\x00image/png\x00\x03\x00"), testfile.PNG())
+		cover = slices.Concat(cover, bytes.Repeat([]byte{0xAB}, 700-len(cover)-12), []byte("\x00\x00\x00\x00IEND\xae\x42\x60\x82"))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Title"), testfile.ID3Frame(4, "APIC", cover)), len(b)/2),
+			bytes.Repeat([]byte("stale tag bytes "), 40), b))
+		// Files a rewrite wrote with the bytes ahead of the audio, stale MPEG frames at 48 kHz, in a
+		// GEOB frame: the first of a v2.4 tag and the last of a v2.3 one ahead of MP3, and the first
+		// of a stray v2.4 tag read plain, behind a data-length indicator, ahead of FLAC.
+		stale := bytes.Repeat(slices.Concat([]byte{0xFF, 0xFB, 0x94, 0x00}, make([]byte, 380)), 3)
+		f.Add(slices.Concat(testfile.ID3v2(4, keptFrame(4, stale), testfile.TextFrame(4, "TIT2", "Title"), make([]byte, 64)), b))
+		f.Add(slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Title"), keptFrame(3, stale), make([]byte, 64)), b))
+		if flac, err := os.ReadFile(notagsFLAC); err == nil {
+			f.Add(slices.Concat(testfile.ID3v2(4, keptFramePlain(stale), plainFrames()), flac))
+			// A cover whose plain size runs into the FLAC padding the declared size ends inside.
+			jpeg := slices.Concat([]byte("\x00image/jpeg\x00\x03\x00"), testfile.JPEG(), bytes.Repeat([]byte{0xA5}, 563), []byte{0xFF, 0xD9})
+			f.Add(slices.Concat(declaring(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Title"), testfile.ID3Frame(4, "APIC", jpeg)), 1000), flac))
+			// Stray tags chained ahead of FLAC, bytes no tag holds behind them.
+			f.Add(slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "A")), testfile.ID3v2(4, testfile.TextFrame(4, "TALB", "B")), []byte{1, 2, 3}, flac))
+		}
+		// A comment of 300 bytes whose plain size runs into the zeros of the Info frame behind it.
+		comm := testfile.ID3Frame(4, "COMM", append([]byte("\x00eng\x00"), bytes.Repeat([]byte("c"), 295)...))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Title"), comm), 300), mp3InfoStream(20, 128, 576, 1080)))
+		// A tag as long as it declares, written plain, whose comment the sync-safe reading cuts in a character.
+		plainComm := slices.Concat([]byte("COMM\x00\x00\x01\x31\x00\x00\x03eng\x00"), bytes.Repeat([]byte("a\xc3\xa9bcdefgh"), 30))
+		f.Add(slices.Concat(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Title"), plainComm, bytes.Repeat([]byte("text, no frame. "), 12)), b))
+		// Ten frames copied from the twentieth into a tag that ends where the stream starts.
+		if starts := mpegFrameStarts(b); len(starts) > 30 {
+			f.Add(slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), b[starts[20]:starts[30]]), b))
+		}
 	}
+	// The first 1000 bytes of an Ogg stream copied into a stray tag, bytes no page holds behind them.
+	if ogg, err := os.ReadFile(notagsOgg); err == nil {
+		f.Add(slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), ogg[:1000], make([]byte, 37)), ogg))
+	}
+	// Marked streams behind a stray tag overstating into them: the first 1000 bytes of a FLAC and of
+	// an SV7 stream copied into the tag, and a FLAC, a Monkey's Audio stream of the older layout and
+	// an SV8 stream each joined to itself.
+	if flac, err := os.ReadFile(notagsFLAC); err == nil {
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), flac[:1000], make([]byte, 37)), 500), flac))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), len(flac)+500), flac, flac))
+	}
+	sv7, legacy := mpcSV7Stream(10, 1), legacyAPEStream(3, 400, 1)
+	f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), sv7[:1000]), 500), sv7))
+	f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), len(legacy)+500), legacy, legacy))
+	if mpc, err := os.ReadFile(chaptersMPC); err == nil {
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), len(mpc)+500), mpc, mpc))
+	}
+	// A copy of the first 170 of 340 MPEG frames no two alike, which recurs more than a window behind
+	// it, in a tag whose size ends 200 bytes short of it; and an MP3 joined to itself.
+	moved := movedStreams()[0].data[:340*418]
+	if starts := mpegFrameStarts(moved); len(starts) > 300 {
+		moved = moved[:starts[300]]
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), moved[:starts[170]]), -200), moved))
+	}
+	if mp3, err := os.ReadFile(notagsMP3); err == nil {
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), len(mp3)+500), mp3, mp3))
+	}
+	// Whole streams joined ahead of another behind a stray tag: a WavPack stream of one block, one of
+	// an unknown total, and an SV7 stream counting no frames, the tag's size ending at the second.
+	if wv, err := os.ReadFile(sampleWV); err == nil {
+		one := wvStream(1, 1|wvRate44k, 4410, 4410, 512)
+		unknown := wvStream(2, 1|wvRate44k, 4410, 0xFFFFFFFF, 512)
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), len(one)), one, wv))
+		f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), len(unknown)+500), unknown, wv))
+	}
+	countless := mpcSV7Stream(10, 1)
+	copy(countless[4:8], make([]byte, 4))
+	f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), len(countless)), countless, mpcSV7Stream(8, 2)))
+	f.Add(countless)     // alone, as long as its frames walked
 	f.Add(languageMKA()) // comments and a lyric with a TagLanguage
 
 	ctx := context.Background()
@@ -458,6 +701,11 @@ func FuzzParse(f *testing.F) {
 			}
 			assertTextItemsMatch(t, edited)
 			return false
+		}
+		// An output-gain change rewrites the stream's first page alone, which a file whose tags are
+		// read-only still takes where no R128 gain tag must follow it.
+		if doc.Format() == wl.FormatOggOpus {
+			roundTrip(func(e *wl.Editor) { e.SetOutputGain(-256) })
 		}
 		if roundTrip(func(e *wl.Editor) { e.Set(tag.Title, "fuzz") }) {
 			return

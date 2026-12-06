@@ -29,21 +29,47 @@ const maxFrameSize = 1<<28 - 1
 // maxElements frames, and a final-count CheckElementCap would reject a tag the reader
 // reads back fine. Pass bits.DefaultLimits.MaxElements, the read-path default.
 func CheckSize(writeVersion byte, frames []Frame, maxElements int) error {
-	if maxElements > 0 && len(frames) > maxElements {
+	return checkSize(writeVersion, frames, -1, maxElements)
+}
+
+// CheckFrontSize is [CheckSize] for the tag [RenderFrontTag] renders from e, counting the frame that
+// holds the bytes ahead of the audio where e holds them in one ([FrontTagEdit.InFrame]).
+func CheckFrontSize(e FrontTagEdit, maxElements int) error {
+	kept := int64(-1)
+	if e.InFrame {
+		kept = keptBodyLen(e.Gap)
+	}
+	return checkSize(e.Version, e.Frames, kept, maxElements)
+}
+
+// checkSize is [CheckSize] for frames and a GEOB whose body is kept bytes long, none where kept is
+// negative.
+func checkSize(writeVersion byte, frames []Frame, kept int64, maxElements int) error {
+	n := len(frames)
+	if kept >= 0 {
+		n++
+	}
+	if maxElements > 0 && n > maxElements {
 		return fmt.Errorf("%w: ID3v2 tag has %d frames, exceeding the %d-frame limit",
-			waxerr.ErrContentTooLarge, len(frames), maxElements)
+			waxerr.ErrContentTooLarge, n, maxElements)
 	}
 	var total int64 // int64 so a sum of large frames cannot wrap on 32-bit
 	class := waxerr.ErrContentTooLarge
 	for _, f := range frames {
-		fl := f.renderedLen()
+		fl := int64(f.renderedLen())
 		if writeVersion == 4 && fl > maxFrameSize {
-			return sizeErr(f, fl)
+			return sizeErr(f.ID, fl)
 		}
-		total += 10 + int64(fl)
-		if f.ID == "APIC" && 10+int64(fl) > maxFrameSize {
+		total += 10 + fl
+		if f.ID == "APIC" && 10+fl > maxFrameSize {
 			class = waxerr.ErrPictureTooLarge // no tag holds this picture, even alone
 		}
+	}
+	if kept >= 0 {
+		if writeVersion == 4 && kept > maxFrameSize {
+			return sizeErr("GEOB", kept)
+		}
+		total += 10 + kept
 	}
 	if total > maxFrameSize {
 		got, max := bits.SizeOverLimit(total, maxFrameSize)
@@ -52,12 +78,12 @@ func CheckSize(writeVersion byte, frames []Frame, maxElements int) error {
 	return nil
 }
 
-func sizeErr(f Frame, n int) error {
-	got, max := bits.SizeOverLimit(int64(n), maxFrameSize)
-	if f.ID == "APIC" {
+func sizeErr(id string, n int64) error {
+	got, max := bits.SizeOverLimit(n, maxFrameSize)
+	if id == "APIC" {
 		return fmt.Errorf("%w: APIC frame is %s, max %s", waxerr.ErrPictureTooLarge, got, max)
 	}
-	return fmt.Errorf("%w: %s frame is %s, max %s", waxerr.ErrContentTooLarge, f.ID, got, max)
+	return fmt.Errorf("%w: %s frame is %s, max %s", waxerr.ErrContentTooLarge, id, got, max)
 }
 
 // Frame is one ID3v2 frame. ID is always the 4-character v2.3/v2.4 identifier (a v2.2
@@ -170,8 +196,9 @@ func frameHead(h []byte, major byte, plain bool) (id string, size int64, flags [
 // rest is the byte count after the last frame read: free padding when the walk stopped on a
 // zero ID, the unread remainder otherwise. malformed names the frame header the walk stopped
 // at, and is empty when it stopped cleanly; it tells ParseTag whether rest is padding or
-// unreadable, and cause says why it stopped.
-func parseFrames(body []byte, major byte, tagUnsync bool, sizes frameSizes, maxElements int) (frames []Frame, rest int, malformed string, cause tailCause, err error) {
+// unreadable, and cause says why it stopped. high reports a frame read whose v2.4 size holds a
+// byte of 0x80 or more, which reads plain whatever sizes says ([frameSize]).
+func parseFrames(body []byte, major byte, tagUnsync bool, sizes frameSizes, maxElements int) (frames []Frame, rest int, malformed string, cause tailCause, high bool, err error) {
 	pos := 0
 	hdr, idLen := frameHeaderLen(major)
 	for pos+hdr <= len(body) {
@@ -182,14 +209,14 @@ func parseFrames(body []byte, major byte, tagUnsync bool, sizes frameSizes, maxE
 		// minimum-size (6/10 B) frames still amplifies into one Frame descriptor each;
 		// cap the count.
 		if err := bits.CheckElementCap(len(frames), maxElements, "ID3 frames"); err != nil {
-			return nil, 0, "", 0, err
+			return nil, 0, "", 0, false, err
 		}
 		id, size, flags, ok := frameHead(body[pos:pos+hdr], major, sizes != sizesSyncSafe)
 		if !ok {
-			return frames, len(body) - pos, id, tailBadID, nil
+			return frames, len(body) - pos, id, tailBadID, high, nil
 		}
 		if major == 4 && sizes == sizesPlain {
-			if alt := syncSafe(body[pos+4 : pos+8]); alt != size && !landsOnHeader(body, pos+hdr, size) && landsOnHeader(body, pos+hdr, alt) {
+			if alt := frameSize(body[pos:pos+hdr], false); alt != size && !landsOnHeader(body, pos+hdr, size) && landsOnHeader(body, pos+hdr, alt) {
 				size = alt
 			}
 		}
@@ -200,8 +227,9 @@ func parseFrames(body []byte, major byte, tagUnsync bool, sizes frameSizes, maxE
 			// The frame declares more bytes than the tag holds. Stop and name it: what
 			// follows is unreadable, not padding. Report the id the rest of the output uses,
 			// so a v2.2 tag does not warn about a "TAL" frame that dump lists as TALB.
-			return frames, len(body) - pos, reportedFrameID(id, major), tailOverrun, nil
+			return frames, len(body) - pos, reportedFrameID(id, major), tailOverrun, high, nil
 		}
+		high = high || major == 4 && !syncSafeField(body[pos+4:pos+8])
 		raw := body[start : start+int(size)]
 		pos = start + int(size)
 
@@ -212,9 +240,9 @@ func parseFrames(body []byte, major byte, tagUnsync bool, sizes frameSizes, maxE
 		if body[pos] == 0 {
 			cause = tailDirtyPad
 		}
-		return frames, len(body) - pos, string(body[pos:min(pos+idLen, len(body))]), cause, nil
+		return frames, len(body) - pos, string(body[pos:min(pos+idLen, len(body))]), cause, high, nil
 	}
-	return frames, len(body) - pos, "", 0, nil
+	return frames, len(body) - pos, "", 0, high, nil
 }
 
 // landsOnHeader reports whether a frame body of size bytes at start ends where the region ends, or
@@ -242,16 +270,29 @@ const contentWindow = 64 << 10
 // wrong: past the extended header where one is flagged, the frames, the zero padding behind them
 // and the footer of a v2.4 tag that flags one, each reading of their sizes ending where they do
 // ([core.ContentReading]). The frames are stepped header to header through a sliding window, so
-// no body is read and a cover of any size is passed. No frame is taken past bound. The walk stops
-// at the header of another tag and where a codec that skips leading ID3 sniffs its stream, "MPCK"
-// and the like being valid frame IDs.
+// no body is read and a cover of any size is passed, but where two readings tie. No frame is taken
+// past bound. The walk stops at the header of another tag and where a codec that skips leading ID3
+// sniffs its stream, "MPCK" and the like being valid frame IDs.
 //
-// A v2.4 tag is walked with its frame sizes read sync-safe and, where one reads differently so,
-// plain: two readings. [v24FrameSizesArePlain] and [landsOnHeader] cannot choose between them, as
-// both judge by the end of the region. The likelier comes first: one whose walk ends at the bound
-// or where a stream or another tag begins beats one that ends on bytes no frame's, then one that
-// steps over more frames of a known ID, then the sync-safe one. [parseClipped] reads the tag as
-// the reading taken walked it.
+// A v2.4 tag is walked with its frame sizes read sync-safe and, where one that a reading steps over
+// reads differently so, plain: two readings. [v24FrameSizesArePlain] and [landsOnHeader] cannot
+// choose between them, as both judge by the end of the region. The likelier comes first. Hard
+// evidence leads: a frame the walks step alike ahead of where they part whose size holds a byte of
+// 0x80 or more, which no sync-safe writer writes, puts the plain reading first, though the
+// sync-safe walk ends where a codec sniffs a stream, as one may inside a cover's bytes; else a
+// data-length indicator of the frame where they part that states the plain reading of its size
+// alone puts that one first ([headWindow.dataLength]), whatever the bytes either walk lands on
+// behind it. Else one whose walk ends at the bound or where a stream or another tag begins beats
+// one that ends on bytes no frame's, unless the frame where the walks part speaks for the other
+// ([headWindow.against]), which then leads on hard evidence: stale bytes exactly as long as the
+// readings differ, behind a frame written sync-safe, end where the plain reading ends it, on the
+// stream. Where that frame says nothing, as a text frame with text right behind it does not, the
+// walk's end decides, a rule, as no byte of the file tells more. Then one that steps over more
+// frames of a known ID leads. Where neither leads, the frame where the walks part settles it by its
+// own bytes, hard evidence too, and those about its two ends ([headWindow.settle]). Where they say
+// nothing, as text-like bytes right behind a text frame do not, the specification's sync-safe
+// reading comes first, [core.ContentReading.Tied]: a rewrite could write that frame cut short or run
+// on. [parseClipped] reads the tag as the reading taken walked it.
 //
 // No reading is returned for a major version outside 2 to 4, the v2.2 compression flag or
 // whole-tag unsynchronisation, as such frames cannot be stepped over unread, nor for src holding
@@ -294,7 +335,7 @@ func ContentEnd(src core.ReaderAtSized, off, bound int64, limits bits.Limits) ([
 	if err != nil {
 		return nil, err
 	}
-	readings := []core.ContentReading{{End: safe.end, Last: safe.last}}
+	readings := []core.ContentReading{safe.reading(start, false)}
 	if !safe.differs {
 		return readings, nil
 	}
@@ -302,11 +343,47 @@ func ContentEnd(src core.ReaderAtSized, off, bound int64, limits bits.Limits) ([
 	if err != nil {
 		return nil, err
 	}
-	alt := core.ContentReading{End: plain.end, Last: plain.last, Alt: true}
-	if plain.landed && !safe.landed || plain.landed == safe.landed && plain.known > safe.known {
+	alt := plain.reading(start, true)
+	if safe.high {
+		alt.Hard = true
 		return []core.ContentReading{alt, readings[0]}, nil
 	}
-	readings[0].Tied = plain.landed == safe.landed && plain.known == safe.known
+	statesPlain, _, err := w.dataLength(safe.part, flags&hdrUnsync != 0)
+	switch {
+	case err != nil:
+		return nil, err
+	case statesPlain:
+		alt.Hard = true
+		return []core.ContentReading{alt, readings[0]}, nil
+	case plain.landed != safe.landed:
+		byPlain, spoke, err := w.against(safe.part, flags&hdrUnsync != 0)
+		if err != nil {
+			return nil, err
+		}
+		if spoke && byPlain != plain.landed {
+			if !byPlain {
+				readings[0].Hard = true
+				return append(readings, alt), nil
+			}
+			alt.Hard = true
+			return []core.ContentReading{alt, readings[0]}, nil
+		}
+		if plain.landed {
+			return []core.ContentReading{alt, readings[0]}, nil
+		}
+	case plain.known > safe.known:
+		return []core.ContentReading{alt, readings[0]}, nil
+	case plain.known == safe.known:
+		byPlain, settled, own, err := w.settle(safe.part, flags&hdrUnsync != 0)
+		if err != nil {
+			return nil, err
+		}
+		if byPlain {
+			alt.Hard = own
+			return []core.ContentReading{alt, readings[0]}, nil
+		}
+		readings[0].Hard, readings[0].Tied = own, !settled
+	}
 	return append(readings, alt), nil
 }
 
@@ -349,14 +426,28 @@ func (w *headWindow) at(pos int64) ([]byte, error) {
 }
 
 // stepped is what one walk of a tag's frames finds: where they, the zeros behind them and a flagged
-// footer end; where the first frame begins that is not followed by a frame of a known ID
-// ([core.ContentReading.Last]; [knownFrameIDs] holds no v2.2 ID); how many it steps over carry a
-// known ID; whether it ends at the bound or where a stream or another tag begins; and whether a
-// v2.4 size it meets reads differently the other way.
+// footer end, and whether that footer is there; where the first frame begins that is not followed by
+// a frame of a known ID ([core.ContentReading.Last]), whose own ID bears out the frame ahead of it
+// though its size runs past the frames, and where that frame ends by its size, lastEnd, 0 where its
+// ID is no known one; how many it steps over carry a known ID; whether it ends at the bound or where
+// a stream or another tag begins; and whether it meets a frame whose v2.4 size reads differently the
+// other way that one reading steps over, and where the first such frame begins, part: the two walks
+// step alike up to it. high reports a frame it steps over ahead of part whose size holds a byte of
+// 0x80 or more, which no sync-safe writer writes.
 type stepped struct {
-	end, last       int64
-	known           int
-	landed, differs bool
+	end, last, lastEnd, part      int64
+	known                         int
+	footer, landed, differs, high bool
+}
+
+// reading is the [core.ContentReading] of the walk r of the frames from start, alt for the reading
+// other than the format's own.
+func (r stepped) reading(start int64, alt bool) core.ContentReading {
+	c := core.ContentReading{End: r.end, Last: r.last, LastEnd: r.lastEnd, Borne: r.last > start, Landed: r.landed, Alt: alt, Footer: r.footer}
+	if r.differs {
+		c.Part = r.part
+	}
+	return c
 }
 
 // walk steps the frames from pos by their headers, v2.4 sizes read plain or sync-safe.
@@ -379,16 +470,26 @@ func (w *headWindow) walk(pos int64, major byte, plain, footer bool, maxElements
 		if !ok {
 			break
 		}
-		r.differs = r.differs || major == 4 && size != frameSize(b[:hdr], !plain)
-		if size > w.frames-pos-int64(hdr) {
-			break
-		}
+		known := knownID(id, major)
 		if n > 0 {
-			if vouched = vouched && knownFrameIDs[id]; vouched {
+			if vouched = vouched && known; vouched {
 				r.last = pos
 			}
 		}
-		if knownFrameIDs[id] {
+		if r.last == pos && known {
+			r.lastEnd = pos + int64(hdr) + size
+		}
+		// A header neither reading steps over, its size past the frames, stops both walks alike.
+		if major == 4 && !r.differs {
+			if other := frameSize(b[:hdr], !plain); other != size && min(size, other) <= w.frames-pos-int64(hdr) {
+				r.differs, r.part = true, pos
+			}
+		}
+		if size > w.frames-pos-int64(hdr) {
+			break
+		}
+		r.high = r.high || major == 4 && !r.differs && !syncSafeField(b[4:8])
+		if known {
 			r.known++
 		}
 		pos += int64(hdr) + size
@@ -410,7 +511,7 @@ func (w *headWindow) walk(pos int64, major byte, plain, footer bool, maxElements
 		if err != nil {
 			return stepped{}, err
 		}
-		if opensFooter(b) {
+		if r.footer = opensFooter(b); r.footer {
 			pos += 10
 		}
 	}
@@ -605,24 +706,34 @@ func clampPadding(nonPad, padSize int64) (int64, bool) {
 // Render assembles a full ID3v2 tag: the 10-byte header (no unsynchronisation,
 // no extended header), the frames, and padding zeros. writeVersion is 3 or 4.
 func Render(writeVersion byte, frames []Frame, padding int) []byte {
-	var fb []byte
-	for _, f := range frames {
-		fb = append(fb, renderFrame(writeVersion, f)...)
-	}
+	fb := renderFrames(writeVersion, frames)
 	// Clamp for direct Render callers: padding must not push frames+padding past the
 	// 28-bit size field. RenderFrontTag clamps earlier and CheckSize checks the frame bytes.
 	if clamped, _ := clampPadding(int64(len(fb))+10, int64(padding)); clamped < int64(padding) {
 		padding = int(clamped)
 	}
-	total := len(fb) + padding
-	out := make([]byte, 0, 10+total)
+	out := renderHeader(writeVersion, int64(len(fb)+padding), 10+len(fb)+padding)
+	out = append(out, fb...)
+	return append(out, make([]byte, padding)...)
+}
+
+// renderFrames renders frames back to back for the write version.
+func renderFrames(writeVersion byte, frames []Frame) []byte {
+	var fb []byte
+	for _, f := range frames {
+		fb = append(fb, renderFrame(writeVersion, f)...)
+	}
+	return fb
+}
+
+// renderHeader renders the 10-byte header of a tag of writeVersion declaring size bytes behind it,
+// with no flag set, into a slice of room bytes' capacity.
+func renderHeader(writeVersion byte, size int64, room int) []byte {
+	out := make([]byte, 0, room)
 	out = append(out, 'I', 'D', '3', writeVersion, 0, 0)
 	var sz [4]byte
-	putSyncSafe(sz[:], int64(total))
-	out = append(out, sz[:]...)
-	out = append(out, fb...)
-	out = append(out, make([]byte, padding)...)
-	return out
+	putSyncSafe(sz[:], size)
+	return append(out, sz[:]...)
 }
 
 // RenderChunk renders t for a WAV or AIFF chunk in place of src, the tag the chunk held in srcLen
@@ -677,7 +788,7 @@ func RenderedSize(frames []Frame) int64 {
 }
 
 // FrameNote is the dump --native note for one frame: what it is beyond its four-character
-// id. A described frame (COMM, USLT, TXXX) carries its identity in a description the id
+// id. A described frame (COMM, USLT, TXXX, GEOB) carries its identity in a description the id
 // does not show, so a bare "COMM 20 B" line cannot tell an iTunes normalization block
 // from a real comment, or show which descriptions [mapping.ID3TechnicalCommentDesc] keeps
 // out of the canonical view. The description is a stored string, so it goes through
@@ -694,6 +805,8 @@ func FrameNote(f Frame) string {
 		desc, _, _ = decodeUserText(f.Body)
 	case "USLT":
 		desc, _, _ = decodeLangText(f.Body)
+	case "GEOB":
+		desc = decodeObjectDescription(f.Body)
 	}
 	var notes []string
 	if desc != "" {
@@ -741,16 +854,7 @@ func renderFrame(writeVersion byte, f Frame) []byte {
 	n := f.renderedLen()
 	out := make([]byte, 0, 10+n)
 	out = append(out, f.ID[:4]...)
-	var sz [4]byte
-	if writeVersion == 4 {
-		putSyncSafe(sz[:], int64(n))
-	} else {
-		sz[0] = byte(n >> 24)
-		sz[1] = byte(n >> 16)
-		sz[2] = byte(n >> 8)
-		sz[3] = byte(n)
-	}
-	out = append(out, sz[:]...)
+	out = appendFrameSize(out, writeVersion, false, int64(n))
 	switch {
 	case f.Opaque:
 		out = append(out, f.Flags[0], f.Flags[1])
@@ -765,4 +869,18 @@ func renderFrame(writeVersion byte, f Frame) []byte {
 	}
 	out = append(out, f.Body...)
 	return out
+}
+
+// appendFrameSize appends the size field of a frame of n bytes in a tag of major version major: three
+// bytes for v2.2, else four, plain or, for v2.4 where plain is false, sync-safe.
+func appendFrameSize(out []byte, major byte, plain bool, n int64) []byte {
+	if major == 2 {
+		return append(out, byte(n>>16), byte(n>>8), byte(n))
+	}
+	if major == 4 && !plain {
+		var sz [4]byte
+		putSyncSafe(sz[:], n)
+		return append(out, sz[:]...)
+	}
+	return binary.BigEndian.AppendUint32(out, uint32(n))
 }

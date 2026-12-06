@@ -1,8 +1,10 @@
 package musepack
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
@@ -17,7 +19,8 @@ const headerWindow = 8192
 
 // parse reads geometry from the stream header, tags from the APE tag that is the store, and
 // legacy containers (leading ID3v2, trailing ID3v1) into the family view. An SV8 stream ends with
-// its SE packet; an SV7 stream says nowhere where its audio ends.
+// its SE packet; an SV7 stream says nowhere where its audio ends, and one whose header counts no
+// frames states no length: it is as long as the frames walked up to its tags ([sv7Frames]).
 func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -31,7 +34,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if err != nil {
 		return nil, err
 	}
-	d.leadingID3, d.streamAt = stray.Raw, streamAt
+	d.stray, d.streamAt = stray, streamAt
 
 	head, err := bits.ReadSlice(src, d.streamAt, min(size-d.streamAt, headerWindow), limit)
 	if fatal := bits.Fatal(err); fatal != nil {
@@ -47,21 +50,22 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d.header = h
 
 	// The tags start past the stream header. An SV8 stream's packet walk places its end and its
-	// chapters.
+	// chapters: the walk over the file, which is asked first, not over a layout a rewrite leaves.
 	var end tail.AudioEnd
 	packets := walk{end: -1, chapters: -1, capAt: -1}
 	if h.streamVersion == 8 {
+		walked := false
 		end = func(src core.ReaderAtSized, boundary int64) (int64, error) {
 			w, err := walkPackets(ctx, src, d.streamAt, boundary, limit, opts.Limits.MaxElements)
-			packets = w
+			if !walked {
+				packets, walked = w, true
+			}
 			return w.end, err
 		}
 	}
-	layout, err := tail.Scan(src, size, d.streamAt+h.headerLen, limit, opts.Limits.MaxElements, end)
-	if err != nil {
+	if d.trailer, err = tail.ScanTrailer(src, size, d.streamAt, d.streamAt+h.headerLen, limit, opts.Limits.MaxElements, end); err != nil {
 		return nil, err
 	}
-	d.trailer = tail.Trailer{Layout: layout}
 	warnings = append(warnings, d.trailer.Warnings("after the Musepack stream")...)
 
 	// Chapter packets sit inside the stream, before the trailer; a cap the walk meets past it, in a
@@ -87,13 +91,24 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d.leadingUnread = unread
 	warnings = append(warnings, projected...)
 
-	d.track = buildTrack(h, audioLen)
+	total := h.totalSamples
+	if h.streamVersion == 7 && total == 0 {
+		frames, err := sv7Frames(ctx, src, d.streamAt, d.trailer.Start, limit)
+		if err != nil {
+			return nil, err
+		}
+		total = uint64(frames) * sv7FrameSamples
+	}
+	d.track = buildTrack(h, total, audioLen)
 	media.Properties = core.Properties{Container: "Musepack", Tracks: []core.AudioTrack{d.track}}
 	if d.track.TotalSamples == 0 && d.trailer.Start > d.streamAt {
 		warnings = core.Warn(warnings, core.WarnNoAudioFrames,
 			"the Musepack header declares no samples; the file may not be audio")
 	}
 
+	if w, ok := d.stray.Warning(cmp.Or(d.trailer.RewriteRefusal(), d.trailer.StripRefusal())); ok {
+		warnings = slices.Insert(warnings, 0, w)
+	}
 	media.Warnings = warnings
 	if err := core.SetIdentity(src, media); err != nil {
 		return nil, err
@@ -102,15 +117,15 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	return media, nil
 }
 
-// buildTrack from the decoded header, the bitrate from the audioLen essence bytes.
-func buildTrack(h header, audioLen int64) core.AudioTrack {
+// buildTrack from the decoded header, total samples long, the bitrate from the audioLen essence bytes.
+func buildTrack(h header, total uint64, audioLen int64) core.AudioTrack {
 	// Raw name carries stream version; CanonicalCodec folds to "Musepack" and
 	// keeps SV7/SV8 as profile detail (same pattern as MPEG layer spellings).
 	t := core.AudioTrack{
 		Codec:        fmt.Sprintf("Musepack SV%d", h.streamVersion),
 		SampleRate:   h.sampleRate,
 		Channels:     h.channels,
-		TotalSamples: h.totalSamples,
+		TotalSamples: total,
 	}
 	t.Duration = core.SamplesToDuration(t.TotalSamples, t.SampleRate)
 	t.Bitrate = core.AverageBitrate(audioLen, t.Duration.Seconds())

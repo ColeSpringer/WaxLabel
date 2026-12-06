@@ -516,6 +516,26 @@ type LegacyV2View struct {
 	Unread int64
 }
 
+// unreadOf parses raw, a tag the chain's resolution read as span, as its legacy view does, and
+// returns it, nil where it is not parsed, with how many of its bytes could not be read: all of a tag
+// that is not parsed, a major version no specification defines being ignored as an MP3 owning it
+// ignores it ([readSpan]), or that is ignored whole ([Tag.Ignored]); else those from where its frame
+// walk stopped ([Tag.MalformedTail]).
+func unreadOf(raw []byte, span core.LeadingSpan, maxElements int) (*Tag, int64) {
+	if len(raw) < 10 || !span.HeaderOnly && (raw[3] < 2 || raw[3] > 4) {
+		return nil, int64(len(raw))
+	}
+	t, err := parseSpan(raw, span, maxElements)
+	switch {
+	case err != nil:
+		return nil, int64(len(raw))
+	case t.Ignored() != "":
+		return t, int64(len(raw))
+	}
+	_, unread := t.MalformedTail()
+	return t, unread
+}
+
 // strayBlock names a stray leading tag in its legacy warnings ([core.LegacyWarnings]).
 const strayBlock = "leading ID3v2 tag"
 
@@ -523,18 +543,15 @@ const strayBlock = "leading ID3v2 tag"
 // read it, into its legacy view. The stray leading tag of FLAC, Ogg, WavPack, Monkey's Audio and
 // Musepack takes this path.
 func LegacyV2Families(auth tag.TagSet, s Stray, maxElements int) LegacyV2View {
-	if len(s.Raw) < 10 { // no header: no tag at all, else bytes that cannot be one
-		return LegacyV2View{Opaque: len(s.Raw) > 0, Unread: int64(len(s.Raw))}
-	}
-	// One of a major version no specification defines is not parsed, and is ignored as an MP3
-	// owning it ignores it ([readSpan]).
-	if major := s.Raw[3]; !s.span.HeaderOnly && (major < 2 || major > 4) {
-		return LegacyV2View{Opaque: true, Unread: int64(len(s.Raw)),
-			Warnings: core.LegacyWarnings(core.Warn(nil, core.WarnMalformedTagEntry, undefinedVersion(major)), strayBlock)}
-	}
-	t, err := parseSpan(s.Raw, s.span, maxElements)
-	if err != nil {
-		return LegacyV2View{Opaque: true, Unread: int64(len(s.Raw))}
+	t, unread := unreadOf(s.Raw, s.span, maxElements)
+	switch {
+	case len(s.Raw) < 10: // no header: no tag at all, else bytes that cannot be one
+		return LegacyV2View{Opaque: len(s.Raw) > 0, Unread: unread}
+	case t == nil && !s.span.HeaderOnly && (s.Raw[3] < 2 || s.Raw[3] > 4):
+		return LegacyV2View{Opaque: true, Unread: unread,
+			Warnings: core.LegacyWarnings(core.Warn(nil, core.WarnMalformedTagEntry, undefinedVersion(s.Raw[3])), strayBlock)}
+	case t == nil:
+		return LegacyV2View{Opaque: true, Unread: unread}
 	}
 	proj := Project(t)
 	var contribs []core.Contribution
@@ -549,10 +566,6 @@ func LegacyV2Families(auth tag.TagSet, s Stray, maxElements int) LegacyV2View {
 	// non-standard ID) is content nothing can prove redundant; a strip would destroy it, so the
 	// container is opaque. Without this an ignored tag would project nothing and read as
 	// provably empty.
-	_, unread := t.MalformedTail()
-	if t.Ignored() != "" {
-		unread = int64(len(s.Raw))
-	}
 	// Why a tag is its header alone is reported where the chain is read ([ReadFrontStray]); the
 	// header's own parse would report it again.
 	if s.span.HeaderOnly {

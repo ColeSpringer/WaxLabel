@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2057,5 +2058,61 @@ func TestInputTooLargeAggregateRank(t *testing.T) {
 		if got := fold(tc.errs...); got != tc.want {
 			t.Errorf("%s: aggregate exit = %d, want %d", tc.name, got, tc.want)
 		}
+	}
+}
+
+// sv7CountingNoFrames is a Musepack SV7 file of 40 frames that ffmpeg decodes to silence, its header
+// counting none: the header's 24 bytes, the encoder's version, then the frames, each its 20-bit length
+// in bits and 8 bits coding no samples, packed into 32-bit little-endian words from their high bit.
+func sv7CountingNoFrames() []byte {
+	out := append([]byte("MP+\x07"), make([]byte, 20)...)
+	var word uint32
+	used := 0
+	put := func(v uint32, n int) {
+		for i := n - 1; i >= 0; i-- {
+			word = word<<1 | v>>i&1
+			if used++; used == 32 {
+				out, word, used = append(out, byte(word), byte(word>>8), byte(word>>16), byte(word>>24)), 0, 0
+			}
+		}
+	}
+	put(0x71, 8)
+	for range 40 {
+		put(8, 20)
+		put(0, 8)
+	}
+	word <<= 32 - used
+	return append(out, byte(word), byte(word>>8), byte(word>>16), byte(word>>24))
+}
+
+// A Musepack SV7 file whose header counts no frames is audio, as ffmpeg reads it: dump reads its 40
+// frames, 1045 ms, verify takes its digest, and set and a legacy strip write it, keeping every byte of
+// the stream and its digest, plain and behind a stray leading tag.
+func TestSV7CountingNoFramesIsAudio(t *testing.T) {
+	stream := sv7CountingNoFrames()
+	tagged := append([]byte("ID3\x03\x00\x00\x00\x00\x00\x10TIT2\x00\x00\x00\x06\x00\x00\x00Title"), stream...)
+	for name, data := range map[string][]byte{"plain": stream, "behind a stray tag": tagged} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "countless.mpc")
+			if err := os.WriteFile(path, data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			jd := decodeJSONOne[jsonDocument](t, mustDumpJSON(t, path))
+			if jd.Properties == nil || jd.Properties.DurationMs != 1045 || slices.ContainsFunc(jd.Warnings, func(w jsonWarning) bool { return w.Code == "no-audio" }) {
+				t.Fatalf("dump %+v, warnings %+v; want 1045 ms and no missing audio", jd.Properties, jd.Warnings)
+			}
+			essence := decodeJSONOne[jsonVerify](t, mustRun(t, 0, "--json", "verify", path)).Essence
+			mustRun(t, 0, "set", path, "--set", "ALBUM=Edited")
+			if out, err := os.ReadFile(path); err != nil || !bytes.Contains(out, stream) {
+				t.Fatalf("set wrote %d bytes without the stream's %d (%v)", len(out), len(stream), err)
+			}
+			mustRun(t, 0, "set", path, "--legacy", "strip")
+			if out, err := os.ReadFile(path); err != nil || !bytes.HasPrefix(out, stream) {
+				t.Fatalf("the strip wrote %d bytes, want the stream first (%v)", len(out), err)
+			}
+			if after := decodeJSONOne[jsonVerify](t, mustRun(t, 0, "--json", "verify", path)).Essence; after != essence || essence == "" {
+				t.Errorf("essence after the writes %q, before %q; want it unchanged", after, essence)
+			}
+		})
 	}
 }

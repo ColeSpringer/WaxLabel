@@ -20,11 +20,11 @@ import (
 // TestSizeErrHumanized checks the size-limit messages report humanized binary magnitudes
 // rather than raw byte counts.
 func TestSizeErrHumanized(t *testing.T) {
-	apic := sizeErr(Frame{ID: "APIC"}, 60*1024*1024)
+	apic := sizeErr("APIC", 60*1024*1024)
 	if !strings.Contains(apic.Error(), "MiB") {
 		t.Errorf("APIC size error = %q, want a humanized MiB message", apic.Error())
 	}
-	frame := sizeErr(Frame{ID: "TIT2"}, 60*1024*1024)
+	frame := sizeErr("TIT2", 60*1024*1024)
 	if !strings.Contains(frame.Error(), "MiB") {
 		t.Errorf("frame size error = %q, want a humanized MiB message", frame.Error())
 	}
@@ -1192,6 +1192,26 @@ func TestSpaceFrameIDIsQuoted(t *testing.T) {
 	}
 }
 
+// The unreadable tail of a tag unsynchronised as a whole counts the bytes the file holds there: 20
+// "FF 00" pairs the walk reads as 20 bytes are 40 of the file's.
+func TestUnreadTailOfAnUnsynchronisedTagCountsTheFilesBytes(t *testing.T) {
+	for _, major := range []byte{2, 3} {
+		title := testfile.TextFrame(3, "TIT2", "Title")
+		if major == 2 {
+			title = slices.Concat([]byte("TT2"), []byte{0, 0, 6}, []byte("\x00Title"))
+		}
+		raw := testfile.ID3v2(major, title, bytes.Repeat([]byte{0xFF, 0x00}, 20))
+		raw[5] |= hdrUnsync
+		tg, err := ParseTag(raw, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if id, n := tg.MalformedTail(); id == "" || n != 40 || len(tg.Frames()) != 1 {
+			t.Errorf("v2.%d: malformed tail (%q, %d), %d frames; want the 40 bytes behind the title", major, id, n, len(tg.Frames()))
+		}
+	}
+}
+
 // A frame ID holding a control or high byte ends the frame walk: what follows is an unreadable
 // tail, not padding, and a rewrite says it is not carried.
 func TestControlByteFrameIDEndsTheWalk(t *testing.T) {
@@ -1364,7 +1384,9 @@ func TestV24SyncSafeTagsWithStalePaddingStaySyncSafe(t *testing.T) {
 // tag reads sync-safe, as mutagen, ffmpeg and TagLib read it. When that reading is wrong it stops at
 // a zero run inside a plain-size frame, and the frame's rest is non-zero: it is reported unreadable,
 // never taken for padding. Where it is right, junk or stale frames after the padding are reported
-// the same way, and the live frames read, not stale ones a plain reading would land on.
+// the same way, and the live frames read, not stale ones a plain reading would land on. A size
+// holding a byte of 0x80 or more is no sync-safe one: that frame reads plain whatever the vote, and
+// one the walks step alike before they part wins the vote for plain.
 func TestV24TiedVoteReadsSyncSafeAndReportsTheRest(t *testing.T) {
 	apicHead := slices.Concat([]byte{0}, []byte("image/png\x00"), []byte{3, 0})
 	cut := slices.Concat(apicHead, bytes.Repeat([]byte{0xAB}, 73-len(apicHead)), make([]byte, 10), bytes.Repeat([]byte{0xCD}, 201-83))
@@ -1374,6 +1396,10 @@ func TestV24TiedVoteReadsSyncSafeAndReportsTheRest(t *testing.T) {
 	title := testfile.TextFrame(4, "TIT2", "Title")
 	junkEnd := make([]byte, 256)
 	copy(junkEnd[252:], "JUNK")
+	// 200 bytes, 0xC8: plain whichever way the tag is read. Read sync-safe, the 300-byte APIC behind it
+	// ends on ten zeros, as a walk reaching padding does.
+	highComment := slices.Concat([]byte("\x00eng\x00"), bytes.Repeat([]byte("c"), 195))
+	zeroed := slices.Concat(apicHead, bytes.Repeat([]byte{0xAB}, 172-len(apicHead)), make([]byte, 10), bytes.Repeat([]byte{0xCD}, 300-182))
 	// Read plain, the APIC's 555 bytes land on these stale frames, after 223 zeros.
 	stale := slices.Concat(make([]byte, 223), testfile.TextFrame(4, "TPE1", "OldArtist"), testfile.TextFrame(4, "TALB", "OldAlbum"), make([]byte, 40))
 	for _, c := range []struct {
@@ -1382,14 +1408,17 @@ func TestV24TiedVoteReadsSyncSafeAndReportsTheRest(t *testing.T) {
 		ids    []string
 		artist string
 		tail   bool
+		plain  bool
 	}{
-		{"a plain APIC cut at a zero run", [][]byte{title, plainV24Frame("APIC", cut)}, []string{"TIT2", "APIC"}, "", true},
-		{"a plain GEOB cut at a zero run", [][]byte{title, plainV24Frame("GEOB", geob)}, []string{"TIT2", "GEOB"}, "", true},
+		{"a plain APIC whose size holds a high byte", [][]byte{title, plainV24Frame("APIC", cut)}, []string{"TIT2", "APIC"}, "", false, true},
+		{"a plain APIC behind a frame whose size holds a high byte", [][]byte{title, plainV24Frame("COMM", highComment), plainV24Frame("APIC", zeroed)},
+			[]string{"TIT2", "COMM", "APIC"}, "", false, true},
+		{"a plain GEOB cut at a zero run", [][]byte{title, plainV24Frame("GEOB", geob)}, []string{"TIT2", "GEOB"}, "", true, false},
 		{"a sync-safe APIC before padding ending in junk", [][]byte{title, testfile.ID3Frame(4, "APIC", apic), junkEnd},
-			[]string{"TIT2", "APIC"}, "", true},
+			[]string{"TIT2", "APIC"}, "", true, false},
 		{"stale frames where the plain reading lands", [][]byte{title, testfile.ID3Frame(4, "APIC", apic),
 			testfile.TextFrame(4, "TPE1", "Artist"), testfile.TextFrame(4, "TALB", "Album"), stale},
-			[]string{"TIT2", "APIC", "TPE1", "TALB"}, "Artist", true},
+			[]string{"TIT2", "APIC", "TPE1", "TALB"}, "Artist", true, false},
 	} {
 		tg, err := ParseTag(testfile.ID3v2(4, c.frames...), 0)
 		if err != nil {
@@ -1400,9 +1429,9 @@ func TestV24TiedVoteReadsSyncSafeAndReportsTheRest(t *testing.T) {
 			ids = append(ids, f.ID)
 		}
 		id, n := tg.MalformedTail()
-		if !slices.Equal(ids, c.ids) || strings.Contains(FramesNote(tg), "non-sync-safe") || (id != "" && n > 0) != c.tail || tg.Padding() != 0 {
-			t.Errorf("%s: frames %v, note %q, tail (%q, %d), padding %d; want %v read sync-safe and the rest unreadable",
-				c.name, ids, FramesNote(tg), id, n, tg.Padding(), c.ids)
+		if !slices.Equal(ids, c.ids) || strings.Contains(FramesNote(tg), "non-sync-safe") != c.plain || (id != "" && n > 0) != c.tail || tg.Padding() != 0 {
+			t.Errorf("%s: frames %v, note %q, tail (%q, %d), padding %d; want %v, plain sizes noted %v, the rest unreadable %v",
+				c.name, ids, FramesNote(tg), id, n, tg.Padding(), c.ids, c.plain, c.tail)
 		}
 		if v, _ := Project(tg).Tags.First(tag.Artist); v != c.artist {
 			t.Errorf("%s: ARTIST = %q, want %q", c.name, v, c.artist)
@@ -1701,8 +1730,9 @@ func (markerCodec) Resync(window []byte) (int, bool) {
 // ReadFrontStray returns the first leading tag and where the stream starts behind it: past chained
 // tags and a gap, which go with the tag, or at the tag's end when no stream is found there. A tag
 // whose declared size is not believed ends where its frames and padding do when the stream starts
-// there or behind them, the bytes between ahead of the stream. It is its header when its frames
-// run on past the stream's start, or when it declares more than the source holds and no stream is
+// there or behind them, the bytes between ahead of the stream. Where its frames run on past the
+// stream's start it ends where the first frame that nothing bears out begins, and it is its header
+// when that frame is its first or when it declares more than the source holds and no stream is
 // found. The reads are refused over the limit.
 func TestReadFrontStray(t *testing.T) {
 	lead := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Lead"))
@@ -1743,7 +1773,8 @@ func TestReadFrontStray(t *testing.T) {
 		{"tag then stream", slices.Concat(lead, mark), 1 << 20, len(lead), len(lead), stray, nil},
 		{"tag filling the source", lead, 1 << 20, len(lead), len(lead), stray, nil},
 		{"tag, gap, stream", slices.Concat(lead, gap, mark), 1 << 20, len(lead), len(lead) + len(gap), strayAndGap, nil},
-		{"two tags then stream", slices.Concat(lead, second, mark), 1 << 20, len(lead), len(lead) + len(second), strayAndGap, nil},
+		// The tag chained behind the first is reported as a tag ([Stray.Entries]), no leading bytes.
+		{"two tags then stream", slices.Concat(lead, second, mark), 1 << 20, len(lead), len(lead) + len(second), stray, nil},
 		{"tag, no stream", slices.Concat(lead, gap), 1 << 20, len(lead), len(lead), stray, nil},
 
 		{"size past the source, then stream", slices.Concat(lying(lead, 1<<20), mark), 1 << 20, len(lead), len(lead), unbelieved, nil},
@@ -1753,8 +1784,9 @@ func TestReadFrontStray(t *testing.T) {
 		{"the marker's size bytes fitting a frame", slices.Concat(lying(lead, 1<<20), mark, testfile.BE32(4), make([]byte, 20)), 1 << 20,
 			len(lead), len(lead), unbelieved, nil},
 		{"size past the source, no stream", lying(lead, 1), 1 << 20, 10, 10, unbelieved, nil},
+		// The tag ends where the frame running on begins.
 		{"size past the source, a frame running over the stream", slices.Concat(lying(overshoot, 1<<20), mark, make([]byte, 100)), 1 << 20,
-			10, len(overshoot), slices.Concat(unbelieved, []core.WarningCode{core.WarnLeadingBytes}), nil},
+			len(lead), len(overshoot), slices.Concat(unbelieved, []core.WarningCode{core.WarnLeadingBytes}), nil},
 		// A size the frames and padding reach is believed, whatever a frame holds.
 		{"size overstating inside the source, a frame running over the stream", slices.Concat(lying(overshoot, 50), mark, make([]byte, 100)), 1 << 20,
 			len(overshoot) + 50, len(overshoot) + 50, stray, nil},
@@ -1783,10 +1815,10 @@ func TestReadFrontStray(t *testing.T) {
 			len(lead), len(lead) + len(gap) + core.ResyncWindow, slices.Concat(unbelieved, []core.WarningCode{core.WarnLeadingBytes}), nil},
 		{"size overstating inside the source, a tag longer than the window, a frame running over the stream",
 			slices.Concat(lying(slices.Concat(long, []byte("TALB"), testfile.BE32(12), []byte{0, 0}), 50), mark, []byte("\x01not zero"), make([]byte, 100)), 1 << 20,
-			10, len(long) + 10, slices.Concat(unbelieved, []core.WarningCode{core.WarnLeadingBytes}), nil},
+			len(long), len(long) + 10, slices.Concat(unbelieved, []core.WarningCode{core.WarnLeadingBytes}), nil},
 		// A frame taking in the marker and ending on a second one: the stream starts ahead of that.
 		{"size past the source, a frame ending on a later marker", slices.Concat(lying(overshoot, 1<<20), mark, make([]byte, 8), mark), 1 << 20,
-			10, len(overshoot), slices.Concat(unbelieved, []core.WarningCode{core.WarnLeadingBytes}), nil},
+			len(lead), len(overshoot), slices.Concat(unbelieved, []core.WarningCode{core.WarnLeadingBytes}), nil},
 		{"size overstating inside the source, no stream", slices.Concat(lying(lead, 50), gap, make([]byte, 100)), 1 << 20,
 			len(lead) + 50, len(lead) + 50, stray, nil},
 		{"size overstating inside the source, the stream past it", slices.Concat(lying(lead, 50), gap, make([]byte, 60), mark), 1 << 20,
@@ -1799,9 +1831,10 @@ func TestReadFrontStray(t *testing.T) {
 		// Read plain, the walk steps over TIT2, a 305-byte PRIV and a TALB holding the marker, and
 		// ends on the stream: the likelier reading, though the marker in its TALB is the stream it
 		// runs past. Read sync-safe, the PRIV is 177 bytes, and the search from it finds the marker
-		// it holds, which that walk runs past too.
+		// it holds. The TALB behind the PRIV read plain settles the readings there: the tag is read
+		// plain up to the TALB, which runs on into the marker it holds, the stream.
 		{"two readings, each running past the stream nearest its last frame", slices.Concat(lying(twoWays, 1<<20), mark), 1 << 20,
-			10, len(twoWays) - 16 - 305 + 100, slices.Concat(unbelieved, []core.WarningCode{core.WarnLeadingBytes}), nil},
+			len(twoWays) - 16, len(twoWays) - 16 + 11, slices.Concat(unbelieved, []core.WarningCode{core.WarnLeadingBytes}), nil},
 		// The marker the first tag's search finds lies inside the tag chained behind it, which is
 		// believed: it is no stream behind the chain.
 		{"a stream found inside a later tag of the chain", slices.Concat(lying(lead[:10], 1<<20), holding, make([]byte, core.ResyncWindow+10), mark), 1 << 20,
@@ -1819,6 +1852,10 @@ func TestReadFrontStray(t *testing.T) {
 			raw := stray.Raw
 			if !errors.Is(err, c.err) {
 				t.Fatalf("err = %v, want %v", err, c.err)
+			}
+			// A codec puts the tag's own warning first, once it knows whether a strip is refused.
+			if w, ok := stray.Warning(nil); ok {
+				ws = slices.Insert(ws, 0, w)
 			}
 			var codes []core.WarningCode
 			for _, w := range ws {
@@ -2158,6 +2195,36 @@ func FuzzParseTag(f *testing.F) {
 	f.Add(lying([]byte{'I', 'D', '3', 3, 0, hdrExtHeader, 0, 0, 0, 0}, testfile.BE32(6), make([]byte, 6), testfile.TextFrame(3, "TIT2", "hi")))
 	f.Add(lying([]byte("ID3\x02\x00\x00\x00\x00\x00\x00"), []byte("TT2\x00\x00\x03\x00hi")))
 	f.Add(lying(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "hi")), []byte("TALB"), testfile.BE32(12), []byte{0, 0}))
+	// Ties the frame where the two readings part settles: a data-length indicator, a PNG ending with the
+	// plain reading, a character the sync-safe reading cuts, zero padding, remains of an older tag;
+	// a frame size holding a byte of 0x80 or more, alone and ahead of where the readings part; and a
+	// tag of a true size whose plain reading reaches its end, which a vote of known frame IDs reads
+	// sync-safe.
+	plainFrame := func(id string, flags byte, body []byte) []byte {
+		return slices.Concat([]byte(id), testfile.BE32(len(body)), []byte{0, flags}, body)
+	}
+	junk := []byte("\x01stale bytes no frame holds")
+	png := slices.Concat(testfile.PNG(), bytes.Repeat([]byte{0xAB}, 242), []byte("\x00\x00\x00\x00IEND\xae\x42\x60\x82"))
+	f.Add(lying(testfile.ID3v2(4, plainFrame("COMM", v24DataLen, slices.Concat(testfile.Syncsafe(296), long[:296]))), junk))
+	f.Add(lying(testfile.ID3v2(4, plainFrame("APIC", 0, slices.Concat([]byte("\x00image/png\x00\x03\x00"), png))), junk))
+	f.Add(lying(testfile.ID3v2(4, plainFrame("COMM", 0, slices.Concat([]byte("\x03eng\x00"), bytes.Repeat([]byte("\xe2\x82\xac"), 98)))), junk))
+	f.Add(lying(testfile.ID3v2(4, testfile.ID3Frame(4, "COMM", long[:205])), make([]byte, 40), junk))
+	f.Add(lying(testfile.ID3v2(4, testfile.ID3Frame(4, "COMM", long[:205])), []byte{1, 2}, testfile.TextFrame(4, "TPE1", "a"), testfile.TextFrame(4, "TALB", "b"), junk))
+	f.Add(lying(testfile.ID3v2(4, plainFrame("COMM", 0, long[:200])), junk))
+	f.Add(lying(testfile.ID3v2(4, plainFrame("USLT", 0, long[:200]), plainFrame("COMM", 0, long[:300])), junk))
+	priv := slices.Concat(make([]byte, 177), []byte("TALB"), testfile.Syncsafe(50), []byte{0, 0}, bytes.Repeat([]byte("x"), 118))
+	f.Add(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "hi"), plainFrame("PRIV", 0, priv)))
+	// One walk ending where the stream begins, the parting frame's own bytes speaking for the other:
+	// 128 stale bytes behind a sync-safe cover whose image ends where it ends, and behind a sync-safe
+	// comment, remains of an older tag among them; a plain cover whose sync-safe end holds the
+	// stream's marker.
+	jpeg := slices.Concat([]byte("\x00image/jpeg\x00\x03\x00"), testfile.JPEG())
+	jpeg = slices.Concat(jpeg, bytes.Repeat([]byte{0xAB}, 205-len(jpeg)-2), []byte{0xFF, 0xD9})
+	stale := bytes.Repeat([]byte("stale tag bytes "), 8)
+	f.Add(lying(testfile.ID3v2(4, testfile.ID3Frame(4, "APIC", jpeg)), stale))
+	f.Add(lying(testfile.ID3v2(4, testfile.ID3Frame(4, "COMM", long[:205])), []byte{1, 2}, testfile.TextFrame(4, "TPE1", "a"), testfile.TextFrame(4, "TALB", "b"), stale[:128-26]))
+	cover := slices.Concat([]byte("\x00image/png\x00\x03\x00"), png)
+	f.Add(lying(testfile.ID3v2(4, plainFrame("APIC", 0, slices.Concat(cover[:172], []byte("MARK\x00\x00\x00\x04\x00\x00data"), cover[186:]))), junk))
 
 	f.Fuzz(func(t *testing.T, data []byte) {
 		if declared, ok := TagSize(data); ok {
@@ -2220,45 +2287,6 @@ func TestV22CompressionFlagIgnoresTag(t *testing.T) {
 	v3, err := ParseTag(wrapTag(3, 0x40, append([]byte{0, 0, 0, 6, 0, 0, 0, 0, 0, 0}, rawFrame(3, "TIT2", []byte("\x00T"))...)), 0)
 	if err != nil || len(v3.Frames()) != 1 {
 		t.Errorf("v2.3 extended header: err=%v frames=%d", err, len(v3.Frames()))
-	}
-}
-
-// SkipTags passes the ID3v1 and ID3v2 tags that open at an offset, each by its header, at most
-// core.MaxLeadingTags of them, and counts them; a tag that runs past the end stops it, and a read
-// over the limit is refused.
-func TestSkipTags(t *testing.T) {
-	v1 := testfile.ID3v1("T", "", "", "", "", 255)
-	v2 := testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "x"))
-	frame := []byte{0xFF, 0xFB, 0x90, 0x00, 0, 0, 0, 0}
-	for _, c := range []struct {
-		name string
-		data []byte
-		want int
-		tags int
-	}{
-		{"an ID3v1 tag and two ID3v2 tags", slices.Concat(v1, v2, v2, frame), len(v1) + 2*len(v2), 3},
-		{"no tag", frame, 0, 0},
-		{"a tag running past the end", slices.Concat(v1, v2[:len(v2)-1]), len(v1), 1},
-		{"more tags than the bound", bytes.Repeat(v2, core.MaxLeadingTags+1), core.MaxLeadingTags * len(v2), core.MaxLeadingTags},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			got, tags, err := SkipTags(core.BytesSource(c.data), 0, int64(len(c.data)), 1<<20)
-			if err != nil || got != int64(c.want) || tags != c.tags {
-				t.Errorf("SkipTags = %d, %d tags, %v; want %d, %d tags", got, tags, err, c.want, c.tags)
-			}
-		})
-	}
-	if _, _, err := SkipTags(core.BytesSource(slices.Concat(v1, frame)), 0, 200, 64); !errors.Is(err, waxerr.ErrSizeTooLarge) {
-		t.Errorf("a header read over the limit: err = %v, want declared size too large", err)
-	}
-	// The headers lie inside the file, so a read of one that fails is an error; one past the end of
-	// the file is no tag.
-	data := slices.Concat(v1, v2, frame)
-	if _, _, err := SkipTags(&testfile.Faulty{Src: core.BytesSource(data), Fails: testfile.From(int64(len(v1)))}, 0, int64(len(data)), 1<<20); !errors.Is(err, syscall.EIO) {
-		t.Errorf("a header read failing inside the file: err = %v, want the read's own failure", err)
-	}
-	if got, tags, err := SkipTags(core.BytesSource(v1[:100]), 0, 200, 1<<20); err != nil || got != 0 || tags != 0 {
-		t.Errorf("a header past the end of the file: %d, %d tags, %v; want no tag", got, tags, err)
 	}
 }
 

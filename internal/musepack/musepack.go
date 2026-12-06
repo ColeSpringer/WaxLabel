@@ -73,14 +73,34 @@ func (c Codec) Resync(window []byte) (int, bool) {
 	}
 }
 
+// Whole reports whether b, bytes from an SV7 or SV8 marker on, hold the stream to its end
+// ([core.HeadMarker]): SV8's packets up to its stream-end packet, or SV7's frames, as many as its
+// header counts or, where it counts none, chaining whole up to the next marker ([sv7Whole]).
+func (Codec) Whole(b []byte) bool {
+	if len(b) < len(sv8Magic) || string(b[:len(sv8Magic)]) != sv8Magic {
+		return sv7Whole(b)
+	}
+	for pos := len(sv8Magic); pos < len(b); {
+		p, ok := parsePacket(b[pos:], int64(len(b)-pos))
+		if !ok {
+			return false
+		}
+		if p.key == keyEnd {
+			return true
+		}
+		pos += int(p.size)
+	}
+	return false
+}
+
 // Parse reads metadata from src into a Media.
 func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	return parse(ctx, src, opts)
 }
 
 // Capabilities: shared APEv2 fields/pictures, plus this container's chapter store.
-func (Codec) Capabilities(m *core.Media, _ core.WriteOptions) core.Capabilities {
-	caps := tail.Capabilities(core.FormatMusepack, m)
+func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabilities {
+	caps := tail.Capabilities(core.FormatMusepack, m, opts)
 	caps.Chapters = chapterCapability(m)
 	return caps
 }

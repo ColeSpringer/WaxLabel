@@ -1,8 +1,13 @@
 package musepack
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
+	"slices"
+
+	"github.com/colespringer/waxlabel/internal/bits"
+	"github.com/colespringer/waxlabel/internal/core"
 
 	"github.com/colespringer/waxlabel/waxerr"
 )
@@ -20,6 +25,11 @@ const (
 	sv7FrameSamples = 1152
 	sv7Version      = 0x07
 	sv7VersionAlt   = 0x17
+	// sv7FrameBit is where an SV7 stream's first frame starts, in bits from the end of its 24-byte
+	// header: the encoder's version, the header's last byte, opens the word behind them.
+	sv7FrameBit = 8
+	// sv7Window is how much of an SV7 stream a walk of its frames reads at a time.
+	sv7Window = 64 << 10
 )
 
 // sampleRates is the four-entry table both versions index into.
@@ -64,6 +74,100 @@ func parseSV7(b []byte) (header, error) {
 		totalSamples:  uint64(frames) * sv7FrameSamples,
 		headerLen:     sv7HeaderLen,
 	}, nil
+}
+
+// sv7Whole reports whether b, bytes from an SV7 marker on, hold as many frames as its header counts:
+// each opens with its length in bits, 20 bits wide, the frames packed into 32-bit little-endian words
+// read from their high bit, the first sv7FrameBit bits into them. Where the header counts none, they
+// are whole where they chain whole up to the last word of b, the next marker behind it; a length of 0
+// is no frame's.
+func sv7Whole(b []byte) bool {
+	if len(b) < sv7HeaderLen {
+		return false
+	}
+	frames := binary.LittleEndian.Uint32(b[4:8])
+	words := b[sv7HeaderLen : sv7HeaderLen+(len(b)-sv7HeaderLen)/4*4]
+	bits := int64(len(words)) * 8
+	// length is the length field of the frame at pos, which pos+20 <= bits holds.
+	length := func(pos int64) int64 {
+		w := pos / 32 * 4
+		v := uint64(binary.LittleEndian.Uint32(words[w:])) << 32
+		if w+8 <= int64(len(words)) {
+			v |= uint64(binary.LittleEndian.Uint32(words[w+4:]))
+		}
+		return int64(v >> (44 - pos%32) & 0xFFFFF)
+	}
+	pos := int64(sv7FrameBit)
+	if frames == 0 {
+		for pos+20 <= bits {
+			n := length(pos)
+			if n == 0 {
+				break
+			}
+			pos += 20 + n
+		}
+		return pos > sv7FrameBit && pos <= bits && bits-pos < 32
+	}
+	for range frames {
+		if pos+20 > bits {
+			return false
+		}
+		pos += 20 + length(pos)
+	}
+	return pos <= bits
+}
+
+// sv7Frames counts the frames of the SV7 stream at streamAt in src that chain whole up to end, as a
+// reader walks them where the header counts none: from sv7FrameBit bits behind the header, each opens
+// with its length in bits, 20 bits wide, a length of 0 being no frame's, and one that runs past end is
+// cut. The stream is read sv7Window bytes at a time, each within limit, ctx checked before each.
+func sv7Frames(ctx context.Context, src core.ReaderAtSized, streamAt, end, limit int64) (int64, error) {
+	base := streamAt + sv7HeaderLen
+	if end <= base {
+		return 0, nil
+	}
+	if err := bits.CheckAlloc(min(sv7Window, end-base), limit); err != nil {
+		return 0, err
+	}
+	total := (end - base) / 4 * 32
+	var buf []byte
+	bufAt := int64(-1)
+	// word is the w-th 32-bit word of the stream behind its header; ok is false where the source ends
+	// short of it.
+	word := func(w int64) (v uint64, ok bool, err error) {
+		if off := w * 4; bufAt < 0 || off < bufAt || off+4 > bufAt+int64(len(buf)) {
+			if err := ctx.Err(); err != nil {
+				return 0, false, err
+			}
+			buf = slices.Grow(buf[:0], sv7Window)[:min(sv7Window, total/8-off)]
+			if ok, err := bits.FillWithin(src, buf, base+off); !ok {
+				return 0, false, err
+			}
+			bufAt = off
+		}
+		return uint64(binary.LittleEndian.Uint32(buf[w*4-bufAt:])), true, nil
+	}
+	frames, pos := int64(0), int64(sv7FrameBit)
+	for pos+20 <= total {
+		hi, ok, err := word(pos / 32)
+		if err != nil || !ok {
+			return frames, err
+		}
+		v := hi << 32
+		if pos%32 > 12 {
+			lo, ok, err := word(pos/32 + 1)
+			if err != nil || !ok {
+				return frames, err
+			}
+			v |= lo
+		}
+		n := int64(v >> (44 - pos%32) & 0xFFFFF)
+		if n == 0 || pos+20+n > total {
+			break
+		}
+		frames, pos = frames+1, pos+20+n
+	}
+	return frames, nil
 }
 
 // parseSV8 walks for the first "SH" after the magic. Later packets are not decoded

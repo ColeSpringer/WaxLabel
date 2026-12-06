@@ -537,8 +537,7 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 			return nil, readOnlyRefusal(caps)
 		case caps.OutputGain < core.AccessFull:
 			if !wo.AllowUnsupportedDrop {
-				return nil, fmt.Errorf("%w: an output gain cannot be written to %s %s file",
-					waxerr.ErrUnsupportedTag, core.IndefiniteArticle(e.base.Format.String()), e.base.Format)
+				return nil, outputGainRefusal(caps)
 			}
 			outputGainDropped = true
 		}
@@ -871,8 +870,11 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 			core.SyncedLyricsUnsupportedMessage(e.base.Format))
 	}
 	if outputGainDropped {
-		wp.Report.Warnings = core.Warn(wp.Report.Warnings, core.WarnOutputGainUnsupported,
-			core.OutputGainUnsupportedMessage(e.base.Format))
+		msg := core.OutputGainUnsupportedMessage(e.base.Format)
+		if why := caps.OutputGainReason(); why != nil {
+			msg = core.RefusalText(why) + "; the gain was dropped"
+		}
+		wp.Report.Warnings = core.Warn(wp.Report.Warnings, core.WarnOutputGainUnsupported, msg)
 	}
 	wp.Report.Warnings = append(wp.Report.Warnings, r128Warnings...)
 	if picturesDropped {
@@ -939,7 +941,7 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 		// writes): a re-projected value such as GENRE=17 written as "Rock" must not read
 		// as a conflict when the written value still agrees.
 		result := planResultTags(wp, edited)
-		wp.Report.Warnings = appendLegacyConflictWarnings(wp.Report.Warnings, e.base.Families, e.patch, result, wo.Legacy)
+		wp.Report.Warnings = appendLegacyConflictWarnings(wp.Report.Warnings, e.base.Families, e.patch, result, wo.Legacy, stripRefusal(e.base) != nil)
 		// Warn when a patched value is reduced by the destination's field-level write
 		// capability, using the same projected result tags as the legacy conflict check.
 		wp.Report.Warnings = appendValueReducedWarnings(wp.Report.Warnings, caps, patchKeys, editedTags, result)
@@ -1397,8 +1399,9 @@ func appendSingleValuedWarnings(ws []core.Warning, base, intent tag.TagSet, stor
 // appendLegacyConflictWarnings flags keys this edit changes that still live in a
 // preserved legacy container (ID3v1/APEv2 under LegacyPreserve). Only edit-introduced
 // divergence (agreed before, disagrees after). Uses [core.FamilySelected] against
-// result tags. One warning per key.
-func appendLegacyConflictWarnings(ws []core.Warning, fams []core.FamilyValue, patch tag.TagPatch, result tag.TagSet, legacy core.LegacyPolicy) []core.Warning {
+// result tags. One warning per key. stripRefused says the codec refuses the strip that
+// would drop the container, which the warning then does not advise.
+func appendLegacyConflictWarnings(ws []core.Warning, fams []core.FamilyValue, patch tag.TagPatch, result tag.TagSet, legacy core.LegacyPolicy, stripRefused bool) []core.Warning {
 	if legacy != core.LegacyPreserve {
 		return ws
 	}
@@ -1421,12 +1424,15 @@ func appendLegacyConflictWarnings(ws []core.Warning, fams []core.FamilyValue, pa
 			continue
 		}
 		seen[f.Key] = true
-		// --legacy strip always drops the stale container. lint --fix does so only when
-		// every legacy container is redundant with the canonical set, so the message
-		// qualifies it.
+		// --legacy strip drops the stale container where the codec does not refuse it.
+		// lint --fix does so only when every legacy container is redundant with the
+		// canonical set, so the message qualifies it.
+		advice := "use --legacy strip to drop it (lint --fix does so only when the legacy container is fully redundant)"
+		if stripRefused {
+			advice = "a legacy strip, which would drop it, is refused for this file"
+		}
 		ws = core.Warn(ws, core.WarnLegacyConflict, fmt.Sprintf(
-			"preserved %s tag still holds the old %s value and now conflicts with the edit; use --legacy strip to drop it (lint --fix does so only when the legacy container is fully redundant)",
-			f.Family, f.Key))
+			"preserved %s tag still holds the old %s value and now conflicts with the edit; %s", f.Family, f.Key, advice))
 	}
 	return ws
 }

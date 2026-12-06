@@ -110,7 +110,7 @@ func (e *editFlags) bind(cmd *cobra.Command) {
 	f.Var(&e.lyricsLang, "lyrics-lang", "language code for the LYRICS values this invocation sets or adds, as --comment-lang")
 	f.BoolVar(&e.stripEncoder, "strip-encoder", false, "clear ENCODER, the software stamp an encoder or transcoder leaves behind, wherever the format stores it (a WAV ISFT item and a FLAC/Ogg vendor string included)")
 	f.StringVar(&e.preset, "preset", "", "write policy preset: preserve|compatible|minimal")
-	f.StringVar(&e.legacy, "legacy", "", "legacy-tag policy: preserve|strip. strip removes ID3v1/Lyrics3/APEv2/stray-ID3 containers unconditionally, warning when one holds the only copy of a value (--strict then refuses)"+legacyIFFHelp)
+	f.StringVar(&e.legacy, "legacy", "", "legacy-tag policy: preserve|strip. strip removes ID3v1/Lyrics3/APEv2/stray-ID3 containers, warning when one holds the only copy of a value (--strict then refuses), and is refused where the output would not read back with the same audio"+legacyIFFHelp)
 	f.StringVar(&e.id3Multi, "id3-multi", "", id3MultiHelp)
 	f.StringVar(&e.padding, "padding", "", "reserve at least N bytes of padding after the metadata, with the same size suffixes as --max-size (e.g. 8KiB; FLAC default 8192; MP3/AAC/MP4 reuse the existing region; 0 writes none, like --no-padding)")
 	f.BoolVar(&e.noPadding, "no-padding", false, "write no padding after the metadata (no effect on Ogg, WAV, AIFF and Matroska, where padding is not the caller's to set: an Opus comment packet and a WAV or AIFF id3 chunk keep what they have)")

@@ -37,27 +37,62 @@ func (Codec) Sniff(header []byte) bool {
 }
 
 // Resync finds the first frame in window confirmed by a second agreeing frame at its computed
-// length inside window ([core.Resyncer]). Unlike the parser's scan, a lone header confirms nothing.
+// length inside window ([core.Resyncer]): a free-format frame's length is the one the headers of its
+// stream in window show, three of them at least ([freeHeads.length]), where it can open a stream
+// of that length ([opensWith]). Unlike the parser's scan, a lone header confirms nothing.
 func (Codec) Resync(window []byte) (int, bool) {
-	i, _, ok := firstFrame(window, nextFrameConfirms)
+	var lists freeLists
+	i, _, ok := firstFrame(window, 0, func(w []byte, i int, info mpegInfo) bool {
+		if info.frameBitrate == 0 {
+			if !opensFree(w[i:], info) {
+				return false
+			}
+			if info.freeLen, _, _ = lists.of(info, i).length(w, i, info, false, true); !opensWith(w[i:], info, info.freeLen) {
+				return false
+			}
+		}
+		return nextFrameConfirms(w, i, info)
+	})
 	return i, ok
 }
 
-// UnitLen is the length of the frame window opens with ([core.Chainer]); a free-format frame
-// states none.
+// UnitLen is the length of the frame window opens with ([core.Chainer]); a free-format frame is of
+// the length the headers of its stream in window show ([freeLength]), none where they show none.
+// A window shorter than the frame's span ([Codec.UnitSpan]) runs to the end of its range
+// ([core.UnitSpanner]), where two frames that end it show their length.
 func (Codec) UnitLen(window []byte) (int, bool) {
 	info, ok := decodeHeader(window)
+	if ok && info.frameBitrate == 0 {
+		info.freeLen = freeLength(window, len(window) < freeSpan(info))
+	}
 	n := frameLength(info)
 	return n, ok && n > 0
 }
 
-// Fits reports whether a frame of the stream prev opens with, of its version, layer and sample
-// rate, could be n bytes long at some bitrate, padded or not ([core.UnitFitter]).
-func (Codec) Fits(prev []byte, n int) bool {
-	if len(prev) < 4 {
-		return false
+// UnitSpan is how many bytes of the frame head opens with [Codec.UnitLen] and [Codec.Fits] read
+// ([core.UnitSpanner]): its header, and where it states no bitrate and can open a stream
+// ([opensFree]), as many as show the length of its stream's frames ([freeSpan]).
+func (Codec) UnitSpan(head []byte) int {
+	if h, ok := decodeHeader(head); ok && h.frameBitrate == 0 && h.layer == 3 {
+		return freeSpan(h)
 	}
-	h := [4]byte{prev[0], prev[1], prev[2], prev[3]}
+	return 4
+}
+
+// Fits reports whether a frame of the stream prev opens with, of its version, layer and sample
+// rate, could be n bytes long at some bitrate, padded or not; where prev states no bitrate, at the
+// length the headers of its stream in prev show, padded or not, read as [Codec.UnitLen] reads it
+// ([core.UnitFitter]).
+func (Codec) Fits(prev []byte, n int) bool {
+	f, ok := decodeHeader(prev)
+	switch {
+	case !ok:
+		return false
+	case f.frameBitrate == 0:
+		free := freeLength(prev, len(prev) < freeSpan(f))
+		return free > 0 && (n == free || n == free+slot(f.layer))
+	}
+	h := f.header
 	for rate := byte(1); rate < 15; rate++ {
 		for pad := range byte(2) {
 			h[2] = rate<<4 | prev[2]&0x0C | pad<<1 | prev[2]&0x01
@@ -113,7 +148,7 @@ func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabiliti
 	var refusal error
 	if m != nil {
 		if d, ok := m.Native.(*doc); ok && d != nil {
-			refusal = id3.CheckRewrite(d.id3, d.moved)
+			refusal = id3.CheckRewrite(d.id3)
 		}
 	}
 	return core.NewCapabilities(core.FormatMP3, refusal != nil, fields, pictures, chapters, core.AccessPartial, perField).

@@ -63,8 +63,9 @@ func WithPadding(p PaddingPolicy) WriteOption {
 	}
 }
 
-// WithLegacyPolicy sets legacy-container handling. [LegacyStrip] removes them
-// unconditionally; the plan warns [WarnLegacyStripDropped]. On WAV and AIFF it moves
+// WithLegacyPolicy sets legacy-container handling. [LegacyStrip] removes them whatever values
+// they alone hold, which the plan warns of ([WarnLegacyStripDropped]); a strip whose output would
+// not read back with the same audio, or could lose some, is refused. On WAV and AIFF it moves
 // the LIST/INFO and native text chunk values into the ID3 chunk and removes those
 // chunks. [Document.PlanLintFix] never chooses strip when that would destroy unique data.
 func WithLegacyPolicy(p LegacyPolicy) WriteOption {
@@ -91,8 +92,9 @@ func WithLockWait(fn func()) WriteOption {
 }
 
 // WithVerifyEssence adds an audio check to the read-back every write runs: the output's essence,
-// as a fresh parse finds it, must hash to the source's and sit where the plan placed it.
-// SaveBack and SaveAsFile check the temp before the rename; WriteTo checks before streaming.
+// as a fresh parse finds it, must hash to the source's and sit where the plan placed it, whatever
+// limits the Document was parsed under. SaveBack and SaveAsFile check the temp before the rename;
+// WriteTo checks before streaming.
 func WithVerifyEssence() WriteOption {
 	return func(o *core.WriteOptions) { o.VerifyEssence = true }
 }

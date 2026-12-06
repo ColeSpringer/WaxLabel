@@ -3,6 +3,7 @@ package tail
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/colespringer/waxlabel/internal/ape"
 	"github.com/colespringer/waxlabel/internal/bits"
@@ -13,27 +14,185 @@ import (
 )
 
 // Trailer is the tail of a stream whose APE tag is its tag store (WavPack, Monkey's Audio, Musepack),
-// as [Scan] found it. The APE tag nearest the end of the file is the store, and any other is a
+// as [ScanTrailer] found it. The APE tag nearest the end of the file is the store, and any other is a
 // duplicate a rewrite drops. The ID3v1 tags and Lyrics3 blocks are legacy, kept unless stripped, and
 // the junk is kept ahead of the store.
 type Trailer struct {
 	Layout
+
+	// moved is why every rewrite is refused ([Trailer.RewriteRefusal]).
+	moved string
+}
+
+// ScanTrailer scans as [Scan] does, but for its strip read, the tail of a stream whose APE tag is its
+// tag store, then reads it again as a rewrite lays it out ([TrailerPlan.Segments]) where that is
+// otherwise than the file holds it ([relay]): the junk ahead of the tags, no duplicate, and the ID3v1
+// tags and Lyrics3 blocks behind the store. Where that layout is refused, for a reason [reread] names,
+// no rewrite is planned ([Trailer.RewriteRefusal]). Else, where there are ID3v1 tags or Lyrics3
+// blocks to strip and the rewrite lays the tail out anew or the scan took as many tags as it takes,
+// it is read as a strip leaves it, without them, and a strip whose layout is so refused is refused
+// ([Layout.StripRefusal]). The store is the file's, or a bare footer where it holds none. end is
+// asked over the file first, then over each layout.
+func ScanTrailer(src core.ReaderAtSized, size, start, floor, limit int64, maxElements int, end AudioEnd) (Trailer, error) {
+	l, err := scan(src, size, start, floor, limit, maxElements, end, false, false)
+	if err != nil {
+		return Trailer{}, err
+	}
+	t := Trailer{Layout: l}
+	r := t.relays()
+	if r.any() {
+		why, err := t.relaidWhy(src, start, floor, limit, maxElements, end, false)
+		if err != nil {
+			return Trailer{}, err
+		}
+		if why != "" {
+			t.moved = "once a rewrite " + andList(r.phrases(false)) + ", " + why
+			return t, nil
+		}
+	}
+	if t.Without(KindAPEv2, KindJunk).HasTags() && (r.any() || t.spent) {
+		why, err := t.relaidWhy(src, start, floor, limit, maxElements, end, true)
+		if err != nil {
+			return Trailer{}, err
+		}
+		if why != "" {
+			t.stripMoves = "once a strip " + andList(r.phrases(true)) + ", " + why
+		}
+	}
+	return t, nil
+}
+
+// relay is what a rewrite of a trailer lays out otherwise than the file holds it, between the audio
+// and the store.
+type relay struct {
+	junk  bool // junk behind a tag goes ahead of the tags
+	dups  bool // the duplicate APE tags go
+	ahead bool // ID3v1 tags or Lyrics3 blocks ahead of the store go behind it
+}
+
+// relays says what a rewrite of t lays out otherwise than t holds it; none of it where a rewrite
+// leaves what lies between the audio and the store as it is.
+func (t Trailer) relays() relay {
+	store := t.Tag()
+	var r relay
+	var tagged, stored bool
+	for _, g := range t.Regions {
+		switch {
+		case g.Kind == KindJunk:
+			r.junk = r.junk || tagged
+		case g.Kind == KindAPEv2 && g.Tag == store:
+			stored = true
+		case g.Kind == KindAPEv2:
+			r.dups = true
+		case store != nil && !stored:
+			r.ahead = true
+		}
+		tagged = tagged || g.Kind != KindJunk
+	}
+	return r
+}
+
+func (r relay) any() bool { return r.junk || r.dups || r.ahead }
+
+// phrases words r for a refusal. A strip takes the ID3v1 tags and Lyrics3 blocks out rather than
+// putting them behind the store.
+func (r relay) phrases(strip bool) []string {
+	var out []string
+	if strip {
+		out = append(out, "takes out the ID3v1 tags and Lyrics3 blocks")
+	}
+	if r.junk {
+		out = append(out, "moves the trailing bytes ahead of the tags")
+	}
+	if r.dups {
+		out = append(out, "drops the duplicate APE tags")
+	}
+	if r.ahead && !strip {
+		out = append(out, "puts the ID3v1 tags and Lyrics3 blocks behind the APE tag")
+	}
+	return out
+}
+
+// relaidWhy reads src as a rewrite of t lays it out, with strip as a strip does, and says how the
+// audio, from start, would then read where that is not as the rewrite plans; "" where it is.
+func (t Trailer) relaidWhy(src core.ReaderAtSized, start, floor, limit int64, maxElements int, end AudioEnd, strip bool) (string, error) {
+	read, why, err := reread(t.rewritten(src, strip), start, floor, limit, maxElements, end, false)
+	if err != nil || why != "" {
+		return why, err
+	}
+	return t.movedEnd(read, start), nil
+}
+
+// rewritten is src as a rewrite of t lays it out: the bytes up to Start, the junk in file order, the
+// store, then unless strip the ID3v1 tags and Lyrics3 blocks in file order.
+func (t Trailer) rewritten(src core.ReaderAtSized, strip bool) *view {
+	v := t.stripped(src)
+	if s := t.Tag(); s != nil {
+		v.add(s.Offset, s.Size)
+	} else {
+		v.addLit(bareFooter)
+	}
+	if !strip {
+		for _, r := range t.Without(KindAPEv2, KindJunk).Regions {
+			v.add(r.Off, r.Len)
+		}
+	}
+	return v
+}
+
+// bareFooter is an APE tag of no item, the store a rewrite adds where the file holds none.
+var bareFooter = func() []byte {
+	b, err := ape.Render(nil, ape.WriteVersion, false, 0)
+	if err != nil {
+		panic(err) // a tag of no item is within every limit Render checks
+	}
+	return b
+}()
+
+// andList joins phrases as English lists them: "a", "a and b", "a, b and c".
+func andList(phrases []string) string {
+	if n := len(phrases); n > 1 {
+		return strings.Join(phrases[:n-1], ", ") + " and " + phrases[n-1]
+	}
+	return strings.Join(phrases, "")
+}
+
+// RewriteRefusal is why no rewrite of t is planned: the tail as one lays it out is refused, for a
+// reason [reread] names. nil when it is not.
+func (t Trailer) RewriteRefusal() error {
+	if t.moved == "" {
+		return nil
+	}
+	return fmt.Errorf("%w: %s; refusing to rewrite", waxerr.ErrInvalidData, t.moved)
 }
 
 // Clone deep-copies t so a Document holding it stays detached.
-func (t Trailer) Clone() Trailer { return Trailer{t.Layout.Clone()} }
+func (t Trailer) Clone() Trailer { return Trailer{Layout: t.Layout.Clone(), moved: t.moved} }
 
 // Capabilities is [ape.Capabilities] for a stream whose APE tag is its tag store, graded against the
-// items the store of m's file holds: m's native document says where it is (StoreTrailer). m may be
-// nil, for a destination with no file.
-func Capabilities(f core.Format, m *core.Media) core.Capabilities {
+// items the store of m's file holds: m's native document says where it is (TrailingWrite). m may be
+// nil, for a destination with no file. A file no rewrite of which is planned is read-only, the
+// refusal its reason ([Trailer.RewriteRefusal], [id3.Stray.Refusals]); where only a rewrite that
+// keeps the stray leading tag is refused, a write under opts that keeps it is refused and one that
+// strips it is not ([core.Capabilities.StripOnlyReason]).
+func Capabilities(f core.Format, m *core.Media, opts core.WriteOptions) core.Capabilities {
 	var items []ape.Item
+	var refusal, stripOnly error
 	if m != nil {
-		if h, ok := m.Native.(interface{ StoreTrailer() Trailer }); ok {
-			items = h.StoreTrailer().Items()
+		if h, ok := m.Native.(interface{ TrailingWrite() TrailingWrite }); ok {
+			w := h.TrailingWrite()
+			items, refusal = w.Trailer.Items(), w.Trailer.RewriteRefusal()
+			if refusal == nil {
+				refusal, stripOnly = w.Leading.Refusals(w.stripRefusal())
+			}
 		}
 	}
-	return ape.Capabilities(f, items)
+	if opts.Legacy == core.LegacyStrip {
+		stripOnly = nil
+	}
+	caps := ape.Capabilities(f, items)
+	caps.ReadOnly = refusal != nil
+	return caps.WithReadOnlyReason(refusal).WithStripOnlyReason(stripOnly)
 }
 
 // Items returns the store's items, or nil without a store.
@@ -103,18 +262,12 @@ func (t Trailer) Project(m *core.Media, leading id3.Stray, streamAt int64, maxEl
 	return append(ws, lead.Warnings...), audioLen, lead.Unread
 }
 
-// Describe lists t for the native view: the leading ID3v2 tag if any, leadingUnread of its bytes
-// unreadable ([Trailer.Project]), and the bytes after it up to streamAt, the audio from streamAt
-// (named audioKind), then each region after it in file order, the store's items under it.
-func (t Trailer) Describe(leading []byte, leadingUnread, streamAt int64, audioKind, codec string) []core.NativeEntry {
-	var out []core.NativeEntry
-	if len(leading) > 0 {
-		out = append(out, core.LeadingID3Entry(len(leading), leadingUnread))
-	}
-	if gap := streamAt - int64(len(leading)); gap > 0 {
-		out = append(out, core.LeadingBytesEntry(gap))
-	}
-	out = append(out, core.NativeEntry{Kind: audioKind, Size: int(t.Start - streamAt), Note: codec})
+// Describe lists t for the native view: the stray leading ID3v2 tag if any, leadingUnread of its
+// bytes unreadable ([Trailer.Project]), the tags chained behind it, and the bytes after them up to
+// streamAt ([id3.Stray.Entries]), the audio from streamAt (named audioKind), then each region after it
+// in file order, the store's items under it.
+func (t Trailer) Describe(leading id3.Stray, leadingUnread, streamAt int64, audioKind, codec string) []core.NativeEntry {
+	out := append(leading.Entries(leadingUnread, streamAt), core.NativeEntry{Kind: audioKind, Size: int(t.Start - streamAt), Note: codec})
 	store := t.Tag()
 	for _, r := range t.Regions {
 		if r.Kind != KindAPEv2 {
@@ -302,14 +455,26 @@ func itemHash(it ape.Item) uint64 {
 	return h.Sum64()
 }
 
-// TrailingWrite is what [PlanTrailingWrite] rewrites: an optional leading ID3v2 tag (Leading) and the
-// bytes after it up to StreamAt, which a legacy strip drops together, the audio from StreamAt up to
-// the trailer, and the trailer.
+// TrailingWrite is what [PlanTrailingWrite] rewrites: an optional stray leading ID3v2 tag (Leading)
+// and the bytes after it up to StreamAt, which a legacy strip drops together and any other rewrite
+// writes as [id3.Stray.Head] does, the audio from StreamAt up to the trailer, and the trailer.
+// LeadingStripRefusal is why a strip may not drop those bytes, for a block of the stream they hold,
+// nil where it may.
 type TrailingWrite struct {
-	Format   core.Format
-	Trailer  Trailer
-	Leading  []byte
-	StreamAt int64
+	Format              core.Format
+	Trailer             Trailer
+	Leading             id3.Stray
+	StreamAt            int64
+	LeadingStripRefusal error
+}
+
+// stripRefusal is why a legacy strip of w is refused: for the bytes it would drop with the leading
+// tag, or for the trailer as it lays it out ([Trailer.StripRefusal]).
+func (w TrailingWrite) stripRefusal() error {
+	if w.LeadingStripRefusal != nil {
+		return w.LeadingStripRefusal
+	}
+	return w.Trailer.StripRefusal()
 }
 
 // PlanTrailingWrite plans the rewrite of a stream whose APE tag is its tag store: the audio copied
@@ -323,7 +488,7 @@ func PlanTrailingWrite(w TrailingWrite, base, edited *core.Media, opts core.Writ
 	tagsChanged := !base.Tags.Equal(edited.Tags)
 	picturesChanged := !core.EqualPictures(base.Pictures, edited.Pictures)
 	strip := opts.Legacy == core.LegacyStrip
-	stripLeading := strip && len(w.Leading) > 0
+	stripLeading := strip && len(w.Leading.Raw) > 0
 	stripTrailing := strip && len(w.Trailer.Without(KindAPEv2, KindJunk).Regions) > 0
 
 	report := core.WriteReport{Format: w.Format, BytesBefore: edited.Identity.Size}
@@ -334,6 +499,23 @@ func PlanTrailingWrite(w TrailingWrite, base, edited *core.Media, opts core.Writ
 	// No-op: verbatim copy flagged NoOp. APE has no chapter/synced-lyrics write.
 	if !tagsChanged && !picturesChanged && !stripLeading && !stripTrailing && !clearCovers {
 		return core.NoOpPlan(report, edited.Identity.Size, base), nil
+	}
+	if err := w.Trailer.RewriteRefusal(); err != nil {
+		return nil, err
+	}
+	readOnly, stripOnly := w.Leading.Refusals(w.stripRefusal())
+	switch {
+	case readOnly != nil:
+		return nil, readOnly
+	case stripLeading && w.LeadingStripRefusal != nil:
+		return nil, w.LeadingStripRefusal
+	case !stripLeading && stripOnly != nil:
+		return nil, stripOnly
+	}
+	if stripTrailing {
+		if err := w.Trailer.StripRefusal(); err != nil {
+			return nil, err
+		}
 	}
 
 	if picturesChanged {
@@ -359,14 +541,14 @@ func PlanTrailingWrite(w TrailingWrite, base, edited *core.Media, opts core.Writ
 	}
 
 	var segs []bits.Segment
-	newLeadingLen := w.StreamAt
 	switch {
 	case stripLeading:
-		report.Operations = append(report.Operations, core.LeadingStripOp(int64(len(w.Leading)), w.StreamAt))
-		newLeadingLen = 0
-	case newLeadingLen > 0:
-		segs = append(segs, bits.Copy(0, newLeadingLen))
+		report.Operations = append(report.Operations, core.LeadingStripOp(int64(len(w.Leading.Raw)), w.StreamAt))
+	case w.StreamAt > 0:
+		segs = w.Leading.Head(w.StreamAt)
+		report.Operations = append(report.Operations, w.Leading.Operations()...)
 	}
+	newLeadingLen := bits.OutputLen(segs)
 	segs = append(segs, bits.Copy(w.StreamAt, w.Trailer.Start-w.StreamAt))
 	segs = append(segs, tp.Segments()...)
 	report.BytesAfter = bits.OutputLen(segs)

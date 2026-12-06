@@ -239,3 +239,13 @@ func readOnlyRefusal(caps Capabilities) error {
 	}
 	return fmt.Errorf("%w: %s files cannot be written", waxerr.ErrUnsupportedFormat, caps.Format)
 }
+
+// outputGainRefusal is why a gain edit of a file whose output gain is not written is refused: the
+// codec's reason for the file ([Capabilities.OutputGainReason]), else that its format stores none.
+func outputGainRefusal(caps Capabilities) error {
+	if err := caps.OutputGainReason(); err != nil {
+		return err
+	}
+	return fmt.Errorf("%w: an output gain cannot be written to %s %s file",
+		waxerr.ErrUnsupportedTag, core.IndefiniteArticle(caps.Format.String()), caps.Format)
+}

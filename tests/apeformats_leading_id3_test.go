@@ -327,8 +327,66 @@ func TestLeadingID3GapKeptWithTheTag(t *testing.T) {
 	}
 }
 
+// Stray ID3v2 tags chained ahead of a FLAC, Ogg, Musepack, WavPack or Monkey's Audio stream are each
+// reported in the native view, the first read as legacy and those behind it as chained, and the
+// bytes behind the last up to the stream as leading bytes; the leading-bytes warning counts those
+// alone, and the stray tag's warning names the tags chained behind it. An edit keeps every byte ahead
+// of the stream, and a legacy strip drops them all.
+func TestChainedStrayTagsAreEachReported(t *testing.T) {
+	lead, second := leadingTitleID3(), testfile.ID3v2(3, testfile.TextFrame(3, "TALB", "Second"), make([]byte, 20))
+	third := testfile.ID3v2(4, testfile.TextFrame(4, "TPE1", "Third"))
+	for _, path := range []string{sampleFLAC, sampleOgg, chaptersMPC, sampleWV, sampleAPE} {
+		for _, gap := range [][]byte{nil, leadingGap} {
+			t.Run(fmt.Sprintf("%s/%d bytes behind the tags", filepath.Base(path), len(gap)), func(t *testing.T) {
+				plain := readFixture(t, path)
+				ahead := slices.Concat(lead, second, third, gap)
+				src := slices.Concat(ahead, plain)
+				doc, want := mustParseBytes(t, src), mustParseBytes(t, plain)
+				native := doc.Native().Describe()
+				wantAhead := []wl.NativeEntry{{Kind: "ID3v2", Size: len(lead), Note: "leading, legacy, preserved"},
+					{Kind: "ID3v2", Size: len(second), Note: "leading, chained, preserved"}, {Kind: "ID3v2", Size: len(third), Note: "leading, chained, preserved"}}
+				if len(gap) > 0 {
+					wantAhead = append(wantAhead, wl.NativeEntry{Kind: "leading bytes", Size: len(gap), Note: "preserved"})
+				}
+				if !slices.Equal(native, slices.Concat(wantAhead, want.Native().Describe())) {
+					t.Errorf("native view %+v, want %+v then the plain file's", native, wantAhead)
+				}
+				var stray, leading []string
+				for _, w := range doc.Warnings() {
+					switch w.Code {
+					case wl.WarnStrayLeadingID3:
+						stray = append(stray, w.Message)
+					case wl.WarnLeadingBytes:
+						leading = append(leading, w.Message)
+					}
+				}
+				if len(stray) != 1 || !strings.Contains(stray[0], "2 more chained behind it") {
+					t.Errorf("stray-leading-id3 %q, want one naming the 2 tags chained behind the first", stray)
+				}
+				if wantLeading := fmt.Sprintf("%d byte(s)", len(gap)); len(gap) > 0 && (len(leading) != 1 || !strings.HasPrefix(leading[0], wantLeading)) || len(gap) == 0 && len(leading) > 0 {
+					t.Errorf("leading-bytes %q, want the %d bytes behind the tags alone", leading, len(gap))
+				}
+				plan, err := doc.Edit().Set(tag.Album, "Edited").Prepare()
+				if err != nil {
+					t.Fatal(err)
+				}
+				if out := applyToBytes(t, src, plan); !bytes.HasPrefix(out, ahead) || !essenceOf(t, out).Equal(essenceOf(t, plain)) {
+					t.Error("an edit did not keep the bytes ahead of the stream and its essence")
+				}
+				plan, err = doc.Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if out := applyToBytes(t, src, plan); !essenceOf(t, out).Equal(essenceOf(t, plain)) || bytes.Contains(out[:len(ahead)], []byte("ID3")) {
+					t.Error("a strip kept a tag or changed the essence")
+				}
+			})
+		}
+	}
+}
+
 // The stream marker is found behind a second ID3v2 tag larger than the resync window: detection and
-// the parser skip chained tags by their headers, and the second tag is leading bytes kept with the
+// the parser skip chained tags by their headers, and the second tag is reported, kept with the
 // first.
 func TestStreamBehindALargeSecondTag(t *testing.T) {
 	lead := leadingTitleID3()
@@ -342,9 +400,10 @@ func TestStreamBehindALargeSecondTag(t *testing.T) {
 			if doc.Format() != want.Format() {
 				t.Fatalf("format = %v, want %v found past both tags", doc.Format(), want.Format())
 			}
-			if !hasWarning(doc, wl.WarnLeadingBytes) || !reflect.DeepEqual(doc.Properties(), want.Properties()) {
-				t.Errorf("warnings %v, properties %+v; want leading-bytes and the plain file's %+v",
-					doc.Warnings(), doc.Properties(), want.Properties())
+			if e := doc.Native().Describe(); len(e) < 2 || e[1] != (wl.NativeEntry{Kind: "ID3v2", Size: len(second), Note: "leading, chained, preserved"}) ||
+				hasWarning(doc, wl.WarnLeadingBytes) || !reflect.DeepEqual(doc.Properties(), want.Properties()) {
+				t.Errorf("native view %+v, warnings %v, properties %+v; want the second tag reported, no leading bytes and the plain file's %+v",
+					e, doc.Warnings(), doc.Properties(), want.Properties())
 			}
 			if !essenceOf(t, src).Equal(essenceOf(t, plain)) {
 				t.Error("the essence differs from the plain file's")

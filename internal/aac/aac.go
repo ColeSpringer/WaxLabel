@@ -126,7 +126,7 @@ func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabiliti
 	var refusal error
 	if m != nil {
 		if d, ok := m.Native.(*doc); ok && d != nil {
-			refusal = id3.CheckRewrite(d.id3, d.moved)
+			refusal = id3.CheckRewrite(d.id3)
 		}
 	}
 	return core.NewCapabilities(core.FormatAAC, refusal != nil, fields, pictures, chapters, core.AccessPartial, perField).

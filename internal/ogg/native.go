@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 	"github.com/colespringer/waxlabel/internal/tail"
 	"github.com/colespringer/waxlabel/internal/vorbis"
 	"github.com/colespringer/waxlabel/waxerr"
@@ -87,9 +88,9 @@ type doc struct {
 	// so data already readable under the parse limit stays writable under a lower write limit.
 	origCommentPacketLen int64
 
-	leadingID3    []byte // stray ID3v2 before the first page, preserved
-	leadingUnread int64  // how many bytes of leadingID3 the parse could not read
-	// streamStart is where the first page sits: past leadingID3 and any bytes that precede the
+	stray         id3.Stray // stray ID3v2 before the first page, preserved
+	leadingUnread int64     // how many bytes of stray.Raw the parse could not read
+	// streamStart is where the first page sits: past the stray tag and any bytes that precede the
 	// page, kept with the tag, or alone and then copied verbatim.
 	streamStart int64
 	page0Len    int64  // BOS page length (the id packet, alone; copied verbatim)
@@ -108,6 +109,9 @@ type doc struct {
 	gapCount   int
 	gapBytes   int64
 	headerGaps []span
+	// passedGap is why bytes the read passed over among the header pages could read as a page once a
+	// rewrite rebuilds them ([doc.pagesPassedOver]), "" where they could not.
+	passedGap string
 
 	// startGranule is the granule position the stream starts at: 0 unless the packets of the
 	// first audio page were measured and say otherwise.
@@ -132,7 +136,7 @@ func (d *doc) Clone() core.NativeDoc {
 	c.commentPad = slices.Clone(d.commentPad)
 	c.audioPages = slices.Clone(d.audioPages)
 	c.headerGaps = slices.Clone(d.headerGaps)
-	c.leadingID3 = slices.Clone(d.leadingID3)
+	c.stray = d.stray.Clone()
 	c.layout = d.layout.Clone()
 	// Deep-copy block/picture bodies; slice header clone would alias payloads.
 	c.flacBlocks = make([]fblock, len(d.flacBlocks))
@@ -160,6 +164,9 @@ func (d *doc) RefuseEssence() error {
 	return nil
 }
 
+// RefuseStrip is why a legacy strip is refused ([tail.Layout.StripRefusal]).
+func (d *doc) RefuseStrip() error { return d.layout.StripRefusal() }
+
 // PaddingBytes is Opus comment-packet padding (RFC 7845), round-tripped as-is.
 // No padding control. FLAC PADDING under the mapping is not counted: rebuilds drop it
 // (header re-pagination makes it useless).
@@ -178,14 +185,7 @@ func (d *doc) Describe() []core.NativeEntry {
 	if g := opusOutputGain(d.idPacket); d.kind == kindOpus && g != 0 {
 		idNote = "output gain " + core.OutputGainDB(g)
 	}
-	var out []core.NativeEntry
-	if len(d.leadingID3) > 0 {
-		out = append(out, core.LeadingID3Entry(len(d.leadingID3), d.leadingUnread))
-	}
-	if gap := d.streamStart - int64(len(d.leadingID3)); gap > 0 {
-		out = append(out, core.LeadingBytesEntry(gap))
-	}
-	out = append(out,
+	out := append(d.stray.Entries(d.leadingUnread, d.streamStart),
 		core.NativeEntry{Kind: idKind, Size: len(d.idPacket), Note: idNote},
 		core.NativeEntry{Kind: commentKind, Note: "vendor=" + d.vendor})
 	if len(d.setupPacket) > 0 {

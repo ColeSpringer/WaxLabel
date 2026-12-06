@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 	"github.com/colespringer/waxlabel/internal/tail"
 	"github.com/colespringer/waxlabel/internal/vorbis"
 )
@@ -42,8 +43,8 @@ type comment = vorbis.Comment
 
 // doc is the parsed FLAC native document. Implements [core.NativeDoc].
 type doc struct {
-	leadingID3    []byte // stray ID3v2 before "fLaC", preserved
-	leadingUnread int64  // how many bytes of leadingID3 the parse could not read
+	stray         id3.Stray // stray ID3v2 before "fLaC", preserved
+	leadingUnread int64     // how many bytes of stray.Raw the parse could not read
 
 	blocks   []block   // all metadata blocks, in original order
 	vendor   string    // Vorbis comment vendor string
@@ -67,7 +68,7 @@ type doc struct {
 
 	streamInfo core.AudioTrack
 
-	flacStart  int64 // offset of "fLaC": past leadingID3 and any leading bytes kept with it
+	flacStart  int64 // offset of "fLaC": past the stray tag and any leading bytes kept with it
 	audioStart int64 // first audio byte (after last metadata block)
 
 	// layout is what follows the frames, which end at layout.Start; every tag in it is legacy.
@@ -79,7 +80,7 @@ func (d *doc) Format() core.Format { return core.FormatFLAC }
 // Clone deep-copies the document so Document accessors stay detached.
 func (d *doc) Clone() core.NativeDoc {
 	c := &doc{
-		leadingID3:       slices.Clone(d.leadingID3),
+		stray:            d.stray.Clone(),
 		leadingUnread:    d.leadingUnread,
 		vendor:           d.vendor,
 		comments:         slices.Clone(d.comments),
@@ -114,13 +115,7 @@ func cloneByteSlices(in [][]byte) [][]byte {
 
 // Describe summarizes native blocks for dump/native views.
 func (d *doc) Describe() []core.NativeEntry {
-	var out []core.NativeEntry
-	if len(d.leadingID3) > 0 {
-		out = append(out, core.LeadingID3Entry(len(d.leadingID3), d.leadingUnread))
-	}
-	if gap := d.flacStart - int64(len(d.leadingID3)); gap > 0 {
-		out = append(out, core.LeadingBytesEntry(gap))
-	}
+	out := d.stray.Entries(d.leadingUnread, d.flacStart)
 	for _, b := range d.blocks {
 		e := core.NativeEntry{Kind: blockName(b.code), Size: len(b.body)}
 		switch b.code {
@@ -134,6 +129,9 @@ func (d *doc) Describe() []core.NativeEntry {
 	}
 	return append(out, d.layout.Entries("FLAC frames")...)
 }
+
+// RefuseStrip is why a legacy strip is refused ([tail.Layout.StripRefusal]).
+func (d *doc) RefuseStrip() error { return d.layout.StripRefusal() }
 
 // PaddingBytes is the padding the file holds, counted as a rewrite that keeps the region
 // refills it: the source PADDING blocks collapse into as few as the region needs, so with k

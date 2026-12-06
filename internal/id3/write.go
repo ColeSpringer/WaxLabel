@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/mapping"
 	"github.com/colespringer/waxlabel/tag"
@@ -418,11 +419,79 @@ func RebuildFrames(orig []Frame, base, edited tag.TagSet, version byte,
 // the report fragments it contributes. Bytes and Tag are nil when no frame survives: the
 // caller writes no tag segment and passes a nil tag to its result builder.
 type FrontTag struct {
-	Bytes      []byte         // rendered tag (header + frames + padding); nil to drop the tag
+	// Bytes is the rendered tag (header + frames + padding), nil to drop the tag; where it holds the
+	// bytes ahead of the audio in a frame (InFrame), the tag up to that frame's object, which the
+	// rewrite copies from the source, the rest of the tag behind it ([FrontTag.Segments]).
+	Bytes      []byte
+	InFrame    bool
+	rest       []byte
 	Tag        *Tag           // the new tag for the plan's result; nil when dropped
 	Padding    int64          // padding bytes written (0 when dropped)
 	Operations []string       // report operation lines this emission adds, in order
 	Warnings   []core.Warning // report warnings this emission adds
+}
+
+// Segments is the output of a rewrite that writes ft ahead of the audio of a source whose front tags
+// end at front, whose first frame is at audio and whose audio ends at end: the tag, the bytes from
+// front up to audio behind it or, where it holds them in a frame, as that frame's object inside it,
+// and the audio.
+func (ft FrontTag) Segments(front, audio, end int64) []bits.Segment {
+	var segs []bits.Segment
+	if ft.Bytes != nil {
+		segs = append(segs, bits.Lit(ft.Bytes))
+	}
+	if !ft.InFrame {
+		return append(segs, bits.Copy(front, end-front))
+	}
+	return append(segs, bits.Copy(front, audio-front), bits.Lit(ft.rest), bits.Copy(audio, end-audio))
+}
+
+// Ahead is how many bytes [FrontTag.Segments] writes ahead of the audio for a source holding gap
+// bytes between its front tags and its first frame.
+func (ft FrontTag) Ahead(gap int64) int64 { return int64(len(ft.Bytes)+len(ft.rest)) + gap }
+
+// keptFields are the fields of the GEOB frame a rewrite holds the bytes ahead of the audio in, ahead
+// of its object: the encoding [chooseEncoding] takes for these ASCII values in every version,
+// Latin-1, then the MIME type, an empty filename and the description, each terminated.
+const keptFields = "\x00application/octet-stream\x00\x00bytes ahead of the audio\x00"
+
+// keptBodyLen is the body length of the GEOB frame holding n bytes ahead of the audio, with no
+// data-length indicator.
+func keptBodyLen(n int64) int64 { return int64(len(keptFields)) + n }
+
+// keptFirst reports whether the GEOB that holds the bytes ahead of the audio is the first frame of a
+// tag of major version major rather than its last, as the layout was first drawn. In v2.4 it is the
+// first: a frame's size there reads two ways, and with the GEOB last, a frame of 128 bytes or more
+// ahead of it would have its other reading land inside the GEOB's object, where frames crafted to
+// chain into the tag's padding make that reading reach the tag's end over more frames of a known ID,
+// so that it leads and the tag reads otherwise than written. First, the GEOB is where the two
+// readings part, if anywhere ahead of the tag's own frames: the plain reading of the sync-safe size
+// [RenderFrontTag] writes runs past the object, and the shorter sync-safe reading of a plain size, in
+// a stray tag read plain, is told from it by the data-length indicator the GEOB then carries
+// ([keptHead]); or the GEOB reads one way, and no reading walks into its object at all. v2.2 and
+// v2.3 sizes read one way: the GEOB is appended.
+func keptFirst(major byte) bool { return major == 4 }
+
+// keptHead is the header and fields of the GEOB frame of a tag of major version major holding n bytes
+// ahead of the audio. A v2.4 tag's frame sizes are read plain where plain says so: its GEOB's size
+// is written plain then, behind a data-length indicator stating its body's length, which tells that
+// size from its shorter sync-safe reading ([ContentEnd]).
+func keptHead(major byte, plain bool, n int64) []byte {
+	if major == 2 {
+		return append(appendFrameSize([]byte("GEO"), 2, false, keptBodyLen(n)), keptFields...)
+	}
+	if major != 4 || !plain {
+		return append(appendFrameSize([]byte("GEOB"), major, false, keptBodyLen(n)), append([]byte{0, 0}, keptFields...)...)
+	}
+	out := appendFrameSize([]byte("GEOB"), 4, true, 4+keptBodyLen(n))
+	out = append(out, 0, v24DataLen)
+	out = appendFrameSize(out, 4, false, keptBodyLen(n))
+	return append(out, keptFields...)
+}
+
+// keptOp is the plan's operation line for n bytes ahead of the audio moved into a GEOB frame.
+func keptOp(n int64) string {
+	return fmt.Sprintf("%d leading byte(s) moved into a GEOB frame", n)
 }
 
 // ContainerOps returns the write-report operation lines for pictures, chapters, and synced
@@ -452,8 +521,12 @@ type FrontTagEdit struct {
 	Info    RebuildInfo
 	Padding core.PaddingPolicy
 	// SrcTagLen is the source tag's byte length, the room in-place padding reuse has. Gap counts
-	// the bytes between the front tags and the first frame.
+	// the bytes between the front tags and the first frame; InFrame holds them in a GEOB frame of
+	// the tag, its first in v2.4 and its last in v2.3 ([keptFirst]), where the parse found that the
+	// tag written with a true size and those bytes behind it would leave the audio where detection
+	// does not find it ([MovedOnRewrite]).
 	SrcTagLen, Gap int64
+	InFrame        bool
 	// The change flags and model counts feed the operation lines.
 	TagsChanged         bool
 	PicturesChanged     bool
@@ -472,16 +545,23 @@ type FrontTagEdit struct {
 // where none, or only an ignored one, stood records its creation. When bytes sit between the
 // front tags and the first frame, a tag without frames is written all the same, padded as the
 // policy sizes any tag: the file would open with those bytes otherwise, and no longer read as
-// its format.
+// its format. Where it holds those bytes in a frame ([FrontTagEdit.InFrame]), that frame is a GEOB
+// whose object is those bytes, the tag's first in v2.4 and its last in v2.3 ([keptFirst]), padding
+// behind the frames, and the move is recorded with their count: of a true size and its frames and
+// padding reaching it, the tag is believed on the ordinary path, by the reading it is written in
+// whatever the bytes the GEOB holds, and the stream is the one its codec sniffs where it ends.
 func RenderFrontTag(e FrontTagEdit) FrontTag {
 	nonPad := RenderedSize(e.Frames)
+	if e.InFrame {
+		nonPad += 10 + keptBodyLen(e.Gap)
+	}
 	// Size the tag and its padding. Reuse the original region in place when the new content
 	// fits, so the audio offset (and file size) need not change. Clamp here, not only inside
 	// Render: Report().PaddingAfter comes from ft.Padding, so a hidden clamp would overstate the
 	// written padding. The trigger is a reused tag region larger than the ID3v2 size field.
 	padSize, clamped := clampPadding(nonPad, e.Padding.ReuseOrTarget(e.SrcTagLen, nonPad))
 
-	if len(e.Frames) == 0 {
+	if len(e.Frames) == 0 && !e.InFrame {
 		var ft FrontTag
 		switch {
 		case e.Front == nil:
@@ -497,10 +577,18 @@ func RenderFrontTag(e FrontTagEdit) FrontTag {
 		}
 		return ft
 	}
-	ft := FrontTag{
-		Bytes:   Render(e.Version, e.Frames, int(padSize)),
-		Tag:     e.SrcTag.WithFrames(e.Frames),
-		Padding: padSize,
+	ft := FrontTag{Tag: e.SrcTag.WithFrames(e.Frames), Padding: padSize, InFrame: e.InFrame}
+	if e.InFrame {
+		fb := renderFrames(e.Version, e.Frames)
+		head := keptHead(e.Version, false, e.Gap)
+		ft.Bytes = renderHeader(e.Version, nonPad-10+padSize, 10+len(fb)+len(head))
+		if keptFirst(e.Version) {
+			ft.Bytes, ft.rest = append(ft.Bytes, head...), append(fb, make([]byte, padSize)...)
+		} else {
+			ft.Bytes, ft.rest = append(append(ft.Bytes, fb...), head...), make([]byte, padSize)
+		}
+	} else {
+		ft.Bytes = Render(e.Version, e.Frames, int(padSize))
 	}
 	if clamped {
 		ft.Warnings = core.Warn(ft.Warnings, core.WarnPaddingClamped,
@@ -514,6 +602,9 @@ func RenderFrontTag(e FrontTagEdit) FrontTag {
 		e.ChaptersChanged, e.Chapters, e.SyncedLyricsChanged, e.SyncedLyrics)...)
 	if e.Front == nil || e.Front.Ignored() != "" {
 		ft.Operations = append(ft.Operations, fmt.Sprintf("ID3v2.%d tag creation", e.Version))
+	}
+	if e.InFrame {
+		ft.Operations = append(ft.Operations, keptOp(e.Gap))
 	}
 	if e.Info.UsedV23Multi {
 		ft.Operations = append(ft.Operations, "v2.3 multi-value NUL-separated storage")

@@ -180,9 +180,9 @@ func (p Properties) First() AudioTrack {
 // its length is their sum; a decoder that trims by the first header alone also plays each later
 // header's frame and the delay and padding between the streams, 0.05 to 0.1 s a joint, so a time
 // taken from its playback can lie past this length. Where no header counts the frames and the
-// stream's bytes do not give them (more than one bitrate, a header without a frame count, tags or
-// other bytes among the last frames or in place of them), the parse counts the frames, reading
-// them.
+// stream's bytes do not give them (more than one bitrate, free-format frames that pad, a header
+// without a frame count, tags or other bytes among the last frames or in place of them), the
+// parse counts the frames, reading them.
 //
 // A parse that does not read the whole file sees a join where a header's byte count ends at
 // another stream, and in the first and last 64 KiB of a stream with no header. So:

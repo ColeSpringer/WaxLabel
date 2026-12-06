@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"slices"
 
 	"github.com/colespringer/waxlabel/internal/bits"
@@ -14,17 +15,20 @@ import (
 // mpegInfo is the decoded technical detail of the MPEG audio stream, derived
 // from the first audio frame header and any VBR header inside it.
 type mpegInfo struct {
-	header          [4]byte
-	version         int // 1, 2, or 25 (MPEG 2.5)
-	layer           int // 1, 2, or 3
+	header [4]byte
+	// The flags sit behind the header to keep the struct seven 16-byte words on a 64-bit machine:
+	// with an eighth, every header decoded costs half as much again to hand on.
+	vbrHeader       bool // the frame holds a Xing/Info/VBRI header, so no audio
+	infoHeader      bool // that header is an Info one, which an encoder writes for a stream of one bitrate
+	nextFree        bool // the frame behind this one states no bitrate, where [readHead] saw it
+	pads            bool // a frame among the stream's first, as far as [readHead] looks, sets the padding bit
+	version         int  // 1, 2, or 25 (MPEG 2.5)
+	layer           int  // 1, 2, or 3
 	sampleRate      int
 	channels        int
-	frameBitrate    int // the first frame's bitrate (bps); 0 for "free"
+	frameBitrate    int // the frame's bitrate (bps); 0 for "free"
+	freeLen         int // the unpadded length its stream's free-format frames share; 0 where none is found
 	samplesPerFrame int
-	vbrHeader       bool   // the frame holds a Xing/Info/VBRI header, so no audio
-	infoHeader      bool   // that header is an Info one, which an encoder writes for a stream of one bitrate
-	nextFree        bool   // the frame behind this one states no bitrate, where [readHead] saw it
-	pads            bool   // a frame among the stream's first, as far as [readHead] looks, sets the padding bit
 	nextBitrate     int    // the bitrate of the frame behind this one, where [readHead] saw it, else 0
 	vbrFrames       uint32 // frame count from a Xing/Info/VBRI header, else 0
 	vbrBytes        uint32 // stream bytes from a Xing/Info/VBRI header, this frame included, else 0
@@ -67,36 +71,45 @@ var sampleRateTable = [3][4]int{
 
 // parseMPEG finds the first valid MPEG frame in window, returning its offset and properties,
 // including the VBR frame and byte counts when Xing/Info/VBRI is present. Requires a second
-// agreeing frame at the computed length (padding false-sync guard).
-func parseMPEG(window []byte) (int, mpegInfo, bool) {
-	i, info, ok := firstFrame(window, confirmNextFrame)
+// agreeing frame at the computed length (padding false-sync guard). ends says window runs to the
+// end of its range, where a stream's last frame may end.
+func parseMPEG(window []byte, ends bool) (int, mpegInfo, bool) {
+	i, info, ok := firstFrame(window, 0, confirmNextFrame)
 	if ok {
-		readHead(window[i:], &info)
+		info = readHead(info, window[i:], ends)
 	}
 	return i, info, ok
 }
 
-// readHead reads what the frame that opens b, whose header is info's, tells of the stream it opens:
-// the VBR header inside it, the bitrate of the frame behind it, and whether a frame pads among those
-// in the bytes a hop reads where a stream opens, so that a stream reads the same first or joined.
-func readHead(b []byte, info *mpegInfo) {
-	// The header lies inside its frame; a free-format frame's length is unknown.
+// readHead reads the frame of f's stream that opens b and what it tells of the stream it opens: its
+// own length where it states no bitrate, which a header's frame need not share with the frames it
+// fronts, the VBR header inside it, the bitrate of the frame behind it, and whether a frame pads
+// among those in the bytes a hop reads where a stream opens, so that a stream reads the same first
+// or joined. ends is as [freeHeads.sized] takes it.
+func readHead(f mpegInfo, b []byte, ends bool) mpegInfo {
+	var heads freeHeads
+	info, _ := heads.sized(&f, b, 0, ends)
+	// The header lies inside its frame; a free-format frame of no length found may be any.
 	frame := b
-	if n := frameLength(*info); n > 0 && n < len(b) {
+	if n := frameLength(info); n > 0 && n < len(b) {
 		frame = b[:n]
-		if next, ok := decodeHeader(b[n:]); ok && sameStream(*info, next) {
-			info.nextBitrate, info.nextFree = next.frameBitrate, next.frameBitrate == 0
+		if next, ok := heads.sized(&info, b, n, ends); ok {
+			info.nextBitrate, info.nextFree = next.bitrate(), next.frameBitrate == 0
+			if info.frameBitrate > 0 {
+				info.freeLen = next.freeLen // a frame that states its bitrate hands on its frames' length
+			}
 		}
 	}
-	readVBR(frame, info)
-	_, info.pads = mixedAndPadded(b[:min(len(b), maxFrameLen+4)], *info)
+	readVBR(frame, &info)
+	_, info.pads = mixedAndPadded(b[:min(len(b), maxFrameLen+4)], info, false)
+	return info
 }
 
-// firstFrame returns the offset and header of the first frame in window that confirm accepts; a
-// rejected header is likely a false sync, so the scan goes on. It skips to each 0xFF, and decodes
-// a header only where one is valid.
-func firstFrame(window []byte, confirm func(window []byte, i int, info mpegInfo) bool) (int, mpegInfo, bool) {
-	for i := 0; i+4 <= len(window); i++ {
+// firstFrame returns the offset and header of the first frame in window, at from or past it, that
+// confirm accepts; a rejected header is likely a false sync, so the scan goes on. It skips to each
+// 0xFF, and decodes a header only where one is valid.
+func firstFrame(window []byte, from int, confirm func(window []byte, i int, info mpegInfo) bool) (int, mpegInfo, bool) {
+	for i := from; i+4 <= len(window); i++ {
 		if window[i] != 0xFF {
 			j := bytes.IndexByte(window[i:len(window)-3], 0xFF)
 			if j < 0 {
@@ -114,11 +127,12 @@ func firstFrame(window []byte, confirm func(window []byte, i int, info mpegInfo)
 	return 0, mpegInfo{}, false
 }
 
-// confirmNextFrame: second frame at computed length agrees on version/layer/rate.
-// Free-format or near window end: accept alone.
+// confirmNextFrame: second frame at computed length agrees on version/layer/rate, or the frames
+// behind a damaged second header bear the first out ([bridged]). Free-format, whose length is not
+// looked for here, or near window end: accept alone.
 func confirmNextFrame(window []byte, i int, info mpegInfo) bool {
 	agrees, checked := nextFrameAgrees(window, i, info)
-	return agrees || !checked
+	return agrees || !checked || bridged(window, i, info)
 }
 
 // nextFrameConfirms: second frame at computed length, inside window, agrees on version/layer/rate.
@@ -129,20 +143,314 @@ func nextFrameConfirms(window []byte, i int, info mpegInfo) bool {
 }
 
 // nextFrameAgrees reports whether the header one computed frame length past i agrees on version,
-// layer and sample rate; checked is false when there is none to compare: a free-format or unknown
-// length, or a next frame past the window.
+// layer and sample rate; checked is false when there is none to compare: an unknown length, a
+// free-format frame's that is not found, or a next frame past the window.
 func nextFrameAgrees(window []byte, i int, info mpegInfo) (agrees, checked bool) {
 	flen := frameLength(info)
 	if flen <= 0 || i+flen+4 > len(window) {
 		return false, false
 	}
-	n, ok := decodeHeader(window[i+flen:])
-	return ok && sameStream(info, n), true
+	_, ok := info.frame(window[i+flen:])
+	return ok, true
 }
 
 // sameStream reports whether frame h agrees with frame f on version, layer and sample rate.
 func sameStream(f, h mpegInfo) bool {
 	return h.version == f.version && h.layer == f.layer && h.sampleRate == f.sampleRate
+}
+
+// frame decodes the header b opens with as a frame of f's stream, one of its version, layer and
+// sample rate, and hands it the length f carries for the stream's free-format frames.
+func (f *mpegInfo) frame(b []byte) (mpegInfo, bool) { return decode(f, b) }
+
+// bitrate is the bitrate of f's frame: the one its header states, or the one the length of its
+// stream's free-format frames gives, rounded down; 0 where that is not found.
+func (f mpegInfo) bitrate() int {
+	if f.frameBitrate > 0 || f.samplesPerFrame == 0 {
+		return f.frameBitrate
+	}
+	return 8 * f.freeLen * f.sampleRate / f.samplesPerFrame
+}
+
+// maxFreeFrameLen is the longest free-format frame looked for: Layer III at 640 kbps and 8 kHz,
+// which LAME 3.100 encodes.
+const maxFreeFrameLen = 5760
+
+// maxFreeLen is the longest free-format frame looked for in h's stream, unpadded: the one 640 kbps
+// gives its version, layer and sample rate.
+func maxFreeLen(h mpegInfo) int {
+	h.frameBitrate, h.header[2] = 640000, h.header[2]&^2
+	return min(frameLength(h), maxFreeFrameLen)
+}
+
+// freeSpan is how many bytes from a free-format header of h's stream show the length of its frame:
+// a sixth header, as one of the five between may be damaged, the longest frame looked for and a
+// padding slot between each two.
+func freeSpan(h mpegInfo) int { return 5*(maxFreeLen(h)+slot(h.layer)) + 4 }
+
+// borneSpan is how many bytes from the frame h [freeHeads.borne] looks at: [freeSpan] where it states
+// no bitrate, else the frame, a damaged one of its bitrate behind it and the two that bear it out.
+func borneSpan(h mpegInfo) int {
+	if h.frameBitrate == 0 {
+		return freeSpan(h)
+	}
+	h.header[2] &^= 2
+	return 3*(frameLength(h)+slot(h.layer)) + 4
+}
+
+// slot is how many bytes the padding bit adds to a frame of layer.
+func slot(layer int) int {
+	if layer == 1 {
+		return 4
+	}
+	return 1
+}
+
+// freeHeads lists where a buffer shows the free-format headers of one stream, as far as a frame's
+// length was looked for among them. A buffer is listed once however many of its frames ask, so one
+// dense with such headers costs a pass over it and a constant for each header tried. The zero value
+// lists nothing yet; it serves one buffer until [freeHeads.reset].
+type freeHeads struct {
+	key [4]byte // a header of the stream listed
+	at  []int   // where its free-format headers open, ascending
+	to  int     // how far the buffer is listed
+}
+
+// reset empties l for another buffer.
+func (l *freeHeads) reset() { l.at, l.to = l.at[:0], 0 }
+
+// freeLists list one buffer's free-format headers as [freeHeads] does, a list for each stream that
+// a header's version, layer and sample rate make, so that a scan meeting the headers of many streams
+// lists the buffer once for each, from where it first meets one of that stream.
+type freeLists [64]freeHeads
+
+// of is the list of h's stream, whose header opens at i; a new one lists the buffer from there.
+func (l *freeLists) of(h mpegInfo, i int) *freeHeads {
+	heads := &l[h.header[1]>>1&0x0F<<2|h.header[2]>>2&3]
+	if heads.key[0] == 0 {
+		*heads = freeHeads{key: h.header, to: i}
+	}
+	return heads
+}
+
+// holds reports whether h opens with a free-format header of the stream l lists.
+func (l *freeHeads) holds(h []byte) bool {
+	return headerValid(h) && h[2]&0xF0 == 0 && sameStreamBits(h, l.key[:])
+}
+
+// more lists b on to its next free-format header of the stream that opens at last or before it, and
+// reports whether it holds one.
+func (l *freeHeads) more(b []byte, last int) bool {
+	for end := min(last+1, len(b)-3); l.to < end; {
+		j := bytes.IndexByte(b[l.to:end], 0xFF)
+		if j < 0 {
+			l.to = end
+			break
+		}
+		l.to += j + 1
+		if l.holds(b[l.to-1:]) {
+			l.at = append(l.at, l.to-1)
+			return true
+		}
+	}
+	return false
+}
+
+// next is where the header listed behind the j-th opens, the list taken on as far as upTo; -1 where
+// none opens that far.
+func (l *freeHeads) next(b []byte, j, upTo int) int {
+	if j+1 == len(l.at) && !l.more(b, upTo) {
+		return -1
+	}
+	return l.at[j+1]
+}
+
+// length finds the unpadded length the free-format frame h, which opens at b[i:], shares with the
+// frames of its stream, where the header it is taken from opens, and whether more headers than three
+// bear it out (sure). The length is the distance to the next free-format header of the stream, less h's
+// padding, where a third follows the second at that length and the second's padding, as minimp3
+// confirms one, or where the second frame ends b and ends says b runs to the end of its range.
+// Lengths up to [maxFreeLen] are tried, the shortest first; 0 is none found. Three headers no
+// fourth follows may be two frames' and one a body spells at the middle of the first: the frames are
+// of twice the length where at that length the third header's frame ends the range, or a header
+// follows it and another or the range's end that one.
+//
+// One damaged header costs the frames around it nothing where the headers behind it bear the length
+// out: where no fourth header follows, a fifth and a sixth one frame on; where no third does, a
+// fourth and a fifth. And with bridge, the header found may stand two frames from h, the one between
+// them damaged, where three more follow it a frame apart: that reading comes first, as headers
+// twice as far apart follow there too. The frame behind a damaged header may hold a padding slot.
+// A damaged second or third header is read past only where the frame the header found opens holds
+// no header of the stream, as the frames there would then be shorter. The range's end stands for
+// the last header a reading asks for, and in the bridge for the fifth too where twice the length is
+// past the longest tried, as no two frames of that length then hold the same bytes. A header a body
+// spells bears out no length so.
+func (l *freeHeads) length(b []byte, i int, h mpegInfo, ends, bridge bool) (n, at int, sure bool) {
+	if !l.holds(h.header[:]) {
+		*l = freeHeads{key: h.header, at: l.at[:0]}
+	}
+	step, limit := slot(h.layer), maxFreeLen(h)
+	from := i + step*int(h.header[2]>>1&1) // where a frame of no length would end
+	first, last := from+4, from+limit      // a frame holds its header, and is no longer than that
+	if bridge {
+		last += limit + step
+	}
+	for j, _ := slices.BinarySearch(l.at, first); ; j++ {
+		if j == len(l.at) && !l.more(b, last) {
+			return 0, 0, false
+		}
+		at := l.at[j]
+		if at < first {
+			continue // listed on the way to first
+		}
+		if at > last {
+			return 0, 0, false
+		}
+		d := at - from
+		behind := l.next(b, j, at+2*(limit+step))
+		for _, lost := range [2]int{0, step} { // the slot a damaged frame between the two may hold
+			if n := (d - lost) / 2; bridge && (d-lost)%2 == 0 && n >= 4 && n <= limit && behind == ended(b, at, n, step) &&
+				(l.follows(b, behind, n, 2, step, ends) || 2*n > limit && ends && ended(b, behind, n, step) == len(b)) {
+				return n, at, true
+			}
+		}
+		if d > limit {
+			continue
+		}
+		third := ended(b, at, d, step)
+		switch {
+		case third+4 <= len(b) && l.holds(b[third:]):
+			if l.follows(b, third, d, 1, step, ends) {
+				return d, at, true
+			}
+			for _, lost := range [2]int{0, step} { // no fourth: a fifth one frame on, and a sixth
+				if fifth := ended(b, third, d, step) + d + lost; fifth+4 <= len(b) && l.holds(b[fifth:]) && l.follows(b, fifth, d, 1, step, ends) {
+					return d, at, true
+				}
+			}
+			if twice := third - from; twice <= limit && (ends && ended(b, third, twice, step) == len(b) || l.follows(b, third, twice, 2, step, ends)) {
+				return twice, third, true
+			}
+			return d, at, false
+		case ends && third == len(b):
+			return d, at, false
+		case behind == third+d, behind == third+d+step: // no third, and a fourth one frame on
+			if l.follows(b, behind, d, 1, step, ends) {
+				return d, at, true
+			}
+		}
+	}
+}
+
+// ended is where the frame of unpadded length n that the header at b[p:] opens ends, its padding
+// slot of step bytes counted.
+func ended(b []byte, p, n, step int) int { return p + n + step*int(b[p+2]>>1&1) }
+
+// follows reports whether k frames of l's stream, each of unpadded length n, follow the one the
+// header at b[p:] opens, the last of them ending the range where ends says b runs to its end.
+func (l *freeHeads) follows(b []byte, p, n, k, step int, ends bool) bool {
+	for ; k > 0; k-- {
+		if p = ended(b, p, n, step); k == 1 && ends && p == len(b) {
+			return true
+		}
+		if p+4 > len(b) || !l.holds(b[p:]) {
+			return false
+		}
+	}
+	return true
+}
+
+// freeLength is the length [freeHeads.length] finds for the free-format frame b opens with, no other
+// frame of b asked, where that frame can open a stream of it ([opensWith]); 0 where b opens with
+// none.
+func freeLength(b []byte, ends bool) int {
+	h, ok := decodeHeader(b)
+	if !ok || h.frameBitrate > 0 || !opensFree(b, h) {
+		return 0
+	}
+	var heads freeHeads
+	if n, _, _ := heads.length(b, 0, h, ends, true); opensWith(b, h, n) {
+		return n
+	}
+	return 0
+}
+
+// sized is [mpegInfo.frame] for the header at b[i:], with a length for a frame that states no
+// bitrate ([frameLength]): the one found for it ([freeHeads.length]) where f hands on none. A length
+// is found only where the frame can open a stream of it ([opensWith]). A shorter
+// one found is a shorter stream's opening there where more headers than three bear it out (sure), or
+// where the one handed on leads to no frame and does not end the range: three headers alone may be
+// two frames' and one a body spells. A longer one found is a stream of longer frames opening there,
+// unless the stream goes on at the length handed on, right behind the frame or behind the header the
+// longer one is taken from: the bytes between are then no frame, and the frame keeps the stream's
+// length. With none found it keeps it too, as the last frame of a stream has no other. Where the
+// length handed on leads to a frame or ends the range, the header behind this one is sound, so none
+// is looked for two frames on (bridge).
+func (l *freeHeads) sized(f *mpegInfo, b []byte, i int, ends bool) (mpegInfo, bool) {
+	h, ok := f.frame(b[i:])
+	if !ok || h.frameBitrate > 0 {
+		return h, ok
+	}
+	on := false // a frame of the stream stands where the length handed on ends this one, or the range ends there
+	if n := frameLength(h); n > 0 && i+n <= len(b) {
+		_, on = f.frame(b[i+n:])
+		on = on || ends && i+n == len(b)
+	}
+	found, at, sure := 0, 0, false
+	if opensFree(b[i:], h) {
+		if found, at, sure = l.length(b, i, h, ends, !on); !opensWith(b[i:], h, found) {
+			found = 0
+		}
+	}
+	switch {
+	case found == 0 || h.freeLen == 0:
+	case found < h.freeLen:
+		if on && !sure {
+			return h, true
+		}
+	case found > h.freeLen:
+		back := at + h.freeLen + slot(h.layer)*int(b[at+2]>>1&1)
+		if _, goes := f.frame(b[min(back, len(b)):]); on || goes {
+			return h, true
+		}
+	}
+	if found > 0 {
+		h.freeLen = found
+	}
+	return h, true
+}
+
+// borne reports whether the bytes behind the frame h, which [freeHeads.sized] read at b[i:], bear
+// it out: a frame of its stream stands where it ends; or the header there is damaged and the frames
+// behind it bear h out, as [bridged] has it of a frame that states its bitrate, and where h states
+// none its length is the one found for it there.
+func (l *freeHeads) borne(b []byte, i int, h mpegInfo, ends bool) bool {
+	switch {
+	case nextFrameConfirms(b, i, h):
+		return true
+	case h.frameBitrate > 0:
+		return bridged(b, i, h)
+	case h.freeLen == 0:
+		return false
+	}
+	found, _, _ := l.length(b, i, h, ends, true)
+	return found == h.freeLen
+}
+
+// bridged reports whether the frame h at b[i:], which states its bitrate, is borne out past a
+// damaged header behind it: where a frame of its bitrate there would end, padded or not, one of its
+// stream and bitrate opens that a second confirms.
+func bridged(b []byte, i int, h mpegInfo) bool {
+	n := frameLength(h)
+	h.header[2] &^= 2
+	for _, lost := range [2]int{0, slot(h.layer)} {
+		if p := i + n + frameLength(h) + lost; p+4 <= len(b) {
+			if g, ok := h.frame(b[p:]); ok && g.frameBitrate == h.frameBitrate && nextFrameConfirms(b, p, g) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // byteCount is the stream's byte count from f's VBR header, or 0 when it has none or one that does
@@ -159,12 +467,15 @@ func (f mpegInfo) byteCount() int64 {
 // header's, whatever bitrate that header's own frame is of, and of the length an estimate counts
 // frames of one bitrate by ([frameBytes]): the one they average where the stream's first frames
 // pad, else the unpadded one. Behind any other header they are of the shortest length the stream can
-// hold. A count that cannot ends inside its own stream, not at another. Where the header's frame or
-// the one behind it states no bitrate, nothing gives the frames a length, the walk that would count
-// them included, so the count stands.
+// hold. A count that cannot ends inside its own stream, not at another. Free-format frames behind
+// the header are of the one length found for them, unpadded, whatever the header; where none is
+// found for them or for a header's frame that states no bitrate, nothing gives the frames a length,
+// so the count stands.
 func (f mpegInfo) countHolds() bool {
 	n, frames := f.byteCount(), int64(f.vbrFrames)-1
 	switch {
+	case f.nextFree && f.nextBitrate > 0:
+		return n >= frames*int64(f.nextLen())
 	case f.frameBitrate == 0 || f.nextFree:
 		return true
 	case f.infoHeader && f.nextBitrate > 0:
@@ -175,21 +486,149 @@ func (f mpegInfo) countHolds() bool {
 	return n >= frames*int64(minFrameLen(f))
 }
 
+// nextLen is the unpadded length of the free-format frame behind f's, where [readHead] found one:
+// the length its bitrate was rounded down from, a byte of which is more than 1 bps.
+func (f mpegInfo) nextLen() int {
+	return (f.nextBitrate*f.samplesPerFrame + 8*f.sampleRate - 1) / (8 * f.sampleRate)
+}
+
 // padded reports whether f's frame sets the padding bit, which adds a slot to its length.
 func (f mpegInfo) padded() bool { return f.header[2]&2 != 0 }
 
-// frameLength returns the size in bytes of the frame described by info, or 0 for
-// a free-format/invalid frame whose length cannot be derived. The padding bit is
-// in the third header byte.
+// protected reports whether f's header clears the protection bit: a CRC follows it.
+func (f mpegInfo) protected() bool { return f.header[1]&1 == 0 }
+
+// sideEnd is where the side information of f's Layer III frame ends: behind its header and, where
+// it is protected, its CRC.
+func sideEnd(f mpegInfo) int {
+	n := 4 + sideInfoSize(f.version, f.channels)
+	if f.protected() {
+		n += 2
+	}
+	return n
+}
+
+// opensFree reports whether the free-format frame f that b opens with may open a stream, which is
+// asked wherever one does ([Codec.Resync], [freeLength], [freeHeads.sized]): of Layer III, as LAME
+// writes free-format frames, its side information in b and within the standard's limits
+// ([sideInfo]), and where its header says a CRC follows, the CRC checking. Free-format headers of
+// Layer I and II are what UTF-16 strings and pixels spell (a byte-order mark ahead of an empty
+// string or a newline, a replacement character or a fullwidth yen sign ahead of Latin text, cyan),
+// and their frames hold nothing that tells them from those.
+func opensFree(b []byte, f mpegInfo) bool {
+	end := sideEnd(f)
+	switch {
+	case f.layer != 3 || len(b) < end:
+		return false
+	case f.protected() && crc16(crc16(0xFFFF, b[2:4]), b[6:end]) != binary.BigEndian.Uint16(b[4:6]):
+		return false
+	}
+	_, _, ok := sideInfo(b, f)
+	return ok
+}
+
+// sideInfo reads the side information of the Layer III frame f, which b opens with and holds
+// ([sideEnd]): main_data_begin, the bits its granules' part2_3_length add up to, and whether each
+// granule keeps the limits the standard sets, big_values at most 288 and a block type other than 0
+// where its window switches.
+func sideInfo(b []byte, f mpegInfo) (begin, bits int, ok bool) {
+	at := 8 * (sideEnd(f) - sideInfoSize(f.version, f.channels))
+	read := func(n int) int {
+		v := 0
+		for range n {
+			v = v<<1 | int(b[at/8]>>(7-at%8)&1)
+			at++
+		}
+		return v
+	}
+	// MPEG-1 holds two granules, main_data_begin of 9 bits, private bits and scfsi; MPEG-2 and 2.5
+	// one granule, main_data_begin of 8 bits, private bits and a scalefac_compress of 9 bits.
+	granules, compress, tail := 1, 9, 2
+	if f.version == 1 {
+		granules, compress, tail = 2, 4, 3
+		begin = read(9)
+		at += 5 - 2*(f.channels-1) + 4*f.channels
+	} else {
+		begin = read(8)
+		at += f.channels
+	}
+	ok = true
+	for range granules * f.channels {
+		bits += read(12)
+		ok = ok && read(9) <= 288
+		at += 8 + compress
+		if read(1) == 1 {
+			ok = ok && read(2) != 0
+			at += 1 + 10 + 9 // mixed_block_flag, two table_select, three subblock_gain
+		} else {
+			at += 15 + 7 // three table_select, region0_count and region1_count
+		}
+		at += tail
+	}
+	return begin, bits, ok
+}
+
+// opensWith reports whether the free-format frame h that b opens with can open a stream whose
+// frames are n bytes long unpadded: it and the two frames behind it that show that length, as far
+// as b holds their headers and side information, are each [opensFree], hold their side information
+// and state no more main data than the frame holds behind that and main_data_begin reaches back.
+// A header behind it that is no frame of the stream, a damaged one the length was found past, ends
+// the frames asked.
+func opensWith(b []byte, h mpegInfo, n int) bool {
+	if n <= 0 {
+		return false
+	}
+	h.freeLen = n
+	for p, k := 0, 0; k < 3; k++ {
+		f, ok := h.frame(b[min(p, len(b)):])
+		if k > 0 && (!ok || f.frameBitrate != 0 || len(b)-p < sideEnd(f)) {
+			break
+		}
+		if frameLength(f) < sideEnd(f) || !opensFree(b[p:], f) {
+			return false
+		}
+		if begin, bits, _ := sideInfo(b[p:], f); bits > 8*(begin+frameLength(f)-sideEnd(f)) {
+			return false
+		}
+		p += frameLength(f)
+	}
+	return true
+}
+
+// crc16 is crc taken on over b as an MPEG audio frame's CRC is: polynomial 0x8005, each byte's most
+// significant bit first. A frame's CRC starts from 0xFFFF.
+func crc16(crc uint16, b []byte) uint16 {
+	for _, x := range b {
+		crc ^= uint16(x) << 8
+		for range 8 {
+			if crc&0x8000 != 0 {
+				crc = crc<<1 ^ 0x8005
+			} else {
+				crc <<= 1
+			}
+		}
+	}
+	return crc
+}
+
+// frameLength returns the size in bytes of the frame described by info, or 0 for an invalid frame
+// or a free-format one the length of whose stream is not found. The padding bit is in the third
+// header byte.
 func frameLength(info mpegInfo) int {
-	if info.frameBitrate == 0 || info.sampleRate == 0 {
+	if info.sampleRate == 0 {
 		return 0
 	}
-	padding := int((info.header[2] >> 1) & 1)
-	if info.layer == 1 {
-		return (12*info.frameBitrate/info.sampleRate + padding) * 4
+	n := info.freeLen
+	if info.frameBitrate > 0 {
+		n = info.samplesPerFrame / 8 * info.frameBitrate / info.sampleRate
+		if info.layer == 1 {
+			n = 12 * info.frameBitrate / info.sampleRate * 4
+		}
 	}
-	return (info.samplesPerFrame/8)*info.frameBitrate/info.sampleRate + padding
+	if n == 0 {
+		return 0
+	}
+	return n + int(info.header[2]>>1&1)*slot(info.layer)
 }
 
 // headerValid reports whether b opens with the sync of an MPEG audio frame header and holds none
@@ -199,11 +638,20 @@ func headerValid(b []byte) bool {
 		b[2]&0xF0 != 0xF0 && b[2]&0x0C != 0x0C
 }
 
+// sameStreamBits reports whether the valid headers a and b open with agree on version, layer and
+// sample rate, as [sameStream] has it of the frames they decode to.
+func sameStreamBits(a, b []byte) bool { return (a[1]^b[1])&0x1E == 0 && (a[2]^b[2])&0x0C == 0 }
+
 // decodeHeader decodes a 4-byte MPEG audio frame header, validating the sync,
 // version, layer, bitrate, and sample-rate fields ([headerValid]) so random bytes are not
 // mistaken for a frame.
-func decodeHeader(b []byte) (mpegInfo, bool) {
-	if !headerValid(b) {
+func decodeHeader(b []byte) (mpegInfo, bool) { return decode(nil, b) }
+
+// decode decodes the header b opens with as [decodeHeader] does, and where f is given, as a frame
+// of f's stream ([mpegInfo.frame]). The two are one function so that either hands a decoded header
+// on once.
+func decode(f *mpegInfo, b []byte) (mpegInfo, bool) {
+	if !headerValid(b) || f != nil && !sameStreamBits(b, f.header[:]) {
 		return mpegInfo{}, false
 	}
 	verBits := (b[1] >> 3) & 3
@@ -232,6 +680,9 @@ func decodeHeader(b []byte) (mpegInfo, bool) {
 	}
 	info.samplesPerFrame = samplesPerFrame(info.version, info.layer)
 	info.codec = codecName(info.version, info.layer)
+	if f != nil {
+		info.freeLen = f.freeLen
+	}
 	return info, true
 }
 
@@ -345,16 +796,20 @@ func readEncoderDelays(ext []byte, info *mpegInfo) {
 }
 
 // mixedAndPadded reports what the frames of f's stream that follow one another from the start of
-// window, where f's frame opens, hold: more than one bitrate, a variable-bitrate stream, and a frame
-// that sets the padding bit.
-func mixedAndPadded(window []byte, f mpegInfo) (mixed, padded bool) {
+// window, where f's frame opens, hold: more than one bitrate, a variable-bitrate stream or
+// free-format frames of another length, and a frame that sets the padding bit. ends is as
+// [freeHeads.sized] takes it.
+func mixedAndPadded(window []byte, f mpegInfo, ends bool) (mixed, padded bool) {
+	var heads freeHeads
+	rate := f.bitrate()
 	for i := 0; i+4 <= len(window); {
-		h, ok := decodeHeader(window[i:])
-		if !ok || !sameStream(f, h) || frameLength(h) == 0 {
+		h, ok := heads.sized(&f, window, i, ends)
+		n := frameLength(h)
+		if !ok || n == 0 {
 			break
 		}
-		mixed, padded = mixed || h.frameBitrate != f.frameBitrate, padded || h.padded()
-		i += frameLength(h)
+		mixed, padded = mixed || h.bitrate() != rate, padded || h.padded()
+		i, f = i+n, h
 	}
 	return mixed, padded
 }
@@ -362,23 +817,28 @@ func mixedAndPadded(window []byte, f mpegInfo) (mixed, padded bool) {
 // walkBuffer is how much of the stream [walkMPEGFrames] reads at a time.
 const walkBuffer = 64 << 10
 
-// probeShare bounds what [walkMPEGFrames] reads to see where tags land outside its buffer: walkBuffer
-// bytes and one in probeShare of the bytes it has walked. However many tags declare sizes nothing
-// bears out, it reads little more than the bytes it walks; and as that share grows with the walk,
-// tags whose sizes hold are stepped over however many a long file has.
+// probeShare bounds what [walkMPEGFrames] reads outside its buffer to see where tags land, and apart
+// from that what they hold: for each, walkBuffer bytes and one in probeShare of the bytes it has
+// walked. However many tags declare sizes nothing bears out, it reads little more than the bytes it
+// walks; reading what a tag holds never spends what looking where it lands may read; and as the
+// shares grow with the walk, tags whose sizes hold are stepped over however many a long file has.
 const probeShare = 4
 
 // stream is one MPEG stream measured alone: the audio frames it holds, its VBR header's frame not
-// one of them, their bytes, and the samples of delay and padding that header states.
+// one of them, their bytes, and the samples of delay and padding that header states. rate is the
+// bitrate its frames share ([mpegInfo.bitrate]): the one a walk found in every frame, the one an
+// estimate counted them at, or that of the frame behind an Info header, which fronts a stream of one
+// bitrate; 0 where they share none or nothing says.
 type stream struct {
 	frames         uint64
 	bytes          int64
 	delay, padding int
+	rate           int
 }
 
 // streams is the streams of a file added up: their frames, the bytes those hold, and trim, the
-// samples of delay and padding to take off them. rate is the bitrate every frame holds where a walk
-// counted them all and found one, else 0. tags counts the ID3 tags between the streams.
+// samples of delay and padding to take off them. rate is the bitrate the streams that hold frames
+// share, else 0. tags counts the ID3 tags between the streams.
 type streams struct {
 	frames uint64
 	bytes  int64
@@ -390,10 +850,11 @@ type streams struct {
 // add counts s, whose frames decode to samplesPerFrame samples each. Its delay and padding come off
 // only where they leave some of its samples: figures that would leave nothing are not believed.
 func (t *streams) add(s stream, samplesPerFrame int) {
-	t.frames, t.bytes = t.frames+s.frames, t.bytes+s.bytes
+	u := streams{frames: s.frames, bytes: s.bytes, rate: s.rate}
 	if trim := uint64(s.delay + s.padding); trim < s.frames*uint64(samplesPerFrame) {
-		t.trim += trim
+		u.trim = trim
 	}
+	*t = t.plus(u)
 }
 
 // plus is t and u together. They share a bitrate only where both state the same one, or one of them
@@ -412,22 +873,34 @@ func (t streams) plus(u streams) streams {
 // stated is the stream f's VBR header states, the frames it counts and its delay and padding, whose
 // frames hold bytes.
 func (f mpegInfo) stated(bytes int64) stream {
-	return stream{frames: uint64(f.vbrFrames), bytes: bytes, delay: f.encDelay, padding: f.encPadding}
+	s := stream{frames: uint64(f.vbrFrames), bytes: bytes, delay: f.encDelay, padding: f.encPadding}
+	if f.infoHeader {
+		s.rate = f.nextBitrate
+	}
+	return s
 }
 
-// walkMPEGFrames counts the whole frames of f's stream in ranges, the first of which opens with a
-// frame of it, stream by stream: a frame that holds a VBR header is no audio, and opens a stream
-// with the delay and padding it states. Past bytes that are no frame of the stream it goes on at the
-// next frame a second one confirms or that ends its range, as [chainEnd] does, so a stream counts
-// the same however it was joined. An ID3 tag that opens outside a frame, where the tags of a file
-// joined there do or anywhere in bytes that are no frame, is stepped over by the size it declares
-// only when that lands on the end of the range, on another tag or on such a frame; a size nothing
-// bears out hides no frame, its bytes searched like any other, and so does one that lands outside
-// the buffer once looking there has read its share ([probeShare]). One that lands on a frame
-// holding no VBR header ends short of its size where [skipJoint] ends it. The tags stepped over
-// that a frame follows are counted. It reads the bytes it walks walkBuffer at a time into one
-// buffer, and nothing past the end of src.
-func walkMPEGFrames(ctx context.Context, src core.ReaderAtSized, f mpegInfo, ranges [][2]int64, limit int64) (streams, error) {
+// walkMPEGFrames counts the whole frames of f's stream in ranges, the first of which opens with a frame
+// of it, stream by stream: a frame that holds a VBR header is no audio, and opens a stream with the
+// delay and padding it states. A frame that states no bitrate is of the length the frame before it
+// hands on, or the one found for it ([freeHeads.sized]). Past bytes that are no frame of the stream it
+// goes on at the next frame a second one confirms ([freeHeads.borne]) or that ends its range, as
+// [chainEnd] does, so a stream counts the same however it was joined. An ID3 tag that opens outside a
+// frame, where the tags of a file joined there do or anywhere in bytes that are no frame, is stepped
+// over by [id3.PassJoint]'s rule: where its frames end short of its size when a header frame opens
+// there, or frames of the stream that run on to where the size lands, else by the size it declares
+// when that lands on the end of the range, on another tag or on such a frame. Frames that open where
+// the tag's frames end are counted on from there, and the walk goes back to where the size lands if
+// none of them ends there. A size nothing bears out hides no frame: the search goes on from where the
+// tag's frames end, or through its bytes where they cannot be read. Outside the buffer, looking where
+// a tag lands and reading what tags hold each stop once they have read their share ([probeShare]),
+// the one apart from the other. Where reading a tag's frames stops so, the tag is as long as it
+// declares where its size lands on such a thing; where it does not, or looking there stopped too, its
+// bytes are searched. The tags stepped over that a frame follows are counted. It reads the bytes it walks
+// walkBuffer at a time into one buffer, and nothing past the end of src. A tag of more frames than
+// limits.MaxElements is not read ([id3.PassJoint]).
+func walkMPEGFrames(ctx context.Context, src core.ReaderAtSized, f mpegInfo, ranges [][2]int64, limits bits.Limits) (streams, error) {
+	limit := limits.MaxAllocBytes
 	var longest int64
 	for _, r := range ranges {
 		longest = max(longest, r[1]-r[0])
@@ -443,21 +916,26 @@ func walkMPEGFrames(ctx context.Context, src core.ReaderAtSized, f mpegInfo, ran
 		bufOff, end int64
 		// ahead is where held shows each of marks, the one last found. The next of a kind is looked
 		// for from there, never from where the walk stands, so each kind is one pass over the bytes
-		// held however often the walk stops among them.
+		// held however often the walk stops among them. tags.frees lists its free-format headers alike.
 		ahead [len(marks)]int64
+		// walked is the bytes of the ranges walked through, and from where the one being walked opens.
+		walked, from int64
 	)
-	// peek returns the bytes from pos, vbrSpan of them at least or all there are before end, reading
+	tags := &tagReader{ctx: ctx, src: src, limits: limits}
+	tags.limits.MaxAllocBytes = min(limits.MaxAllocBytes, tagWindow)
+	// peek returns the bytes from pos, need of them at least or all there are before end, reading
 	// from pos when buf holds fewer; none where the source ends before end.
-	peek := func(pos int64) ([]byte, error) {
-		need := min(end-pos, vbrSpan)
-		if need < 4 {
+	peek := func(pos int64, need int) ([]byte, error) {
+		n := min(end-pos, int64(need))
+		if n < 4 {
 			return nil, nil // no header fits
 		}
-		if pos < bufOff || pos+need > bufOff+int64(len(held)) {
+		if pos < bufOff || pos+n > bufOff+int64(len(held)) {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
 			held, bufOff, ahead = buf[:min(end-pos, int64(len(buf)))], pos, [len(marks)]int64{}
+			tags.frees.reset()
 			if ok, err := bits.FillWithin(src, held, pos); err != nil || !ok {
 				held, end = nil, pos
 				return nil, err
@@ -465,119 +943,91 @@ func walkMPEGFrames(ctx context.Context, src core.ReaderAtSized, f mpegInfo, ran
 		}
 		return held[pos-bufOff:], nil
 	}
-	// frameAt reads the header at pos as a frame of the stream, with the VBR header the frame holds;
-	// its length is 0 when it is none.
-	frameAt := func(pos int64) (mpegInfo, int64, error) {
-		b, err := peek(pos)
-		h, ok := decodeHeader(b)
-		if err != nil || !ok || !sameStream(f, h) {
+	// frameAt reads the header at pos as a frame of the stream, to which from hands the length of
+	// its free-format frames, with the VBR header the frame holds; its length is 0 when it is none,
+	// or when it states no bitrate and none is found for it.
+	frameAt := func(pos int64, from *mpegInfo) (mpegInfo, int64, error) {
+		b, err := peek(pos, vbrSpan)
+		h, ok := from.frame(b)
+		if err != nil || !ok {
 			return mpegInfo{}, 0, err
+		}
+		if h.frameBitrate == 0 {
+			// One more read where buf holds too few bytes to show a free-format frame's length.
+			if b, err = peek(pos, freeSpan(h)); err != nil || b == nil {
+				return mpegInfo{}, 0, err
+			}
+			h, _ = tags.frees.sized(from, held, int(pos-bufOff), bufOff+int64(len(held)) == end)
 		}
 		n := frameLength(h)
 		readVBR(b[:min(n, len(b))], &h)
 		return h, int64(n), nil
 	}
-	var probe []byte       // read where a tag lands outside buf, which stays where the walk is
-	var probed int64       // how many bytes those reads asked for
-	var walked, from int64 // the bytes of the ranges walked through, and where the one being walked opens
-	// shortOf is where the tag at pos, which declares it ends at to, ends short of that ([shortTag]),
-	// looked for in the bytes held, or read for where they end first, as probe's reads are and
-	// counted with them; short is false where it does not, or that share is spent.
-	shortOf := func(pos, to int64) (at int64, short bool, err error) {
-		head, n := held[pos-bufOff:], min(end-pos, to-pos+maxFrameLen+4)
-		if n <= int64(len(head)) {
-			at, frame, err := shortTag(core.BytesSource(head[:n]), f, head, 0, to-pos, n, limit)
-			return pos + at, frame != nil, err
+	// borne reports whether the frames of the stream behind a damaged header bear out h, the frame at
+	// pos, though none stands where it ends ([freeHeads.borne]).
+	borne := func(pos int64, h mpegInfo) (bool, error) {
+		b, err := peek(pos, borneSpan(h))
+		if err != nil || b == nil {
+			return false, err
 		}
-		if probed+n > walkBuffer+(walked+pos-from)/probeShare {
-			return 0, false, nil
-		}
-		probed += n
-		if err := ctx.Err(); err != nil {
-			return 0, false, err
-		}
-		at, frame, err := shortTag(src, f, head, pos, to, end, limit)
-		return at, frame != nil, err
+		return tags.frees.borne(held, int(pos-bufOff), h, bufOff+int64(len(held)) == end), nil
 	}
-	// pastTag returns where the ID3 tag that opens at pos ends, or pos when none opens there or
-	// nothing bears out the size it declares.
-	pastTag := func(pos int64) (int64, error) {
-		b, err := peek(pos)
-		size, ok := id3.JoinedTagSize(b)
-		to := pos + size
-		if err != nil || !ok || to > end {
-			return pos, err
-		}
-		if to == end {
-			return to, nil
-		}
-		// What the tag lands on: a tag's header, or a frame and the header after it.
-		n := min(end-to, maxFrameLen+4)
-		if to+n <= bufOff+int64(len(held)) {
-			b = held[to-bufOff:]
-		} else {
-			if probed+n > walkBuffer+(walked+pos-from)/probeShare {
-				return pos, nil
-			}
-			probed += n
-			if err := ctx.Err(); err != nil {
-				return pos, err
-			}
-			if probe == nil {
-				probe = make([]byte, min(len(buf), maxFrameLen+4))
-			}
-			b = probe[:n]
-			if ok, err := bits.FillWithin(src, b, to); err != nil || !ok {
-				return pos, err
-			}
-		}
-		if _, ok := id3.JoinedTagSize(b); ok {
-			return to, nil
-		}
-		h, ok := decodeHeader(b)
-		if n := int64(frameLength(h)); ok && sameStream(f, h) && n > 0 && to+n <= end {
-			if next, ok := decodeHeader(b[min(n, int64(len(b))):]); to+n == end || ok && sameStream(f, next) && frameLength(next) > 0 {
-				if readVBR(b[:min(n, int64(len(b)))], &h); !h.vbrHeader {
-					at, short, err := shortOf(pos, to)
-					if err != nil {
-						return pos, err
-					}
-					if short {
-						return at, nil
-					}
-				}
-				return to, nil
-			}
-		}
-		return pos, nil
+	// back is where the walk goes back to and how it stood there, the tags behind it stepped over by
+	// their sizes, where it counts frames on from where a tag's frames end: should none of them end
+	// where its size lands. to is 0 for none.
+	var back struct {
+		to          int64
+		sum         streams
+		cur         stream
+		free, steps int
 	}
 	confirmed := true // the frame at pos is the stream's: its first, or one a frame or a tag led to
-	rate := -1        // the bitrate of every frame counted: none yet, or 0 once two differ
 	passed := 0       // the tags stepped over since the last frame
 	for _, r := range ranges {
-		held, end, from = nil, min(r[1], src.Size()), r[0]
-		for pos := r[0]; pos+4 <= end; {
-			h, n, err := frameAt(pos)
+		held, end, from, tags.probe.n, tags.kept.n = nil, min(r[1], src.Size()), r[0], 0, 0
+		pos := r[0]
+		for pos+4 <= end {
+			if pos == back.to {
+				back.to = 0 // the frames counted on from where a tag's frames end met its size
+			}
+			h, n, err := frameAt(pos, &f)
 			if err != nil {
 				return streams{}, err
 			}
+			if back.to > 0 && (n == 0 || pos+n > back.to) {
+				sum, cur, f.freeLen, passed = back.sum, back.cur, back.free, back.steps
+				pos, confirmed, back.to = back.to, true, 0
+				continue
+			}
 			if n > 0 && !confirmed && pos+n != end {
-				// A header found in bytes that are no frame counts only when a frame follows it.
-				_, next, err := frameAt(pos + n)
+				// A header found in bytes that are no frame counts only when a frame follows it, or
+				// the frames behind a damaged one bear it out.
+				_, next, err := frameAt(pos+n, &h)
 				if err != nil {
 					return streams{}, err
 				}
 				if next == 0 {
-					n = 0
+					if sure, err := borne(pos, h); err != nil {
+						return streams{}, err
+					} else if !sure {
+						n = 0
+					}
 				}
 			}
 			if n == 0 {
-				to, err := pastTag(pos)
-				if err != nil {
+				tags.f, tags.pos, tags.held, tags.bufOff, tags.end, tags.from, tags.walked = f, pos, held, bufOff, end, from, walked
+				at, to, k, stepped, err := tags.pass()
+				switch {
+				case err != nil:
 					return streams{}, err
-				}
-				if to > pos {
-					pos, confirmed, passed = to, true, passed+1
+				case to > 0:
+					back.to, back.sum, back.cur, back.free, back.steps = to, sum, cur, f.freeLen, passed+k
+					fallthrough
+				case stepped:
+					pos, confirmed, passed = at, true, passed+k
+					continue
+				case at > pos:
+					pos, confirmed, passed = at, false, 0
 					continue
 				}
 			}
@@ -600,24 +1050,229 @@ func walkMPEGFrames(ctx context.Context, src core.ReaderAtSized, f mpegInfo, ran
 				sum.add(cur, f.samplesPerFrame)
 				cur = stream{delay: h.encDelay, padding: h.encPadding}
 				sum.tags, passed = sum.tags+passed, 0
-				pos, confirmed = pos+n, true
+				pos, confirmed, f.freeLen = pos+n, true, h.freeLen
 			default:
-				if rate < 0 {
-					rate = h.frameBitrate
-				} else if rate != h.frameBitrate {
-					rate = 0
+				if rate := h.bitrate(); cur.frames == 0 {
+					cur.rate = rate
+				} else if cur.rate != rate {
+					cur.rate = 0
 				}
 				cur.frames, cur.bytes = cur.frames+1, cur.bytes+n
 				sum.tags, passed = sum.tags+passed, 0
-				pos, confirmed = pos+n, true
+				pos, confirmed, f.freeLen = pos+n, true, h.freeLen
 			}
 		}
-		walked, confirmed = walked+r[1]-r[0], false
+		if back.to > 0 && pos != back.to {
+			sum, cur, f.freeLen, passed = back.sum, back.cur, back.free, back.steps
+		}
+		walked, confirmed, back.to = walked+r[1]-r[0], false, 0
 	}
 	sum.add(cur, f.samplesPerFrame)
-	sum.rate = max(rate, 0)
 	return sum, nil
 }
+
+// tagWindow bounds the windows [walkMPEGFrames] steps an ID3 tag's frames through ([id3.ContentEnd]).
+// Where they lie past its buffer, each window costs a read of that many bytes at most, a frame and
+// the header behind it at least, and a window takes the walk a sniff's bytes short of its length on,
+// or past a frame longer than that.
+const tagWindow = 4 << 10
+
+// tagReader passes the ID3 tags a walk of a stream meets ([walkMPEGFrames]) by [id3.PassJoint]'s
+// rule, as the stream and the source it asks of. It reads their bytes from the walk's buffer where it
+// holds them, else into probe, a frame and the header behind it at least, once the share for such
+// reads allows ([probeShare]); the frames of a tag in windows of tagWindow bytes at most. Where a
+// tag's size lands is looked at into kept, from a share of its own, so that what reading any tag's
+// frames spends leaves that look, and the rule's own look there reads nothing again. Frames
+// that run on from where a tag's frames end are taken on trust: the walk counts them, and goes back
+// to where the tag's size lands, run, where none of them ends there.
+type tagReader struct {
+	ctx    context.Context
+	src    core.ReaderAtSized
+	limits bits.Limits
+	// What the walk stands on where it meets the tags at pos: its stream's frame f, the bytes of its
+	// buffer, held at bufOff, which frees lists, and its range, which opens at from and ends at end,
+	// the bytes of the ranges before it walked.
+	f                         mpegInfo
+	pos                       int64
+	held                      []byte
+	bufOff, end, from, walked int64
+	frees                     freeHeads
+	probe, kept               readBack
+	keeping                   bool  // reads go into kept, and are charged to looked
+	looked, read              int64 // how many bytes reads into kept and into probe asked for
+	run                       int64
+}
+
+// readBack is n bytes of a source read at at outside a walk's buffer, of b, which heads lists as
+// [tagReader.frees] lists the buffer.
+type readBack struct {
+	b     []byte
+	at, n int64
+	heads freeHeads
+}
+
+// landing returns the n bytes at at, of the tags at pos or where they land or their frames end, as
+// bytes of w from i with the list that serves w: those held, those kept or probe holds, or ones read
+// into probe, or into kept while keeping, a frame and the header behind it at least, once the share
+// for those reads allows; no w where it is spent or the source ends first.
+func (r *tagReader) landing(at, n int64) (w []byte, i int, l *freeHeads, err error) {
+	if at >= r.bufOff && at+n <= r.bufOff+int64(len(r.held)) {
+		return r.held, int(at - r.bufOff), &r.frees, nil
+	}
+	for _, c := range [...]*readBack{&r.kept, &r.probe} {
+		if at >= c.at && at+n <= c.at+c.n {
+			return c.b[:c.n], int(at - c.at), &c.heads, nil
+		}
+	}
+	c, spent := &r.probe, &r.read
+	if r.keeping {
+		c, spent = &r.kept, &r.looked
+	}
+	if n = max(n, min(r.end-at, maxFrameLen+4)); *spent+n > walkBuffer+(r.walked+r.pos-r.from)/probeShare {
+		return nil, 0, nil, nil
+	}
+	*spent += n
+	if err := r.ctx.Err(); err != nil {
+		return nil, 0, nil, err
+	}
+	if int64(len(c.b)) < n {
+		c.b = make([]byte, max(n, maxFrameLen+4))
+	}
+	c.heads.reset()
+	c.n = 0
+	if ok, err := bits.FillWithin(r.src, c.b[:n], at); err != nil || !ok {
+		return nil, 0, nil, err
+	}
+	c.at, c.n = at, n
+	return c.b[:n], 0, &c.heads, nil
+}
+
+// frameOn reads the frame of the stream at at, where a tag lands or its frames end, from the bytes
+// landing gives: h, with the VBR header it holds, and its length n, 0 for none; borne, whether a
+// frame follows it, it ends the range, or the frames behind a damaged header bear it out. read is
+// false where the share is spent.
+func (r *tagReader) frameOn(at int64) (h mpegInfo, n int64, borne, read bool, err error) {
+	span := int64(maxFrameLen + 4)
+	w, i, l, err := r.landing(at, min(r.end-at, span))
+	if err != nil || w == nil {
+		return mpegInfo{}, 0, false, false, err
+	}
+	if h, ok := r.f.frame(w[i:]); !ok {
+		return mpegInfo{}, 0, false, true, nil
+	} else if h.frameBitrate == 0 {
+		// One more read where they do not show a free-format frame's length.
+		span = max(span, int64(freeSpan(h)))
+		if w, i, l, err = r.landing(at, min(r.end-at, span)); err != nil || w == nil {
+			return mpegInfo{}, 0, false, false, err
+		}
+	}
+	ends := at-int64(i)+int64(len(w)) == r.end
+	h, _ = l.sized(&r.f, w, i, ends)
+	if n = int64(frameLength(h)); n == 0 || at+n > r.end {
+		return mpegInfo{}, 0, false, true, nil
+	}
+	frame := w[i:min(i+int(n), len(w))]
+	borne = true
+	if next, ok := l.sized(&h, w, i+len(frame), ends); at+n != r.end && (!ok || frameLength(next) == 0) {
+		if need := int64(borneSpan(h)); need > span {
+			// One more read where they do not show the frames behind a damaged header.
+			span = need
+			if w, i, l, err = r.landing(at, min(r.end-at, span)); err != nil || w == nil {
+				return mpegInfo{}, 0, false, false, err
+			}
+			ends, frame = at-int64(i)+int64(len(w)) == r.end, w[i:min(i+int(n), len(w))]
+		}
+		borne = l.borne(w, i, h, ends)
+	}
+	readVBR(frame, &h)
+	return h, n, borne, true, nil
+}
+
+// lands reports whether to, where the size of the tag at pos ends it, is the end of the range or
+// opens another tag or a frame of the stream that the bytes behind it bear out, read into kept; false
+// where the share is spent.
+func (r *tagReader) lands(to int64) (bool, error) {
+	if to >= r.end {
+		return to == r.end, nil
+	}
+	r.keeping, r.kept.n = true, 0
+	defer func() { r.keeping = false }()
+	w, i, _, err := r.landing(to, min(r.end-to, maxFrameLen+4))
+	if err != nil || w == nil {
+		return false, err
+	}
+	if _, tag := id3.JoinedTagSize(w[i:]); tag {
+		return true, nil
+	}
+	_, n, borne, _, err := r.frameOn(to)
+	return n > 0 && borne, err
+}
+
+// pass returns where the walk goes on past the ID3 tags that open at pos ([id3.PassJoint]): at, past
+// them (stepped), and how many it steps over, with back where the frames it counts on from there
+// must meet the size of the tag whose frames end there, or it goes back there; or, where nothing
+// bears a size out, at where the search for the stream goes on, not stepped; pos where no tag opens
+// there. Where the share is spent first, the tag at pos is as long as it declares where its size,
+// looked at before its frames are read ([tagReader.lands]), lands on the end of the range, another
+// tag or a frame of the stream.
+func (r *tagReader) pass() (at, back int64, tags int, stepped bool, err error) {
+	size, ok := id3.JoinedTagSize(r.held[r.pos-r.bufOff:])
+	if !ok {
+		return r.pos, 0, 0, false, nil
+	}
+	to := r.pos + size
+	lands, err := r.lands(to)
+	if err != nil {
+		return r.pos, 0, 0, false, err
+	}
+	r.run = 0
+	p, err := id3.PassJoint(r, r.pos, r.end, r.limits, r)
+	switch {
+	case errors.Is(err, errSpent):
+		if lands {
+			return to, 0, 1, true, nil
+		}
+		return r.pos, 0, 0, false, nil
+	case err != nil:
+		return r.pos, 0, 0, false, err
+	case p.On || p.At == r.end || p.Stopped && p.Tags > 0:
+		return p.At, r.run, p.Tags, true, nil
+	}
+	return p.From, 0, 0, false, nil
+}
+
+// Size is the source's, so that a read past its end is no read.
+func (r *tagReader) Size() int64 { return r.src.Size() }
+
+// ReadAt reads p at off through landing, or fails with errSpent where the share is spent.
+func (r *tagReader) ReadAt(p []byte, off int64) (int, error) {
+	w, i, _, err := r.landing(off, int64(len(p)))
+	if err == nil && w == nil {
+		err = errSpent
+	}
+	if err != nil {
+		return 0, err
+	}
+	return copy(p, w[i:]), nil
+}
+
+// Opens reports a frame that frameOn bears out, and whether it holds a VBR header.
+func (r *tagReader) Opens(at int64) (frame, header bool, err error) {
+	h, n, borne, read, err := r.frameOn(at)
+	if err == nil && !read {
+		err = errSpent
+	}
+	return n > 0 && borne, n > 0 && borne && h.vbrHeader, err
+}
+
+// Runs takes the frames from at to to on trust, for the walk to count them.
+func (r *tagReader) Runs(_, to int64) (bool, error) {
+	r.run = to
+	return true, nil
+}
+
+// errSpent is a read past the share reading what tags hold outside a walk's buffer has ([probeShare]).
+var errSpent = errors.New("read past the share of the bytes walked")
 
 // marks are what a frame, an ID3v2 tag and an ID3v1 tag open with.
 var marks = [...][]byte{{0xFF}, []byte("ID3"), []byte("TAG")}

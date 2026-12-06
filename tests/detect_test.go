@@ -18,6 +18,7 @@ import (
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/id3"
 	"github.com/colespringer/waxlabel/internal/testfile"
+	"github.com/colespringer/waxlabel/tag"
 	"github.com/colespringer/waxlabel/waxerr"
 )
 
@@ -150,12 +151,13 @@ func TestSkipsLeadingID3Set(t *testing.T) {
 	}
 }
 
-// Detection skips up to MaxLeadingTags chained ID3v2 tags. When the bytes after them match no
-// sniffer, the nearest stream that a codec skipping leading ID3 confirms within the resync window
-// wins, else the file stays MP3; a format that does not skip leading ID3 stays unsupported behind
-// one. A candidate confirms only by its second frame, or by the check after its marker, inside the
-// window. A tag whose size is not believed ends where its frames do when a stream is confirmed
-// there or found behind them, and is its header otherwise.
+// Detection resolves up to MaxLeadingTags chained ID3v2 tags. When the bytes after them match no
+// sniffer, or open another tag, which is no stream, passed by its declared size where a tag or a
+// stream opens at its end, the nearest stream that a codec skipping leading ID3 confirms within the
+// resync window wins, else the file stays MP3; a format that does not skip leading ID3 stays
+// unsupported behind one. A candidate confirms only by its second frame, or by the check after its
+// marker, inside the window. A tag whose size is not believed ends where its frames do when a stream
+// is confirmed there or found behind them, and is its header otherwise.
 func TestDetectsPastLeadingTagsAndGaps(t *testing.T) {
 	lead := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"))
 	tags := func(n int) []byte { return bytes.Repeat(lead, n) }
@@ -176,7 +178,12 @@ func TestDetectsPastLeadingTagsAndGaps(t *testing.T) {
 		{"one tag", slices.Concat(lead, flac), core.FormatFLAC},
 		{"two tags", slices.Concat(tags(2), flac), core.FormatFLAC},
 		{"the most chained tags", slices.Concat(tags(core.MaxLeadingTags), flac), core.FormatFLAC},
-		{"one tag too many", slices.Concat(tags(core.MaxLeadingTags+1), flac), core.FormatMP3},
+		// A tag past the chain's bound is no stream, though MP3 sniffs its header: the stream
+		// confirmed behind it wins, as the parse finds it (this read MP3 before detection looked
+		// past such a tag).
+		{"one tag too many", slices.Concat(tags(core.MaxLeadingTags+1), flac), core.FormatFLAC},
+		{"one tag too many, nothing confirmed behind it", slices.Concat(tags(core.MaxLeadingTags+1), []byte("plain text, not audio")), core.FormatMP3},
+		{"one tag too many, running past the end", slices.Concat(tags(core.MaxLeadingTags), past, flac), core.FormatFLAC},
 		{"a second tag past the resync window", slices.Concat(lead, big, flac), core.FormatFLAC},
 		{"a second tag past the resync window, then a gap", slices.Concat(lead, big, gap, flac), core.FormatFLAC},
 		{"a second tag running past the end", slices.Concat(lead, past, flac), core.FormatFLAC},
@@ -224,6 +231,89 @@ func TestDetectsPastLeadingTagsAndGaps(t *testing.T) {
 				t.Errorf("detected %v, want %v", got, c.want)
 			}
 		})
+	}
+}
+
+// A tag past the chain's bound is no bytes of no tag to search through: the stream is looked for
+// from where it declares it ends, where a tag or a stream opens there, and so on past the tags
+// chained behind it, so a page of another format its frames hold does not outrank the stream
+// behind it.
+// An MP3 stream behind a ninth tag holding an Ogg page in a PRIV, or behind a tenth, is detected
+// and parsed as MP3, read with the clean digest.
+func TestTagsPastTheChainsBoundAreSkippedBySize(t *testing.T) {
+	lead := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"))
+	ogg := readFixture(t, sampleOgg)
+	page := testfile.ID3v2(3, testfile.ID3Frame(3, "PRIV", slices.Concat([]byte("owner\x00"), ogg[:oggPages(ogg)[0].len])))
+	mp3 := mp3Audio(t)
+	for name, n := range map[string]int{"a ninth tag": core.MaxLeadingTags, "a tenth tag": core.MaxLeadingTags + 1} {
+		t.Run(name, func(t *testing.T) {
+			src := slices.Concat(bytes.Repeat(lead, n), page, mp3)
+			if f := detect(t, src); f != core.FormatMP3 {
+				t.Errorf("detected %v, want MP3", f)
+			}
+			doc, err := wl.Parse(context.Background(), wl.BytesSource(src))
+			if err != nil || doc.Format() != wl.FormatMP3 || !essenceOf(t, src).Equal(essenceOf(t, mp3)) {
+				t.Errorf("parse: %v; want MP3 with the clean digest", err)
+			}
+		})
+	}
+}
+
+// A tag past the chain's bound is passed by its declared size only where another tag or a stream
+// opens where it declares it ends, as a tag inside the bound whose frames are not walked is believed
+// only so. Else the stream is searched for from where that tag opens: a ninth tag overstating by 4 or
+// 500 bytes, a tenth overstating, a ninth understating, of a true size or followed by a gap leave the
+// MP3 or FLAC stream behind them detected, read with the clean digest from where it starts, and
+// edited.
+func TestTagsPastTheChainsBoundArePassedOnlyToATagOrAStream(t *testing.T) {
+	lead := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"))
+	tags := func(n int) []byte { return bytes.Repeat(lead, n) }
+	big := testfile.ID3v2(3, testfile.ID3Frame(3, "PRIV", make([]byte, 2000)))
+	streams := map[string][]byte{"MP3": mp3Audio(t), "FLAC": readFixture(t, notagsFLAC)}
+	for name, head := range map[string][]byte{
+		"a ninth tag overstating by 500 bytes": slices.Concat(tags(core.MaxLeadingTags), declaring(lead, 500)),
+		"a ninth tag overstating by 4 bytes":   slices.Concat(tags(core.MaxLeadingTags), declaring(lead, 4)),
+		"a tenth tag overstating by 500 bytes": slices.Concat(tags(core.MaxLeadingTags+1), declaring(lead, 500)),
+		"a ninth tag understating":             slices.Concat(tags(core.MaxLeadingTags), declaring(big, -1500)),
+		"a ninth tag of a true size":           tags(core.MaxLeadingTags + 1),
+		"a ninth tag, then a gap":              slices.Concat(tags(core.MaxLeadingTags+1), []byte{1, 2, 3}),
+	} {
+		for format, stream := range streams {
+			t.Run(name+"/"+format, func(t *testing.T) {
+				src := slices.Concat(head, stream)
+				if got, want := detect(t, src), detect(t, stream); got != want {
+					t.Errorf("detected %v, want %v", got, want)
+				}
+				doc, err := wl.Parse(context.Background(), wl.BytesSource(src))
+				if err != nil || !essenceOf(t, src).Equal(essenceOf(t, stream)) {
+					t.Fatalf("parse: %v; want the stream read with the clean digest", err)
+				}
+				plan, err := doc.Edit().Set(tag.Album, "Edited").Prepare(wl.WithVerifyEssence())
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := applyToBytes(t, src, plan)
+				if mustParseBytes(t, out).Fields().Album != "Edited" || !essenceOf(t, out).Equal(essenceOf(t, stream)) {
+					t.Error("the edit does not read back with the edit and the clean digest")
+				}
+			})
+		}
+	}
+}
+
+// Detection behind leading tags reads the window it resyncs in under the allocation limit, as the
+// parse that finds the stream there does: one over the limit is refused, as a size too large.
+func TestDetectionBehindTagsKeepsToTheAllocationLimit(t *testing.T) {
+	src := slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), make([]byte, 3000), readFixture(t, sampleFLAC))
+	limits := bits.Limits{MaxAllocBytes: 4096, MaxElements: bits.DefaultLimits.MaxElements}
+	if _, _, _, err := core.DetectLeading(core.BytesSource(src), id3.Leading(limits)); !errors.Is(err, waxerr.ErrSizeTooLarge) {
+		t.Errorf("detection: err = %v, want the resync window refused", err)
+	}
+	if _, err := wl.Parse(context.Background(), wl.BytesSource(src), wl.WithLimits(wl.Limits{MaxAllocBytes: 4096})); !errors.Is(err, waxerr.ErrSizeTooLarge) {
+		t.Errorf("Parse: err = %v, want the resync window refused", err)
+	}
+	if c, _, ok, err := core.DetectLeading(core.BytesSource(src), id3.Leading(bits.DefaultLimits)); err != nil || !ok || c.Format() != core.FormatFLAC {
+		t.Errorf("detection under the default limits: %v, %v, %v; want FLAC", c, ok, err)
 	}
 }
 

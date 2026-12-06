@@ -3,6 +3,8 @@ package waxlabel_test
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"testing"
 
 	wl "github.com/colespringer/waxlabel"
@@ -81,6 +83,44 @@ func TestNoAudioAACRefusesHashAndWrite(t *testing.T) {
 			// set/plan and a copy's destination funnel through Prepare, which refuses too.
 			if _, err := doc.Edit().Set(tag.Title, "Y").Prepare(); !errors.Is(err, waxerr.ErrInvalidData) {
 				t.Errorf("Prepare err = %v, want ErrInvalidData", err)
+			}
+		})
+	}
+}
+
+// An Ogg stream whose audio pages hold no byte holds no audio, as one of header pages alone does:
+// its digest would hash the page headers, which a rewrite renumbers. Hashing and writes fail with
+// ErrInvalidData.
+func TestNoAudioOggRefusesHashAndWrite(t *testing.T) {
+	ctx := context.Background()
+	const serial = 0x4f707573
+	head := slices.Concat([]byte("OpusHead\x01\x02"), testfile.LE16(312), testfile.LE32(48000), make([]byte, 3))
+	tags := slices.Concat([]byte("OpusTags"), testfile.LE32(4), []byte("test"), testfile.LE32(0))
+	headers := slices.Concat(testfile.OggPage(0x02, 0, serial, 0, head), testfile.OggPage(0, 0, serial, 1, tags))
+	// A page of no segment at all, which a page of one empty packet is not.
+	bare := testfile.OggPage(0x04, 960, serial, 2, nil)
+	bare = bare[:len(bare)-1]
+	bare[26] = 0
+	testfile.OggSealPage(bare)
+	for name, data := range map[string][]byte{
+		"header pages alone": headers,
+		"empty audio pages": slices.Concat(headers, testfile.OggPage(0, 960, serial, 2, nil),
+			testfile.OggPage(0x04, 1920, serial, 3, nil)),
+		"an audio page of no segment": slices.Concat(headers, bare),
+	} {
+		t.Run(name, func(t *testing.T) {
+			doc, err := wl.Parse(ctx, wl.BytesSource(data))
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if !hasWarning(doc, wl.WarnNoAudioFrames) {
+				t.Errorf("warnings %v, want no-audio", doc.Warnings())
+			}
+			if _, err := doc.HashAudioEssence(ctx); !errors.Is(err, waxerr.ErrInvalidData) {
+				t.Errorf("HashAudioEssence err = %v, want ErrInvalidData", err)
+			}
+			if _, err := doc.Edit().Set(tag.Title, "Y").Prepare(); !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), "no-audio file") {
+				t.Errorf("Prepare err = %v, want the no-audio refusal", err)
 			}
 		})
 	}

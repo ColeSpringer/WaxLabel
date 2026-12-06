@@ -100,16 +100,25 @@ type jsonCaps struct {
 	Subformat string `json:"subformat,omitempty"`
 	ReadOnly  bool   `json:"readOnly,omitempty"`
 	// ReadOnlyReason: why this file cannot be written, of a format that can be.
-	ReadOnlyReason string      `json:"readOnlyReason,omitempty"`
-	Fields         *jsonCapDim `json:"fields,omitempty"`
-	Pictures       *jsonCapDim `json:"pictures,omitempty"`
-	Chapters       *jsonCapDim `json:"chapters,omitempty"`
-	SyncedLyrics   *jsonCapDim `json:"syncedLyrics,omitempty"`
+	ReadOnlyReason string `json:"readOnlyReason,omitempty"`
+	// StripOnlyReason: why a write that keeps the file's legacy containers is refused, where one
+	// with --legacy strip is written.
+	StripOnlyReason string `json:"stripOnlyReason,omitempty"`
+	// TagsReadOnlyReason: why a write that changes the file's tags is refused, where one that changes
+	// only its output gain, or a --legacy strip that changes nothing else, is written.
+	TagsReadOnlyReason string `json:"tagsReadOnlyReason,omitempty"`
+	// OutputGainReason: why OutputGain is "none" for this file, of a format that stores a gain.
+	OutputGainReason string      `json:"outputGainReason,omitempty"`
+	Fields           *jsonCapDim `json:"fields,omitempty"`
+	Pictures         *jsonCapDim `json:"pictures,omitempty"`
+	Chapters         *jsonCapDim `json:"chapters,omitempty"`
+	SyncedLyrics     *jsonCapDim `json:"syncedLyrics,omitempty"`
 	// Qualifiers: which of "description" and "language" a COMMENT or LYRICS value keeps.
 	Qualifiers []string `json:"qualifiers"`
 	// Padding: "none", "partial" (an edit that fits reuses the existing region), or "full".
 	Padding string `json:"padding,omitempty"`
-	// OutputGain: "full" for Ogg Opus, "none" elsewhere.
+	// OutputGain: "full" for Ogg Opus but a file whose OpusHead holds no gain (OutputGainReason),
+	// "none" elsewhere.
 	OutputGain string       `json:"outputGain,omitempty"`
 	Keys       []jsonCapKey `json:"keys"`
 
@@ -156,11 +165,22 @@ func buildCaps(file, container string, caps wl.Capabilities) jsonCaps {
 		// Non-nil keys so read-only JSON emits "keys": [].
 		Keys: []jsonCapKey{},
 	}
+	if err := caps.OutputGainReason(); err != nil {
+		jc.OutputGainReason = perFileReason(err)
+	}
 	// Read-only: skip key loop (per-field levels still describe format; empty keys[]).
 	if jc.ReadOnly {
 		if err := caps.ReadOnlyReason(); err != nil && caps.Format.Writable() {
 			jc.ReadOnlyReason = perFileReason(err)
 		}
+		return jc
+	}
+	if err := caps.StripOnlyReason(); err != nil {
+		jc.StripOnlyReason = perFileReason(err)
+	}
+	// Tags read-only: no key is editable, though the output gain or a legacy strip is written.
+	if err := caps.TagsReadOnlyReason(); err != nil {
+		jc.TagsReadOnlyReason = perFileReason(err)
 		return jc
 	}
 	for _, k := range tag.KnownKeys() {
@@ -218,6 +238,15 @@ func renderCaps(w io.Writer, jc jsonCaps) {
 		default:
 			fmt.Fprintln(w, "  (read-only: this format cannot be written)")
 		}
+	}
+	if jc.StripOnlyReason != "" {
+		fmt.Fprintf(w, "  (written only with --legacy strip: %s)\n", tag.SanitizeLine(jc.StripOnlyReason))
+	}
+	if jc.TagsReadOnlyReason != "" {
+		fmt.Fprintf(w, "  (tags read-only: %s; the levels below describe the format)\n", tag.SanitizeLine(jc.TagsReadOnlyReason))
+	}
+	if jc.OutputGainReason != "" {
+		fmt.Fprintf(w, "  (output gain not written: %s)\n", tag.SanitizeLine(jc.OutputGainReason))
 	}
 	renderCapDim(w, "fields", jc.Fields)
 	renderCapDim(w, "pictures", jc.Pictures)

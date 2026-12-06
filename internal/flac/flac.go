@@ -45,9 +45,71 @@ func (Codec) Resync(window []byte) (int, bool) {
 	}
 }
 
+// Whole reports whether b, bytes from a "fLaC" marker on, hold the stream to its end
+// ([core.HeadMarker]): its metadata blocks up to the last, then the frame whose samples reach the
+// total STREAMINFO states, or with no total stated the last frame, whole by its CRC-16.
+func (Codec) Whole(b []byte) bool {
+	pos := len(flacMagic)
+	var si core.AudioTrack
+	for last := false; !last; {
+		if pos+4 > len(b) {
+			return false
+		}
+		code, n := b[pos]&0x7F, int(b[pos+1])<<16|int(b[pos+2])<<8|int(b[pos+3])
+		if pos == len(flacMagic) {
+			var err error
+			if code != blkStreamInfo || pos+4+n > len(b) {
+				return false
+			}
+			if si, err = parseStreamInfo(b[pos+4 : pos+4+n]); err != nil {
+				return false
+			}
+		}
+		last, pos = b[pos]&0x80 != 0, pos+4+n
+	}
+	fixed := 0
+	if si.MinBlockSize == si.MaxBlockSize {
+		fixed = si.MinBlockSize
+	}
+	at, end := -1, frameHeader{}
+	for i := pos; i+6 <= len(b); i++ {
+		if b[i] != 0xFF || b[i+1]&0xFE != 0xF8 {
+			continue
+		}
+		h, ok := decodeFrameHeader(b[i:], si)
+		if !ok {
+			continue
+		}
+		if si.TotalSamples > 0 {
+			start := h.num
+			if !h.variable {
+				start *= uint64(fixed)
+			}
+			if fixed == 0 && !h.variable || start+uint64(h.block) != si.TotalSamples {
+				continue
+			}
+		}
+		at, end = i, h
+	}
+	if at < 0 {
+		return false
+	}
+	raw := end.block * si.Channels * ((si.BitsPerSample + 7) / 8)
+	crc := uint16(0)
+	for p := at; p < min(at+raw+raw/4+4096, len(b)); p++ {
+		if crc = crc16(crc, b[p:p+1]); crc == 0 && p+1 >= at+end.size+2 {
+			return true
+		}
+	}
+	return false
+}
+
 // Capabilities: tags as Vorbis comments, art as PICTURE blocks, both fully writable.
-// Chapters use CHAPTERxxx (start+title); CUESHEET is preserved opaque, not projected.
-func (Codec) Capabilities(_ *core.Media, opts core.WriteOptions) core.Capabilities {
+// Chapters use CHAPTERxxx (start+title); CUESHEET is preserved opaque, not projected. Where a
+// rewrite cannot keep the file's stray leading tag, a write that keeps it is refused and one that
+// strips it is not ([core.Capabilities.StripOnlyReason]), unless the strip is refused too, which
+// leaves the file read-only ([id3.Stray.Refusals]).
+func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabilities {
 	fields := core.Capability{
 		Read: core.AccessFull, Write: core.AccessFull,
 		Representation: "Vorbis comment", Fidelity: "lossless",
@@ -69,11 +131,22 @@ func (Codec) Capabilities(_ *core.Media, opts core.WriteOptions) core.Capabiliti
 		ChapterTimeMax:  vorbis.MaxChapterTime,
 	}
 	pictures = core.WithPictureSizeLimit(pictures, vorbis.PictureBlockTooLarge)
+	var readOnly, stripOnly error
+	if m != nil {
+		if d, ok := m.Native.(*doc); ok && d != nil {
+			readOnly, stripOnly = d.stray.Refusals(d.layout.StripRefusal())
+		}
+	}
+	if opts.Legacy == core.LegacyStrip {
+		stripOnly = nil
+	}
 	// Metadata rewrite every edit: padding both grows and shrinks.
-	return core.NewCapabilities(core.FormatFLAC, false, fields, pictures, chapters, core.AccessFull, nil).
+	return core.NewCapabilities(core.FormatFLAC, readOnly != nil, fields, pictures, chapters, core.AccessFull, nil).
 		WithSyncedLyrics(vorbis.SyncedLyricsCapability()).
 		WithFieldClassifier(vorbis.TransferClassifier).
-		WithValueSizeLimit(vorbis.MaxBlockBody, vorbis.BlockStore)
+		WithValueSizeLimit(vorbis.MaxBlockBody, vorbis.BlockStore).
+		WithReadOnlyReason(readOnly).
+		WithStripOnlyReason(stripOnly)
 }
 
 // EssenceExtent: versioned name plus STREAMINFO config mixed ahead of audio frames.

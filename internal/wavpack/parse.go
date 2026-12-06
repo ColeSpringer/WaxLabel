@@ -1,8 +1,11 @@
 package wavpack
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
@@ -17,7 +20,12 @@ const maxChannelBlocks = 64
 
 // parse reads geometry from the first block, tags from the APE tag that is the store, and legacy
 // containers (leading ID3v2, trailing ID3v1) into the family view. The block chain says where the
-// audio ends; the blocks up to there are copied verbatim on write.
+// audio ends; the blocks up to there are copied verbatim on write. A first block whose marker is
+// damaged, or whose size is short of its header or runs past the file, is read past them where it
+// leads into the block behind it ([damagedBlock]), and one whose size runs on into that block, or
+// falls short of the block that continues it, ends where that one begins ([walkBlocks]), as a block
+// further on does. A block further on damaged past its header fields is passed over to the next
+// whole block in sequence ([walkBlocks]).
 func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -31,7 +39,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if err != nil {
 		return nil, err
 	}
-	d.leadingID3, d.streamAt = stray.Raw, streamAt
+	d.stray, d.streamAt = stray, streamAt
 
 	head, err := bits.ReadSlice(src, d.streamAt, min(size-d.streamAt, blockHeaderLen), limit)
 	if fatal := bits.Fatal(err); fatal != nil {
@@ -42,26 +50,47 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 	h, err := parseBlockHeader(head, size-d.streamAt)
 	if err != nil {
-		return nil, err
+		var ok bool
+		var derr error
+		if h, ok, derr = damagedBlock(src, d.streamAt, size, head, nil, limit); derr != nil || !ok {
+			return nil, cmp.Or(derr, err)
+		}
+		d.damaged.add(d.streamAt, h.totalLen(), uint64(h.blockSamples))
 	}
 	d.header = h
-	if d.stripRefusal, err = damagedBlockAhead(src, d.streamAt, h, limit); err != nil {
-		return nil, err
+	framesEnd, capped := d.streamAt, error(nil) // where the tags' frames end matters only past sample 0
+	if h.blockIndex > 0 && d.stray.Raw != nil {
+		if framesEnd, capped = d.stray.FramesEnd(src, limit, opts.Limits.MaxElements); capped != nil && !errors.Is(capped, waxerr.ErrSizeTooLarge) {
+			return nil, capped
+		}
 	}
+	d.stripRefusal = d.refusal(string(head[:min(len(head), len(blockMagic))]) == blockMagic, framesEnd, capped)
 
-	// The tags start past the first block.
+	// The tags start past the first block. The block walk kept is the one over the file, which is
+	// asked first, not over a layout a rewrite leaves.
 	var walk chain
-	layout, err := tail.Scan(src, size, d.streamAt+h.totalLen(), limit, opts.Limits.MaxElements,
+	walked := false
+	d.trailer, err = tail.ScanTrailer(src, size, d.streamAt, d.streamAt+h.totalLen(), limit, opts.Limits.MaxElements,
 		func(src core.ReaderAtSized, boundary int64) (int64, error) {
-			w, err := blockChainEnd(ctx, src, d.streamAt, boundary, limit, opts.Limits.MaxElements)
-			walk = w
+			w, err := blockChainEnd(ctx, src, d.streamAt, h, boundary, limit, opts.Limits.MaxElements)
+			if !walked {
+				walk, walked = w, true
+			}
 			return w.end, err
 		})
 	if err != nil {
 		return nil, err
 	}
-	d.trailer = tail.Trailer{Layout: layout}
 	warnings = append(warnings, d.trailer.Warnings("after the WavPack stream")...)
+	if walk.firstLen > 0 {
+		d.header.blockSize = uint32(walk.firstLen - 8)
+	}
+	if d.damaged = d.damaged.then(walk.damaged); d.damaged.n > 0 {
+		warnings = core.Warn(warnings, core.WarnTrailingBytes, d.damaged.warning())
+	}
+	if walk.gaps.bytes > 0 {
+		warnings = core.Warn(warnings, core.WarnTrailingBytes, walk.gaps.warning())
+	}
 
 	media := &core.Media{Format: core.FormatWavPack, Native: d}
 	projected, audioLen, unread := d.trailer.Project(media, stray, d.streamAt, opts.Limits.MaxElements)
@@ -78,6 +107,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 			"no WavPack audio samples were found; the file may not be audio")
 	}
 
+	if w, ok := d.stray.Warning(cmp.Or(d.trailer.RewriteRefusal(), d.RefuseStrip())); ok {
+		warnings = slices.Insert(warnings, 0, w)
+	}
 	media.Warnings = warnings
 	if err := core.SetIdentity(src, media); err != nil {
 		return nil, err
@@ -86,10 +118,15 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	return media, nil
 }
 
-// buildTrack: first-block geometry, optional ID_SAMPLE_RATE sub-block, channel sum
-// over the first sample group (multichannel chains several blocks), the length a first block at
-// index 0 states or else the one walk measured, and the bitrate of the audioLen essence bytes. A read
-// over limit is refused, and one that fails with a device error is that error.
+// buildTrack: first-block geometry, optional ID_SAMPLE_RATE sub-block, channel sum over the first
+// sample group (multichannel chains several blocks), the length a first block at index 0 states or
+// else the one walk measured, and the bitrate of the audioLen essence bytes. A read over limit is
+// refused, and one that fails with a device error is that error. The length is what the file holds:
+// the total the first block states, or the samples the walk counts by index, take in those of a
+// block whose marker or size is damaged, or that is damaged past its header fields behind the
+// first, which a decoder skips, stops at or refuses the file for. A first block damaged past its
+// header fields is no block: the stream starts behind it, past index 0, and the walk measures a
+// length without its samples.
 func buildTrack(ctx context.Context, src core.ReaderAtSized, d *doc, walk chain, audioLen, limit int64) (core.AudioTrack, error) {
 	h := d.header
 	t := core.AudioTrack{
@@ -115,16 +152,18 @@ func buildTrack(ctx context.Context, src core.ReaderAtSized, d *doc, walk chain,
 		if ctx.Err() != nil {
 			break
 		}
-		hb, err := bits.ReadSlice(src, off, blockHeaderLen, limit)
-		if fatal := bits.Fatal(err); fatal != nil {
-			return t, fatal
-		}
-		if err != nil {
-			break
-		}
-		bh, err := parseBlockHeader(hb, d.trailer.Start-off)
-		if err != nil || bh.blockIndex != h.blockIndex {
-			break
+		bh := h // the first block as read
+		if i > 0 {
+			hb, err := bits.ReadSlice(src, off, blockHeaderLen, limit)
+			if fatal := bits.Fatal(err); fatal != nil {
+				return t, fatal
+			}
+			if err != nil {
+				break
+			}
+			if bh, err = parseBlockHeader(hb, d.trailer.Start-off); err != nil || bh.blockIndex != h.blockIndex {
+				break
+			}
 		}
 		if i == 0 && (t.SampleRate == 0 || bh.dsd()) {
 			body, err := bits.ReadSlice(src, off+blockHeaderLen, min(bh.totalLen()-blockHeaderLen, maxSubBlockScan), limit)

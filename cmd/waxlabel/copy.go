@@ -129,7 +129,7 @@ func newCopyCmd() *cobra.Command {
 		},
 	}
 	cmd.Flags().StringVar(&preset, "preset", "", "write policy preset: preserve|compatible|minimal")
-	cmd.Flags().StringVar(&legacy, "legacy", "", "legacy-tag policy: preserve|strip. strip removes the DESTINATION's ID3v1/Lyrics3/APEv2/stray-ID3 containers unconditionally, warning when one holds the only copy of a value"+legacyIFFHelp)
+	cmd.Flags().StringVar(&legacy, "legacy", "", "legacy-tag policy: preserve|strip. strip removes the DESTINATION's ID3v1/Lyrics3/APEv2/stray-ID3 containers, warning when one holds the only copy of a value, and is refused where the output would not read back with the same audio"+legacyIFFHelp)
 	cmd.Flags().StringVar(&id3Multi, "id3-multi", "", id3MultiHelp)
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview the transfer without modifying the destination")
 	cmd.Flags().BoolVar(&strict, "strict", false, "fail (exit 2) instead of writing when any item is lossy or dropped, or the write would lose metadata the destination holds")

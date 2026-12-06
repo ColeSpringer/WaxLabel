@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/vorbis"
 )
@@ -97,12 +98,61 @@ func (c Codec) Resync(window []byte) (int, bool) {
 // ChecksummedSync: Resync takes a page only when its checksum holds ([core.StartResyncer]).
 func (Codec) ChecksummedSync() {}
 
+// StreamName returns the serial number of the page beginning a stream that window opens with
+// ([core.StreamNamer]).
+func (Codec) StreamName(window []byte) (uint32, bool) {
+	if len(window) < pageFixedHdr || !bytes.Equal(window[:4], oggMagic) || window[4] != 0 || window[5]&flagBOS == 0 {
+		return 0, false
+	}
+	return binary.LittleEndian.Uint32(window[14:18]), true
+}
+
+// Ends reports whether window holds a whole page of the stream of serial that ends it, its checksum
+// holding ([core.StreamNamer]). It checksums no more bytes than window holds: a stream's own end is
+// the first page that could end it, which fits, so pages past that budget are forged and none ends
+// the stream, and junk cannot make a search checksum its bytes many times over.
+func (Codec) Ends(window []byte, serial uint32) bool {
+	spent := 0
+	for at := 0; ; at++ {
+		i := bytes.Index(window[at:], oggMagic)
+		if i < 0 {
+			return false
+		}
+		at += i
+		h := window[at:]
+		if len(h) < pageFixedHdr || h[4] != 0 || h[5]&flagEOS == 0 || binary.LittleEndian.Uint32(h[14:18]) != serial ||
+			pageFixedHdr+int(h[26]) > len(h) {
+			continue
+		}
+		n := pageFixedHdr + int(h[26])
+		for _, v := range h[pageFixedHdr:n] {
+			n += int(v)
+		}
+		if n > len(h) {
+			continue
+		}
+		if spent += n; spent > len(window) {
+			return false
+		}
+		crc := bits.UpdateOggCRC(bits.UpdateOggCRCZeros(bits.UpdateOggCRC(0, h[:22]), 4), h[26:n])
+		if crc == binary.LittleEndian.Uint32(h[22:26]) {
+			return true
+		}
+	}
+}
+
 func (c Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	return parse(ctx, c, src, opts)
 }
 
 // Capabilities: Vorbis comments; art is METADATA_BLOCK_PICTURE or FLAC PICTURE;
-// chapters are CHAPTERxxx (start+title). A file Plan refuses to rewrite is read-only.
+// chapters are CHAPTERxxx (start+title). A file Plan refuses to rewrite is read-only; one only a
+// legacy strip is written to, for its stray leading tag, reports that instead ([doc.refusals],
+// [core.Capabilities.StripOnlyReason]); and one whose bytes the read passed over a rewrite of the
+// header pages could complete reports its tags read-only, and an output-gain change that leaves the
+// R128 gain tags alone and a legacy strip, which rebuild none, written ([doc.rebuildRefusal],
+// [core.Capabilities.TagsReadOnlyReason]).
+// An OpusHead too short to hold an output gain reports none written, and why ([doc.noGain]).
 func (c Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabilities {
 	fields := core.Capability{
 		Read: core.AccessFull, Write: core.AccessFull,
@@ -128,7 +178,7 @@ func (c Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabili
 		ChapterTimeUnit: time.Millisecond, // CHAPTERxxx=HH:MM:SS.mmm
 		ChapterTimeMax:  vorbis.MaxChapterTime,
 	}
-	var refusal error
+	var refusal, stripOnly, tagsReadOnly error
 	// A header packet is written up to the allocation limit, or the largest the file holds.
 	var d *doc
 	if m != nil {
@@ -136,7 +186,12 @@ func (c Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabili
 	}
 	limit, store := d.writeAllocLimit(opts), "an Ogg header packet holds under the allocation limit"
 	if d != nil {
-		refusal = d.refuseWrite()
+		if refusal = d.refuseWrite(); refusal == nil {
+			if opts.Legacy != core.LegacyStrip {
+				_, stripOnly = d.refusals()
+			}
+			tagsReadOnly = d.rebuildRefusal()
+		}
 	}
 	if c.format == core.FormatOggFLAC {
 		// Each picture is a metadata block in a packet of its own: both limits hold.
@@ -160,12 +215,21 @@ func (c Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabili
 		WithSyncedLyrics(vorbis.SyncedLyricsCapability()).
 		WithFieldClassifier(vorbis.TransferClassifier).
 		WithReadOnlyReason(refusal).
+		WithStripOnlyReason(stripOnly).
+		WithTagsReadOnlyReason(tagsReadOnly).
 		WithValueSizeLimit(limit, store)
-	if c.format == core.FormatOggOpus {
+	switch {
+	case c.format != core.FormatOggOpus:
+	case d == nil || d.holdsGain():
 		caps = caps.WithOutputGain(core.AccessFull)
+	default:
+		caps = caps.WithOutputGainReason(d.noGain())
 	}
 	return caps
 }
+
+// holdsGain reports whether d holds an output gain to change: an OpusHead long enough to.
+func (d *doc) holdsGain() bool { return d.kind == kindOpus && len(d.idPacket) >= 18 }
 
 // opusOutputGain reads OpusHead output gain (signed Q7.8 at 16:18), or 0 if too short.
 func opusOutputGain(head []byte) int {

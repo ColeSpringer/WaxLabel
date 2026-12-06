@@ -3,12 +3,14 @@ package waxlabel_test
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
 
 	wl "github.com/colespringer/waxlabel"
+	"github.com/colespringer/waxlabel/internal/testfile"
 	"github.com/colespringer/waxlabel/tag"
 	"github.com/colespringer/waxlabel/waxerr"
 )
@@ -121,6 +123,35 @@ func TestOutputGainRefusedOnNonOpus(t *testing.T) {
 				t.Errorf("TITLE = %q, want it written despite the dropped gain", got)
 			}
 		})
+	}
+}
+
+// An Ogg Opus file whose OpusHead is 16 bytes, which hold no output gain, refuses a gain edit with
+// the codec's reason, not as a format that stores none; under the drop option the rest of the edit
+// lands and the warning gives that reason.
+func TestOutputGainRefusedForAnOpusHeadHoldingNone(t *testing.T) {
+	const reason = "OpusHead is 16 bytes; it holds no output gain to patch"
+	opus := readFixture(t, sampleOpus)
+	page0 := oggPageLen(t, opus)
+	src := slices.Concat(testfile.OggPage(opus[5], 0, binary.LittleEndian.Uint32(opus[14:18]), 0, opus[27+int(opus[26]) : page0][:16]), opus[page0:])
+	doc := mustParseBytes(t, src)
+	if why := doc.Capabilities().OutputGainReason(); doc.Capabilities().OutputGain != wl.AccessNone || why == nil || !strings.Contains(why.Error(), reason) {
+		t.Errorf("output gain %v, reason %v; want none, for the OpusHead", doc.Capabilities().OutputGain, why)
+	}
+	if _, err := doc.Edit().SetOutputGain(-896).Prepare(); !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), reason) {
+		t.Errorf("Prepare = %v, want the OpusHead's reason", err)
+	}
+	plan, err := doc.Edit().Set(tag.Title, "Still Written").SetOutputGain(-896).Prepare(wl.WithAllowUnsupportedDrop())
+	if err != nil {
+		t.Fatalf("Prepare with the drop option: %v", err)
+	}
+	if !slices.ContainsFunc(plan.Report().Warnings, func(w wl.Warning) bool {
+		return w.Code == wl.WarnOutputGainUnsupported && strings.Contains(w.Message, reason)
+	}) {
+		t.Errorf("warnings %v, want the gain dropped for the OpusHead", plan.Report().Warnings)
+	}
+	if got := mustParseBytes(t, applyToBytes(t, src, plan)).Fields().Title; got != "Still Written" {
+		t.Errorf("TITLE = %q, want it written beside the dropped gain", got)
 	}
 }
 

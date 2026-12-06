@@ -44,6 +44,100 @@ func mpcSV7(frames uint32, rateIndex int) []byte {
 	return append(b, make([]byte, 512)...)
 }
 
+// mpcSV7Stream builds an SV7 file whose frames each open with their length in bits, 20 bits wide, as
+// SV7 frames do, packed into 32-bit little-endian words from their high bit, behind the encoder's
+// version, the header's last byte, which opens the word behind its first 24 bytes; frame lengths and
+// bits differ with seed.
+func mpcSV7Stream(frames, seed int) []byte {
+	out := mpcSV7(uint32(frames), 0)[:24]
+	var word uint32
+	used := 0
+	put := func(v uint32, n int) {
+		for i := n - 1; i >= 0; i-- {
+			word = word<<1 | v>>i&1
+			if used++; used == 32 {
+				out, word, used = binary.LittleEndian.AppendUint32(out, word), 0, 0
+			}
+		}
+	}
+	put(0x71, 8)
+	for i := range frames {
+		n := 2000 + (i*37+seed*101)%1500
+		put(uint32(n), 20)
+		for k := range n {
+			put(uint32((k*k+i*7+seed)>>2&1), 1)
+		}
+	}
+	if used > 0 {
+		out = binary.LittleEndian.AppendUint32(out, word<<(32-used))
+	}
+	return out
+}
+
+// mpcSV7Silent builds an SV7 file of frames frames that ffmpeg decodes to silence, each 8 bits coding
+// no samples behind its length, its header counting count.
+func mpcSV7Silent(frames int, count uint32) []byte {
+	out := mpcSV7(count, 0)[:24]
+	var word uint32
+	used := 0
+	put := func(v uint32, n int) {
+		for i := n - 1; i >= 0; i-- {
+			word = word<<1 | v>>i&1
+			if used++; used == 32 {
+				out, word, used = binary.LittleEndian.AppendUint32(out, word), 0, 0
+			}
+		}
+	}
+	put(0x71, 8)
+	for range frames {
+		put(8, 20)
+		put(0, 8)
+	}
+	return binary.LittleEndian.AppendUint32(out, word<<(32-used))
+}
+
+// An SV7 stream whose header counts 0 frames states no length, as ffmpeg's demuxer has it ("Container
+// reports no frames"), reading every frame to the stream's end: it reads as the frames walked, 1152
+// samples each, no audio missing, and its digest can be taken. An edit and a strip go ahead and keep
+// every byte of the stream, their output reading back with the same digest, plain and behind a stray
+// leading tag. The same stream counting its 40 frames reads as before, by its count.
+func TestMusepackSV7CountingNoFramesReadsItsFrames(t *testing.T) {
+	stream := mpcSV7Stream(40, 1)
+	countless := slices.Clone(stream)
+	copy(countless[4:8], make([]byte, 4))
+	for _, c := range []struct {
+		name string
+		src  []byte
+	}{
+		{"plain", countless},
+		{"behind a stray tag", slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title")), countless)},
+		{"counting its frames", stream},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, c.src)
+			if tr := doc.Properties().First(); tr.TotalSamples != 40*1152 || hasWarning(doc, wl.WarnNoAudioFrames) {
+				t.Fatalf("%d samples, warnings %v; want 46080 samples, its 40 frames, and no missing audio", tr.TotalSamples, warningCodes(doc))
+			}
+			digest := essenceOf(t, c.src)
+			edit, err := doc.Edit().Set(tag.Album, "Edited").Prepare(wl.WithVerifyEssence())
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := applyToBytes(t, c.src, edit)
+			if !bytes.Contains(out, c.src[len(c.src)-len(countless):]) || !essenceOf(t, out).Equal(digest) || mustParseBytes(t, out).Fields().Album != "Edited" {
+				t.Errorf("the edit wrote %d bytes; want the stream's every byte, its digest and the album", len(out))
+			}
+			strip, err := doc.Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip), wl.WithVerifyEssence())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if out := applyToBytes(t, c.src, strip); !bytes.Equal(out, c.src[len(c.src)-len(countless):]) || !essenceOf(t, out).Equal(digest) {
+				t.Errorf("the strip wrote %d bytes; want the stream's %d, its digest", len(out), len(countless))
+			}
+		})
+	}
+}
+
 func TestMusepackParseBothVersions(t *testing.T) {
 	for _, c := range []struct {
 		name    string

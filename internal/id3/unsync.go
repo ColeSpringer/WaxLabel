@@ -21,3 +21,16 @@ func deunsync(b []byte) []byte {
 	}
 	return out
 }
+
+// rawLen is how many bytes of b, unsynchronised, [deunsync] reads its first n bytes from: an "FF 00"
+// pair is one of them.
+func rawLen(b []byte, n int) int {
+	i := 0
+	for ; n > 0 && i < len(b); n-- {
+		if b[i] == 0xFF && i+1 < len(b) && b[i+1] == 0x00 {
+			i++
+		}
+		i++
+	}
+	return i
+}

@@ -1,7 +1,9 @@
 package tail
 
 import (
+	"bytes"
 	"errors"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"github.com/colespringer/waxlabel/internal/ape"
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 	"github.com/colespringer/waxlabel/internal/testfile"
 	"github.com/colespringer/waxlabel/tag"
 	"github.com/colespringer/waxlabel/waxerr"
@@ -19,11 +22,11 @@ import (
 func scanTrailer(t *testing.T, tail ...[]byte) (Trailer, []byte) {
 	t.Helper()
 	data := slices.Concat(append([][]byte{make([]byte, stubLen)}, tail...)...)
-	l, err := Scan(core.BytesSource(data), int64(len(data)), stubFloor, testLimit, 1000, nil)
+	tr, err := ScanTrailer(core.BytesSource(data), int64(len(data)), 0, stubFloor, testLimit, 1000, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return Trailer{l}, data
+	return tr, data
 }
 
 // The native view says what each item's flags make of it, that a tag is marked read-only, and how
@@ -39,7 +42,7 @@ func TestTrailerDescribeItemTypes(t *testing.T) {
 	)
 	tr, _ := scanTrailer(t, raw)
 	notes := map[string]string{}
-	for _, e := range tr.Describe(nil, 0, 0, "test audio", "codec") {
+	for _, e := range tr.Describe(id3.Stray{}, 0, 0, "test audio", "codec") {
 		notes[strings.TrimSpace(e.Kind)] = e.Note
 	}
 	for kind, want := range map[string]string{
@@ -58,7 +61,7 @@ func TestTrailerDescribeItemTypes(t *testing.T) {
 	// A tag marked read-only, its footer counting two of the five items.
 	marked := put32(put32(put32(raw, 20, 0xA0000001), -12, 0x80000001), -16, 2)
 	tr, _ = scanTrailer(t, marked)
-	entries := tr.Describe(nil, 0, 0, "test audio", "codec")
+	entries := tr.Describe(id3.Stray{}, 0, 0, "test audio", "codec")
 	if got, want := entries[1].Note, "2 items, read-only, 61 unparsed byte(s)"; got != want {
 		t.Errorf("marked tag: note = %q, want %q", got, want)
 	}
@@ -260,11 +263,10 @@ func TestRefusedEditBesideAStripCopiesTheStore(t *testing.T) {
 func TestTruncatedStoreIsCopiedNotEdited(t *testing.T) {
 	store := apeTag(t, true, ape.Item{Key: "Title", Value: "T"}, ape.Item{Key: "Artist", Value: "A"}, ape.Item{Key: "Album", Value: "B"})
 	data := slices.Concat(make([]byte, stubLen), store, v1("Legacy"))
-	l, err := Scan(core.BytesSource(data), int64(len(data)), stubFloor, testLimit, 2, nil)
+	tr, err := ScanTrailer(core.BytesSource(data), int64(len(data)), 0, stubFloor, testLimit, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tr := Trailer{l}
 	if s := tr.Tag(); s == nil || !s.Truncated || len(s.Items) != 2 {
 		t.Fatalf("store = %+v, want two of its three items read", s)
 	}
@@ -283,5 +285,79 @@ func TestTruncatedStoreIsCopiedNotEdited(t *testing.T) {
 	edited.Set(tag.Genre, "Rock")
 	if _, err := RebuildTrailer(tr, base, edited, nil, Rewrite{Tags: true}); !errors.Is(err, waxerr.ErrSizeTooLarge) {
 		t.Errorf("an edit of the store: err = %v, want ErrSizeTooLarge", err)
+	}
+}
+
+// A rewrite's layout is read again only where a rewrite lays the tail out otherwise than the file
+// holds it: junk behind a tag goes ahead of the tags, a duplicate goes, a legacy tag ahead of the
+// store goes behind it. Its strip's layout is read where the strip takes legacy tags out of such a
+// tail. Elsewhere the file is asked alone, and nothing is refused. The audio ends where the codec
+// says, so junk ahead of the tags is junk, not audio.
+func TestTrailerReadAgainOnlyWhereARewriteRelaysIt(t *testing.T) {
+	store, dup := titled(t, false, "S"), titled(t, false, "D")
+	for _, c := range []struct {
+		name  string
+		tail  [][]byte
+		calls int // end askings: the file, then the rewrite's layout and the strip's
+	}{
+		{"junk ahead of the store", [][]byte{junk(100), store}, 1},
+		{"junk behind the store", [][]byte{store, junk(100)}, 2},
+		{"an ID3v1 tag behind the store", [][]byte{store, v1("A")}, 1},
+		{"an ID3v1 tag ahead of the store", [][]byte{v1("A"), store}, 3},
+		{"a duplicate", [][]byte{dup, store}, 2},
+		{"no store, junk ahead of an ID3v1 tag", [][]byte{junk(100), v1("A")}, 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			data := withStub(c.tail...)
+			calls := 0
+			end := func(core.ReaderAtSized, int64) (int64, error) { calls++; return stubLen, nil }
+			tr, err := ScanTrailer(core.BytesSource(data), int64(len(data)), 0, stubFloor, testLimit, 1000, end)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls != c.calls {
+				t.Errorf("end asked %d times, want %d", calls, c.calls)
+			}
+			if err := errors.Join(tr.RewriteRefusal(), tr.StripRefusal()); err != nil {
+				t.Errorf("refused: %v", err)
+			}
+		})
+	}
+}
+
+// Where the scan took as many tags as it takes, the ID3v1 tags behind the store spend them, so the
+// file's read and a rewrite that keeps them never search the audio; a strip takes them out and finds
+// the tag the audio holds. So the strip alone is refused, and the rewrite is not.
+func TestTrailerStripAloneOverTheTagBudget(t *testing.T) {
+	data := slices.Concat(make([]byte, stubLen), titled(t, false, "V"), make([]byte, 100), titled(t, false, "S"),
+		bytes.Repeat(v1("B"), maxRegions-1))
+	tr, err := ScanTrailer(core.BytesSource(data), int64(len(data)), 0, stubFloor, testLimit, 1000, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.RewriteRefusal(); err != nil {
+		t.Errorf("rewrite refused: %v", err)
+	}
+	if err := tr.StripRefusal(); err == nil || !strings.Contains(err.Error(), "once a strip takes out the ID3v1 tags") {
+		t.Errorf("strip refusal %v, want the strip refused", err)
+	}
+}
+
+// A rewrite's layout that does not read back refuses the rewrite with that reason: here the codec's
+// walk over it fails.
+func TestTrailerLayoutThatWouldNotReadBackIsRefused(t *testing.T) {
+	data := withStub(titled(t, false, "S"), junk(10))
+	end := func(src core.ReaderAtSized, _ int64) (int64, error) {
+		if _, ok := src.(*view); ok {
+			return 0, fmt.Errorf("%w: a walk over the rewrite's layout", waxerr.ErrSizeTooLarge)
+		}
+		return -1, nil
+	}
+	tr, err := ScanTrailer(core.BytesSource(data), int64(len(data)), 0, stubFloor, testLimit, 1000, end)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.RewriteRefusal(); err == nil || !strings.Contains(err.Error(), "the file would not read back") {
+		t.Errorf("rewrite refusal %v, want it refused as not reading back", err)
 	}
 }

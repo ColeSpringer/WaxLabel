@@ -385,8 +385,9 @@ func (p *Plan) sourceEssence() (cfg []byte, ranges [][2]int64, err error) {
 }
 
 // verifyOutput parses written bytes as ParseFile would, refusing output that does not read back as
-// the source's format with audio. Under VerifyEssence the essence that parse finds must also be
-// where the plan put it and hash to srcEssence. A failed read refuses with its own cause.
+// the source's format with audio, or with that audio elsewhere than the plan put it where no limit
+// was raised. Under VerifyEssence the audio's place is checked whatever the limits, and the audio
+// must hash to srcEssence. A failed read refuses with its own cause.
 func (p *Plan) verifyOutput(ctx context.Context, out core.ReaderAtSized, srcEssence []byte) (*Document, error) {
 	rb := &readErrors{ReaderAtSized: out}
 	written, err := p.checkOutput(ctx, rb, srcEssence)
@@ -441,37 +442,30 @@ func (p *Plan) checkOutput(ctx context.Context, out core.ReaderAtSized, srcEssen
 	if hasNoAudioWarning(written.media) {
 		return nil, fmt.Errorf("%w: the output would have no audio", waxerr.ErrInvalidData)
 	}
-	// The plan's result already reflects every drop the edit meant. A source parsed under tighter
-	// limits can miss items past a cap that this read-back sees, so the counts compare only when no
-	// limit was raised.
-	if items, got, want, differ := core.ItemCountDiff(written.media, p.resultMedia()); differ && limits == lim {
+	// The plan's result already reflects every drop the edit meant, and places the audio. A source
+	// parsed under tighter limits can miss items past a cap that this read-back sees, and place its
+	// audio elsewhere, so the counts and the place compare only when no limit was raised;
+	// VerifyEssence compares the place whatever the limits.
+	result := p.resultMedia()
+	if items, got, want, differ := core.ItemCountDiff(written.media, result); differ && limits == lim {
 		return nil, fmt.Errorf("%w: the output would not hold the planned %s (%d read back, %d planned)",
 			waxerr.ErrInvalidData, items, got, want)
 	}
+	ranges := written.media.EssenceRanges()
+	if (limits == lim || p.opts.VerifyEssence) && !slices.Equal(coveredRanges(ranges), coveredRanges(result.EssenceRanges())) {
+		return nil, fmt.Errorf("%w: the output's audio is not where the plan placed it", waxerr.ErrInvalidData)
+	}
 	if p.opts.VerifyEssence {
-		if err := p.verifyEssence(ctx, out, written, srcEssence); err != nil {
+		_, cfg := written.essenceExtent()
+		sum, err := hashRanges(ctx, out, cfg, ranges)
+		if err != nil {
 			return nil, err
+		}
+		if !bytes.Equal(sum, srcEssence) {
+			return nil, fmt.Errorf("%w: written audio essence does not match the source", waxerr.ErrInvalidData)
 		}
 	}
 	return written, nil
-}
-
-// verifyEssence hashes the written essence once, over the ranges the read-back found, after checking
-// that the plan's own ranges cover the same bytes.
-func (p *Plan) verifyEssence(ctx context.Context, out core.ReaderAtSized, written *Document, srcEssence []byte) error {
-	ranges := written.media.EssenceRanges()
-	if !slices.Equal(coveredRanges(ranges), coveredRanges(p.resultMedia().EssenceRanges())) {
-		return fmt.Errorf("%w: the output's audio is not where the plan placed it", waxerr.ErrInvalidData)
-	}
-	_, cfg := written.essenceExtent()
-	sum, err := hashRanges(ctx, out, cfg, ranges)
-	if err != nil {
-		return err
-	}
-	if !bytes.Equal(sum, srcEssence) {
-		return fmt.Errorf("%w: written audio essence does not match the source", waxerr.ErrInvalidData)
-	}
-	return nil
 }
 
 // coveredRanges drops empty ranges and merges adjacent ones, so two lists covering the same bytes

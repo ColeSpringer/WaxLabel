@@ -55,14 +55,30 @@ func (Codec) Resync(window []byte) (int, bool) {
 	}
 }
 
+// Whole reports whether b, bytes from a "MAC " marker on, hold the stream to its end
+// ([core.HeadMarker]): from 3.98 the end its descriptor states; before then its last frame, which
+// its seek table places, its own end stated nowhere.
+func (Codec) Whole(b []byte) bool {
+	version, err := parseVersion(b)
+	if err != nil {
+		return false
+	}
+	if version >= descriptorVersion {
+		end := descriptorEnd(b, version, 0)
+		return end >= 0 && end <= int64(len(b))
+	}
+	last, ok := legacyLastFrame(b)
+	return ok && last < int64(len(b))
+}
+
 // Parse reads metadata from src into a Media.
 func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	return parse(ctx, src, opts)
 }
 
 // Capabilities is APEv2's shared definition in internal/ape.
-func (Codec) Capabilities(m *core.Media, _ core.WriteOptions) core.Capabilities {
-	return tail.Capabilities(core.FormatMonkeysAudio, m)
+func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabilities {
+	return tail.Capabilities(core.FormatMonkeysAudio, m, opts)
 }
 
 // EssenceExtent returns monkeys-audio-v2 and decoder-critical header fields

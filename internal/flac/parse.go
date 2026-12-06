@@ -31,7 +31,7 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 	if err != nil {
 		return nil, err
 	}
-	d.leadingID3, d.flacStart = stray.Raw, flacStart
+	d.stray, d.flacStart = stray, flacStart
 
 	c := bits.NewCursorAt(src, d.flacStart, size-d.flacStart, limit)
 	magic := c.Bytes(4)
@@ -86,7 +86,7 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 	// sits before the tags at the end of the file, the end is asked again over the file as a strip
 	// leaves it, and the walk's warnings come from the last asking.
 	var walkWarnings []core.Warning
-	d.layout, err = tail.ScanLegacy(src, size, d.audioStart, limit, maxElements, func(in core.ReaderAtSized, boundary int64) (int64, error) {
+	d.layout, err = tail.ScanLegacy(src, size, d.audioStart, d.audioStart, limit, maxElements, func(in core.ReaderAtSized, boundary int64) (int64, error) {
 		end, ws, err := audioEnd(ctx, in, d.audioStart, boundary, streamInfo, limit)
 		walkWarnings = ws
 		return end, err
@@ -133,7 +133,10 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 	d.leadingUnread = lead.Unread
 	media.Families = append(media.Families, lead.Families...)
 	media.Legacy = slices.Concat(lead.Content, media.Legacy)
-	media.LegacyOpaqueContent = media.LegacyOpaqueContent || lead.Opaque || d.flacStart > int64(len(d.leadingID3))
+	media.LegacyOpaqueContent = media.LegacyOpaqueContent || lead.Opaque || d.flacStart > int64(len(d.stray.Raw))
+	if w, ok := d.stray.Warning(d.layout.StripRefusal()); ok {
+		warnings = slices.Insert(warnings, 0, w)
+	}
 	warnings = slices.Concat(warnings, lead.Warnings, tailWarnings, walkWarnings, vcWarnings)
 	owned := vorbis.ProjectOwned(d.comments)
 	media.Chapters, media.SyncedLyrics = owned.Chapters, owned.SyncedLyrics

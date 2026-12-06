@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"os/exec"
 	"path/filepath"
@@ -624,5 +625,527 @@ func TestOggChainedLaterLinksLeaveTheFirstAlone(t *testing.T) {
 	}
 	if got := doc.Properties().First().TotalSamples; got != declared {
 		t.Errorf("the first link reads %d samples, want STREAMINFO's %d", got, declared)
+	}
+}
+
+// Ogg FLAC whose bytes between its header pages open a page of the stream that the end of the file
+// cuts short. FuzzParse found it.
+var oggCutPageAmongHeaders = []byte("OggS\x00200000000Wu\xacW00000000\x013\x7fFLAC\x01000fLaC\x00\x00\x00\"0000000000000000000000000000000000OggS\x00000000000Wu\xacW00000000\x01XOggS\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00Wu\xacW\x01\x00\x00\x00o\xb9\xf2k\x01\b\x86\x00\x00\x04\xff\xff\xff\xffOggS\x00000000000Wu\xacW00000000\x01\x1100000000000000000")
+
+// oggCutFirstPage is ogg behind bytes shaped as a page beginning a Vorbis stream, 40 lacing values
+// of 255 long, which the file holds too few bytes to complete.
+func oggCutFirstPage(ogg []byte) []byte {
+	return slices.Concat([]byte("OggS\x00\x02"), make([]byte, 8), testfile.LE32(7), make([]byte, 8), []byte{40},
+		bytes.Repeat([]byte{255}, 40), []byte("\x01vorbis"), ogg)
+}
+
+// oggCutFirstPageContinued is oggCutFirstPage with a whole page continuing the cut page's stream
+// between it and ogg.
+func oggCutFirstPageContinued(ogg []byte) []byte {
+	return slices.Concat(oggCutFirstPage(nil), testfile.OggPage(0, 0, 7, 1, []byte("x")), ogg)
+}
+
+// oggCutFirstPageStraddled is oggCutFirstPage with a page continuing the cut page's stream between
+// it and ogg, whose body is the first 40 bytes of ogg's first page and whose checksum holds over them.
+func oggCutFirstPageStraddled(ogg []byte) []byte {
+	page := slices.Concat([]byte("OggS\x00\x00"), make([]byte, 8), testfile.LE32(7), testfile.LE32(1), make([]byte, 4), []byte{1, 40}, ogg[:40])
+	testfile.OggSealPage(page)
+	return slices.Concat(oggCutFirstPage(nil), page[:len(page)-40], ogg)
+}
+
+// oggCutPageAfterFirst is ogg with bytes behind its first page shaped as a page of its stream, 255
+// lacing values of 255 long, which the file holds too few bytes to complete.
+func oggCutPageAfterFirst(t *testing.T, ogg []byte) []byte {
+	t.Helper()
+	page := slices.Concat([]byte("OggS\x00\x00"), make([]byte, 8), ogg[14:18], testfile.LE32(1), make([]byte, 4), []byte{255},
+		bytes.Repeat([]byte{255}, 255))
+	return insertAfterPage(t, ogg, 0, page)
+}
+
+// Bytes the read passes over among the header pages that a header rebuild could complete into a
+// page of the stream the read takes unverified: an edit is refused at Prepare with the reason, and
+// the file's tags are read-only. Only a legacy strip that rebuilds no header page is written; with
+// nothing to strip, or the strip refused, the file is read-only. Lint marks fixable no finding whose
+// fix rebuilds the header pages. Shapes the read verifies or never takes leave the file writable:
+// ahead of the first page, among others, a page beginning a stream that a page continuing it begins
+// inside, which no rebuild makes the read take.
+func TestOggBytesShapedAsAPagePassedOver(t *testing.T) {
+	const reason = "that the read passed over"
+	ogg := readFixture(t, sampleOgg)
+	gap := oggCutPageAfterFirst(t, ogg)
+	v1 := testfile.ID3v1("T", "A", "", "", "", 255)
+	echo := testfile.ID3v1("Sample Title", "Sample Artist", "Sample Album", "2021", "", 255)
+	stray := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title"))
+	edit := func(e *wl.Editor) { e.Set(tag.Comment, strings.Repeat("c", 4000)) }
+	refused := func(t *testing.T, doc *wl.Document, opts ...wl.WriteOption) {
+		t.Helper()
+		e := doc.Edit()
+		edit(e)
+		if _, err := e.Prepare(opts...); !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), reason) {
+			t.Errorf("edit (%d options): err = %v, want the refusal", len(opts), err)
+		}
+	}
+	noneFixable := func(t *testing.T, doc *wl.Document) {
+		t.Helper()
+		for _, f := range doc.Lint() {
+			if f.Fixable {
+				t.Errorf("finding %s is fixable", f.Code)
+			}
+		}
+	}
+	tagsReadOnly := func(t *testing.T, doc *wl.Document) {
+		t.Helper()
+		if caps := doc.Capabilities(); caps.ReadOnly || caps.StripOnlyReason() != nil || caps.TagsReadOnlyReason() == nil || !strings.Contains(caps.TagsReadOnlyReason().Error(), reason) {
+			t.Errorf("read-only %v (%v), strip-only %v, tags read-only %v; want only the tags read-only", caps.ReadOnly, caps.ReadOnlyReason(), caps.StripOnlyReason(), caps.TagsReadOnlyReason())
+		}
+	}
+	for _, data := range [][]byte{oggCutPageAmongHeaders, gap} {
+		doc := mustParseBytes(t, data)
+		caps := doc.Capabilities()
+		if !caps.ReadOnly || caps.ReadOnlyReason() == nil || !strings.Contains(caps.ReadOnlyReason().Error(), reason) {
+			t.Errorf("%d bytes, no legacy tag: read-only %v, reason %v; want read-only for the bytes shaped as a page", len(data), caps.ReadOnly, caps.ReadOnlyReason())
+		}
+		refused(t, doc)
+		noneFixable(t, doc)
+	}
+
+	t.Run("among the header pages, an ID3v1 tag", func(t *testing.T) {
+		src := slices.Concat(gap, v1)
+		doc := mustParseBytes(t, src)
+		tagsReadOnly(t, doc)
+		refused(t, doc)
+		refused(t, doc, wl.WithLegacyPolicy(wl.LegacyStrip))
+		plan, err := doc.Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip), wl.WithVerifyEssence())
+		if err != nil {
+			t.Fatalf("strip: %v", err)
+		}
+		if out := applyToBytes(t, src, plan); !bytes.Equal(out, gap) || !essenceOf(t, out).Equal(essenceOf(t, ogg)) {
+			t.Errorf("the strip wrote %d bytes, want the %d ahead of the tag", len(out), len(gap))
+		}
+		noneFixable(t, doc)
+	})
+
+	t.Run("among the header pages, a strip refused", func(t *testing.T) {
+		// Two APE tags among junk, each splitting the record of a footer the strip joins: the two
+		// footers then declare more item bytes together than the limit lets a search read.
+		const n = 6 << 10
+		split := func(size int) (head, rest []byte) {
+			rec := slices.Concat([]byte("APETAGEX"), testfile.LE32(2000), testfile.LE32(size), testfile.LE32(1), make([]byte, 12))
+			return rec[:4], rec[4:]
+		}
+		h1, r1 := split(n + 32)
+		h2, r2 := split(2*n + 64)
+		junk := bytes.Repeat([]byte{0xa5}, n)
+		src := slices.Concat(gap, junk, h1, apeTag(map[string]string{"Title": "a"}), r1,
+			junk, h2, apeTag(map[string]string{"Title": "b"}), r2, []byte{0xa5})
+		doc, err := wl.Parse(context.Background(), wl.BytesSource(src), wl.WithLimits(wl.Limits{MaxAllocBytes: 16 << 10}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		caps := doc.Capabilities()
+		if why := caps.ReadOnlyReason(); !caps.ReadOnly || caps.StripOnlyReason() != nil || why == nil ||
+			!strings.Contains(why.Error(), reason) || !strings.Contains(why.Error(), "would not read back") ||
+			strings.Count(why.Error(), "invalid data") != 1 {
+			t.Errorf("read-only %v (%v), strip-only %v; want read-only for both refusals, the class named once", caps.ReadOnly, why, caps.StripOnlyReason())
+		}
+		refused(t, doc)
+		refused(t, doc, wl.WithLegacyPolicy(wl.LegacyStrip))
+		noneFixable(t, doc)
+	})
+
+	t.Run("among the header pages, behind a stray tag", func(t *testing.T) {
+		src := slices.Concat(stray, gap)
+		doc := mustParseBytes(t, src)
+		tagsReadOnly(t, doc)
+		refused(t, doc)
+		refused(t, doc, wl.WithLegacyPolicy(wl.LegacyStrip))
+		plan, err := doc.Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip), wl.WithVerifyEssence())
+		if err != nil {
+			t.Fatalf("strip: %v", err)
+		}
+		if out := applyToBytes(t, src, plan); !bytes.Equal(out, gap) {
+			t.Errorf("the strip wrote %d bytes, want the stream's own %d", len(out), len(gap))
+		}
+	})
+
+	// The strip is lint's fix where the ID3v1 tag holds nothing of its own; the stamps' fix rebuilds
+	// the header pages, so it is left out.
+	t.Run("among the header pages, a redundant ID3v1 tag", func(t *testing.T) {
+		src := slices.Concat(gap, echo)
+		doc := mustParseBytes(t, src)
+		fixable := map[string]bool{}
+		for _, f := range doc.Lint() {
+			fixable[f.Code] = fixable[f.Code] || f.Fixable
+		}
+		if !fixable["trailing-id3v1"] || fixable["inherited-encoder"] {
+			t.Errorf("fixable %v, want the strip and no stamp", fixable)
+		}
+		fix := doc.PlanLintFix()
+		plan, err := doc.Edit().Apply(fix.Patch).Prepare(fix.Options...)
+		if err != nil {
+			t.Fatalf("lint fix: %v", err)
+		}
+		if out := applyToBytes(t, src, plan); !bytes.Equal(out, gap) {
+			t.Errorf("the lint fix wrote %d bytes, want the strip's %d", len(out), len(gap))
+		}
+	})
+
+	for _, c := range []struct {
+		name string
+		data []byte
+	}{
+		{"a page beginning a stream ahead of the first, cut short", oggCutFirstPage(ogg)},
+		{"a page beginning a stream ahead of the first, cut short, an ID3v1 tag", slices.Concat(oggCutFirstPage(ogg), v1)},
+		{"a page beginning a stream ahead of the first, cut short, behind a stray tag", slices.Concat(stray, oggCutFirstPage(ogg))},
+		{"a page beginning a stream ahead of the first, a page continuing it inside it", oggCutFirstPageContinued(ogg)},
+		{"a page beginning a stream ahead of the first, a page continuing it inside it, an ID3v1 tag", slices.Concat(oggCutFirstPageContinued(ogg), v1)},
+		{"a page beginning a stream ahead of the first, a page continuing it inside it, behind a stray tag", slices.Concat(stray, oggCutFirstPageContinued(ogg))},
+		{"a page beginning a stream ahead of the first, a page continuing it inside it and ending inside the first page", oggCutFirstPageStraddled(ogg)},
+		{"a page beginning a stream ahead of the first, its checksum failing", slices.Concat(forgedVorbisPage(), ogg)},
+		{"a forged page among the header pages", insertAfterPage(t, ogg, 0, forgedVorbisPage())},
+		{"a page beginning an unknown stream ahead of the first", slices.Concat(kateBOSPage(), ogg)},
+		{"a page beginning an unknown stream ahead of the first, an ID3v1 tag", slices.Concat(kateBOSPage(), ogg, v1)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, c.data)
+			if caps := doc.Capabilities(); caps.ReadOnly || caps.StripOnlyReason() != nil || caps.TagsReadOnlyReason() != nil {
+				t.Fatalf("read-only %v (%v), strip-only %v, tags read-only %v; want writable", caps.ReadOnly, caps.ReadOnlyReason(), caps.StripOnlyReason(), caps.TagsReadOnlyReason())
+			}
+			e := doc.Edit()
+			edit(e)
+			plan, err := e.Prepare(wl.WithVerifyEssence())
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := applyToBytes(t, c.data, plan)
+			if got := mustParseBytes(t, out).Fields().Comment; !slices.Equal(got, []string{strings.Repeat("c", 4000)}) || !essenceOf(t, out).Equal(essenceOf(t, ogg)) {
+				t.Errorf("comments read back %d, want the edit and the essence kept", len(got))
+			}
+		})
+	}
+}
+
+// An Opus file whose bytes among the header pages are shaped as a page of the stream the read
+// passed over, which a header rebuild could complete: a change of its output gain, which rewrites
+// the first page alone and keeps its length, is written, as is a legacy strip that rebuilds no
+// header page; an edit of its tags, which rebuilds them, is refused, with a strip or without, the
+// bytes ahead of the first page dropped with a stray tag or not. The capabilities say so: the file is
+// not read-only, its tags are, its output gain is written, and lint marks fixable only a strip; the
+// reason names a strip as a way through only where it is one. With an OpusHead of 16 bytes, which
+// holds no output gain, the gain change is refused and the capabilities say it is: the reason names
+// only a strip, and with nothing to strip the file is read-only.
+func TestOggOutputGainBesideBytesShapedAsAPage(t *testing.T) {
+	const reason = "that the read passed over"
+	opus := readFixture(t, sampleOpus)
+	gap := oggCutPageAfterFirst(t, opus)
+	// Bytes ahead of the first page shaped as a page beginning an Opus stream, which a whole page
+	// continuing it begins inside.
+	head := slices.Concat([]byte("OggS\x00\x02"), make([]byte, 8), testfile.LE32(7), make([]byte, 8), []byte{255},
+		bytes.Repeat([]byte{255}, 255), []byte("OpusHead"), testfile.OggPage(0, 0, 7, 1, []byte("x")))
+	// The stream with an OpusHead cut to its first 16 bytes, ahead of the output gain.
+	page0 := oggPageLen(t, opus)
+	body := opus[27+int(opus[26]) : page0]
+	short := oggCutPageAfterFirst(t, slices.Concat(testfile.OggPage(opus[5], 0, binary.LittleEndian.Uint32(opus[14:18]), 0, body[:16]), opus[page0:]))
+	v1 := testfile.ID3v1("T", "A", "", "", "", 255)
+	stray := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title"))
+	tagsRefused := func(t *testing.T, doc *wl.Document, opts ...wl.WriteOption) {
+		t.Helper()
+		if _, err := doc.Edit().Set(tag.Comment, "c").Prepare(opts...); !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), reason) {
+			t.Errorf("tag edit (%d options): err = %v, want the refusal", len(opts), err)
+		}
+	}
+	gainWritten := func(t *testing.T, src []byte, doc *wl.Document, opts ...wl.WriteOption) []byte {
+		t.Helper()
+		plan, err := doc.Edit().SetOutputGain(-896).Prepare(append(opts, wl.WithVerifyEssence())...)
+		if err != nil {
+			t.Fatalf("gain change (%d options): %v", len(opts), err)
+		}
+		out := applyToBytes(t, src, plan)
+		if re := mustParseBytes(t, out); re.Properties().First().OutputGain != -896 || !essenceOf(t, out).Equal(essenceOf(t, opus)) {
+			t.Errorf("the gain change read back gain %d; want -896 and the essence kept", re.Properties().First().OutputGain)
+		}
+		return out
+	}
+	for _, c := range []struct {
+		name string
+		data []byte
+	}{
+		{"among the header pages", gap},
+		{"among the header pages, an ID3v1 tag", slices.Concat(gap, v1)},
+		{"among the header pages, behind a stray tag", slices.Concat(stray, gap)},
+		{"ahead of the first page and among the header pages, behind a stray tag", slices.Concat(stray, head, gap)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, c.data)
+			caps := doc.Capabilities()
+			if why := caps.TagsReadOnlyReason(); caps.ReadOnly || caps.StripOnlyReason() != nil || why == nil || !strings.Contains(why.Error(), reason) ||
+				!strings.Contains(why.Error(), "an output-gain change") || strings.Contains(why.Error(), "unless") || caps.OutputGain != wl.AccessFull {
+				t.Errorf("read-only %v (%v), strip-only %v, tags read-only %v, output gain %v; want only the tags read-only, a gain change named written",
+					caps.ReadOnly, caps.ReadOnlyReason(), caps.StripOnlyReason(), why, caps.OutputGain)
+			}
+			tagsRefused(t, doc)
+			tagsRefused(t, doc, wl.WithLegacyPolicy(wl.LegacyStrip))
+			out := gainWritten(t, c.data, doc)
+			if behind := bytes.Index(c.data, opus[:page0]) + page0; len(out) != len(c.data) || !bytes.Equal(out[behind:], c.data[behind:]) {
+				t.Error("the gain change wrote more than the stream's first page")
+			}
+			for _, f := range doc.Lint() {
+				if f.Fixable && f.Code != "trailing-id3v1" && f.Code != "stray-leading-id3" {
+					t.Errorf("finding %s is fixable", f.Code)
+				}
+			}
+		})
+	}
+
+	t.Run("among the header pages, an ID3v1 tag, stripped", func(t *testing.T) {
+		src := slices.Concat(gap, v1)
+		doc := mustParseBytes(t, src)
+		if out := gainWritten(t, src, doc, wl.WithLegacyPolicy(wl.LegacyStrip)); len(out) != len(gap) {
+			t.Errorf("the gain change with a strip wrote %d bytes, want %d", len(out), len(gap))
+		}
+	})
+
+	t.Run("an OpusHead of 16 bytes, among the header pages", func(t *testing.T) {
+		doc := mustParseBytes(t, short)
+		caps := doc.Capabilities()
+		if why := caps.ReadOnlyReason(); !caps.ReadOnly || why == nil || !strings.Contains(why.Error(), reason) || caps.OutputGain != wl.AccessNone {
+			t.Errorf("read-only %v (%v), output gain %v; want read-only, no output gain", caps.ReadOnly, why, caps.OutputGain)
+		}
+		if _, err := doc.Edit().SetOutputGain(-896).Prepare(); err == nil {
+			t.Error("the gain change was planned")
+		}
+		tagsRefused(t, doc)
+	})
+
+	t.Run("an OpusHead of 16 bytes, among the header pages, an ID3v1 tag", func(t *testing.T) {
+		src := slices.Concat(short, v1)
+		doc := mustParseBytes(t, src)
+		caps := doc.Capabilities()
+		if why := caps.TagsReadOnlyReason(); caps.ReadOnly || why == nil || !strings.Contains(why.Error(), "a legacy strip") ||
+			strings.Contains(why.Error(), "output-gain") || caps.OutputGain != wl.AccessNone {
+			t.Errorf("read-only %v (%v), tags read-only %v, output gain %v; want the tags read-only for a strip alone, no output gain",
+				caps.ReadOnly, caps.ReadOnlyReason(), why, caps.OutputGain)
+		}
+		if _, err := doc.Edit().SetOutputGain(-896).Prepare(); !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), "holds no output gain") {
+			t.Errorf("gain change: err = %v, want the OpusHead's reason", err)
+		}
+		tagsRefused(t, doc)
+		plan, err := doc.Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip), wl.WithVerifyEssence())
+		if err != nil {
+			t.Fatalf("strip: %v", err)
+		}
+		if out := applyToBytes(t, src, plan); !bytes.Equal(out, short) {
+			t.Errorf("the strip wrote %d bytes, want the %d ahead of the tag", len(out), len(short))
+		}
+	})
+
+	// An output-gain change rebases the R128 gain tags, a change of the tags: with bytes the read
+	// passed over among the header pages, it is refused but where it leaves them alone, and the
+	// refusal and the capabilities both name the option that does.
+	t.Run("R128 gain tags, among the header pages", func(t *testing.T) {
+		plan, err := mustParseBytes(t, opus).Edit().Set(tag.Key("R128_TRACK_GAIN"), "-512").Prepare()
+		if err != nil {
+			t.Fatal(err)
+		}
+		src := oggCutPageAfterFirst(t, applyToBytes(t, opus, plan))
+		doc := mustParseBytes(t, src)
+		if why := doc.Capabilities().TagsReadOnlyReason(); why == nil || !strings.Contains(why.Error(), "--keep-r128") {
+			t.Errorf("tags read-only %v; want the reason to name --keep-r128", why)
+		}
+		if _, err := doc.Edit().SetOutputGain(-896).Prepare(); !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), "--keep-r128") {
+			t.Errorf("gain change: err = %v, want the refusal naming --keep-r128", err)
+		}
+		gainWritten(t, src, doc, wl.WithKeepR128Gains())
+	})
+}
+
+// Bytes ahead of a stream's first page shaped as a page beginning a stream, its checksum failing,
+// whose lacing values state a body that a whole page continuing its stream begins inside: no page
+// of a stream's own lies inside the one it continues, so those values overstate it, and the read
+// passes over it to the stream behind, however long the body they state. Every write keeps it and
+// reads back so: an edit of the tags, which rebuilds the header pages and grows the file past the end
+// of that body, and a change of the output gain, behind a stray tag or none; the file and its tags
+// are writable. So is a Vorbis file whose page continuing such a page ends inside its first page.
+func TestOggPageOverstatedPastWhereItIsContinuedIsPassedOver(t *testing.T) {
+	opus, ogg := readFixture(t, sampleOpus), readFixture(t, sampleOgg)
+	stray := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title"))
+	big := strings.Repeat("c", 70000) // grows the file past the body the longest page states
+	type shape struct {
+		name         string
+		ahead, clean []byte
+		gain         bool
+	}
+	var shapes []shape
+	for _, n := range []int{20, 40, 80, 100, 200, 255} {
+		head := slices.Concat([]byte("OggS\x00\x02"), make([]byte, 8), testfile.LE32(7), make([]byte, 8), []byte{byte(n)},
+			bytes.Repeat([]byte{255}, n), []byte("OpusHead"), testfile.OggPage(0, 0, 7, 1, []byte("x")))
+		shapes = append(shapes, shape{fmt.Sprintf("Opus, %d lacing values", n), head, opus, true})
+	}
+	straddled := oggCutFirstPageStraddled(ogg)
+	shapes = append(shapes,
+		shape{"Vorbis, 40 lacing values", oggCutFirstPageContinued(nil), ogg, false},
+		shape{"Vorbis, 40 lacing values, the page continuing it ending inside the first page", straddled[:len(straddled)-len(ogg)], ogg, false})
+	for _, s := range shapes {
+		want := mustParseBytes(t, s.clean)
+		for name, src := range map[string][]byte{"": slices.Concat(s.ahead, s.clean), ", behind a stray tag": slices.Concat(stray, s.ahead, s.clean)} {
+			t.Run(s.name+name, func(t *testing.T) {
+				doc := mustParseBytes(t, src)
+				if doc.Format() != want.Format() || doc.Properties().First() != want.Properties().First() || !essenceOf(t, src).Equal(essenceOf(t, s.clean)) {
+					t.Fatalf("read %s %+v, want the stream behind the page", doc.Format(), doc.Properties().First())
+				}
+				if caps := doc.Capabilities(); caps.ReadOnly || caps.StripOnlyReason() != nil || caps.TagsReadOnlyReason() != nil {
+					t.Fatalf("read-only %v (%v), strip-only %v, tags read-only %v; want writable", caps.ReadOnly, caps.ReadOnlyReason(), caps.StripOnlyReason(), caps.TagsReadOnlyReason())
+				}
+				plan, err := doc.Edit().Set(tag.Comment, big).Prepare(wl.WithVerifyEssence())
+				if err != nil {
+					t.Fatalf("tag edit: %v", err)
+				}
+				out := applyToBytes(t, src, plan)
+				if re := mustParseBytes(t, out); !bytes.Contains(out, s.ahead) || !slices.Equal(re.Fields().Comment, []string{big}) || !essenceOf(t, out).Equal(essenceOf(t, s.clean)) {
+					t.Errorf("the tag edit read back %d comments; want the page kept, the edit and the essence", len(re.Fields().Comment))
+				}
+				if !s.gain {
+					return
+				}
+				if plan, err = doc.Edit().SetOutputGain(-896).Prepare(wl.WithVerifyEssence()); err != nil {
+					t.Fatalf("gain change: %v", err)
+				}
+				out = applyToBytes(t, src, plan)
+				if re := mustParseBytes(t, out); re.Properties().First().OutputGain != -896 || !essenceOf(t, out).Equal(essenceOf(t, s.clean)) {
+					t.Errorf("the gain change read back gain %d; want -896 and the essence kept", re.Properties().First().OutputGain)
+				}
+			})
+		}
+	}
+}
+
+// forgedVorbisPage is a page beginning another Vorbis stream whose checksum does not hold.
+func forgedVorbisPage() []byte {
+	forged := testfile.OggPage(2, 0, 99, 0, []byte("\x01vorbis forged"))
+	forged[22] ^= 0xFF
+	return forged
+}
+
+// kateBOSPage is a whole page, its checksum holding, beginning a Kate stream, which the read does not
+// know: ahead of the first page, it is never taken for one.
+func kateBOSPage() []byte {
+	return testfile.OggPage(2, 0, 0x63, 0, slices.Concat([]byte("\x80kate"), make([]byte, 59)))
+}
+
+// A whole page beginning a stream the read knows, its checksum failing, ahead of an Ogg stream's
+// first page (one beginning another stream, or a broken copy of the stream's own) is bytes ahead of
+// the stream: the file reads as the stream behind it, its properties and digest, the page reported
+// as leading bytes. An edit keeps the page and reads back, and a strip takes only the legacy tags.
+// The stream's own first page with its checksum failing, which the page behind it continues, still
+// reads as that page, in a chained file too.
+func TestOggFirstPageWhoseChecksumFails(t *testing.T) {
+	broken := func(page []byte) []byte {
+		page = slices.Clone(page)
+		page[22] ^= 0xFF
+		return page
+	}
+	v1 := testfile.ID3v1("T", "A", "", "", "", 255)
+	for _, c := range []struct{ name, fixture, id string }{
+		{"Vorbis", sampleOgg, "\x01vorbis"},
+		{"Opus", sampleOpus, "OpusHead"},
+		{"FLAC", sampleOggFLAC, "\x7fFLAC"},
+	} {
+		clean := readFixture(t, c.fixture)
+		want := mustParseBytes(t, clean)
+		first := clean[:oggPageLen(t, clean)]
+		for _, s := range []struct {
+			name string
+			bad  []byte
+		}{
+			{"a page beginning another stream", broken(testfile.OggPage(2, 0, 99, 0, []byte(c.id+" forged")))},
+			{"a copy of the stream's first page", broken(first)},
+		} {
+			t.Run(c.name+", "+s.name, func(t *testing.T) {
+				src := slices.Concat(s.bad, clean)
+				doc := mustParseBytes(t, src)
+				if doc.Format() != want.Format() || doc.Properties().First() != want.Properties().First() {
+					t.Errorf("read %s %+v, want %s %+v", doc.Format(), doc.Properties().First(), want.Format(), want.Properties().First())
+				}
+				if !essenceOf(t, src).Equal(essenceOf(t, clean)) {
+					t.Error("the digest differs from the stream's")
+				}
+				lead := fmt.Sprintf("%d byte(s) precede the Ogg stream", len(s.bad))
+				if !slices.ContainsFunc(doc.Warnings(), func(w wl.Warning) bool {
+					return w.Code == wl.WarnLeadingBytes && strings.Contains(w.Message, lead)
+				}) {
+					t.Errorf("warnings %v, want %q", doc.Warnings(), lead)
+				}
+				if caps := doc.Capabilities(); caps.ReadOnly || caps.StripOnlyReason() != nil {
+					t.Fatalf("read-only %v (%v), strip-only %v; want writable", caps.ReadOnly, caps.ReadOnlyReason(), caps.StripOnlyReason())
+				}
+				e := doc.Edit()
+				e.Set(tag.Comment, strings.Repeat("c", 4000))
+				plan, err := e.Prepare(wl.WithVerifyEssence())
+				if err != nil {
+					t.Fatal(err)
+				}
+				out := applyToBytes(t, src, plan)
+				if got := mustParseBytes(t, out).Fields().Comment; !bytes.HasPrefix(out, s.bad) || len(got) != 1 || !essenceOf(t, out).Equal(essenceOf(t, clean)) {
+					t.Errorf("the edit read back %d comments, the page kept %v; want the edit, the page and the digest kept", len(got), bytes.HasPrefix(out, s.bad))
+				}
+				tagged := slices.Concat(src, v1)
+				if plan, err = mustParseBytes(t, tagged).Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip)); err != nil {
+					t.Fatalf("strip: %v", err)
+				}
+				if out := applyToBytes(t, tagged, plan); !bytes.Equal(out, src) {
+					t.Errorf("the strip wrote %d bytes, want the %d ahead of the ID3v1 tag", len(out), len(src))
+				}
+			})
+		}
+		t.Run(c.name+", the stream's own first page", func(t *testing.T) {
+			src := slices.Concat(broken(first), clean[len(first):])
+			doc := mustParseBytes(t, src)
+			if doc.Properties().First() != want.Properties().First() || hasWarning(doc, wl.WarnLeadingBytes) {
+				t.Errorf("read %+v, leading bytes %v; want the stream from its first page", doc.Properties().First(), hasWarning(doc, wl.WarnLeadingBytes))
+			}
+		})
+		// The page behind it continues its stream, so it is the first link's, though the second
+		// link's first page follows within reach.
+		t.Run(c.name+", the stream's own first page, chained", func(t *testing.T) {
+			src := slices.Concat(broken(first), clean[len(first):], clean)
+			doc := mustParseBytes(t, src)
+			if doc.Properties().First() != want.Properties().First() || hasWarning(doc, wl.WarnLeadingBytes) || !hasWarning(doc, wl.WarnChainedStream) {
+				t.Errorf("read %+v, warnings %v; want the first link, chained", doc.Properties().First(), doc.Warnings())
+			}
+			if caps := doc.Capabilities(); !caps.ReadOnly {
+				t.Error("writable, want read-only for the chained streams")
+			}
+			if _, err := doc.Edit().Set(tag.Comment, "c").Prepare(); !errors.Is(err, waxerr.ErrChainedStream) {
+				t.Errorf("edit: err = %v, want the chained streams refused", err)
+			}
+		})
+	}
+}
+
+// ffmpeg reads past a page beginning a stream, its checksum failing, ahead of an Ogg stream's first
+// page, as the read does: it decodes such a file, and an edit of it, as the stream behind the page.
+func TestOggDifferentialFirstPageWhoseChecksumFails(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	decode := func(t *testing.T, data []byte) []byte {
+		t.Helper()
+		pcm, err := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "fatal", "-i", writeTempFile(t, "in.ogg", data), "-f", "s16le", "-").Output()
+		if err != nil {
+			t.Fatalf("ffmpeg decode: %v", err)
+		}
+		return pcm
+	}
+	for _, c := range []struct{ fixture, id string }{{sampleOgg, "\x01vorbis"}, {sampleOpus, "OpusHead"}, {sampleOggFLAC, "\x7fFLAC"}} {
+		clean := readFixture(t, c.fixture)
+		bad := testfile.OggPage(2, 0, 99, 0, []byte(c.id+" forged"))
+		bad[22] ^= 0xFF
+		src := slices.Concat(bad, clean)
+		plan, err := mustParseBytes(t, src).Edit().Set(tag.Comment, "c").Prepare()
+		if err != nil {
+			t.Fatalf("%s: %v", c.fixture, err)
+		}
+		want := decode(t, clean)
+		if len(want) == 0 || !bytes.Equal(decode(t, src), want) || !bytes.Equal(decode(t, applyToBytes(t, src, plan)), want) {
+			t.Errorf("%s: ffmpeg decodes the file or its edit otherwise than the stream", c.fixture)
+		}
 	}
 }

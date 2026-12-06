@@ -22,10 +22,10 @@ type doc struct {
 	frontEnd int64
 
 	// firstFrameOff is the first ADTS frame: where the tags end, or past a gap, which a rewrite keeps
-	// after the new tag, out of the essence. moved is why a rewrite would leave it unfound
-	// ([id3.MovedOnRewrite]).
+	// after the new tag, out of the essence, or in a frame of it where inFrame says that behind the
+	// tag the gap would leave the stream unfound ([id3.MovedOnRewrite]).
 	firstFrameOff int64
-	moved         string
+	inFrame       bool
 	header        adtsHeader // first frame header (essence config)
 	track         core.AudioTrack
 
@@ -48,6 +48,9 @@ func (d *doc) Clone() core.NativeDoc {
 
 // PaddingBytes is free padding inside the front ID3v2 region (0 if no front tag).
 func (d *doc) PaddingBytes() int64 { return id3.FrontTagPadding(d.id3) }
+
+// RefuseStrip is why a legacy strip is refused ([tail.Layout.StripRefusal]).
+func (d *doc) RefuseStrip() error { return d.layout.StripRefusal() }
 
 // Describe summarizes native structure for dump/native views.
 func (d *doc) Describe() []core.NativeEntry {

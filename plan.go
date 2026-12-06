@@ -143,7 +143,8 @@ type SaveResult struct {
 // Execute runs the plan against [SaveBack], [SaveAsFile], or [WriteTo]. The returned Document is a
 // parse of the written bytes: output that would not read back as the same format with audio is
 // refused with [waxerr.ErrInvalidData] (a failed read with its own cause) before it is committed or
-// streamed.
+// streamed, as is output whose audio lies elsewhere than the plan placed it, unless the Document
+// was parsed under limits below the defaults.
 //
 // Failed write: err != nil AND Committed false.
 //   - err nil, Committed true: bytes written.

@@ -301,11 +301,81 @@ func TestVerifyRejectsMissingItems(t *testing.T) {
 	}
 }
 
+// TestReadBackChecksWhereTheAudioLies: every write's read-back refuses a plan whose result places
+// the audio elsewhere than a fresh parse of the output finds it, with or without WithVerifyEssence,
+// and passes ranges that cover the same bytes split differently. A Document parsed under a limit
+// below the default is read back under the default, which can place its audio elsewhere, so only
+// WithVerifyEssence compares its write.
+func TestReadBackChecksWhereTheAudioLies(t *testing.T) {
+	ctx := context.Background()
+	flac := testdataBytes(t, "sample.flac")
+	t.Run("misplaced", func(t *testing.T) {
+		assertRefusedEverywhere(t, "not where the plan placed it", func(doc *Document, opts ...WriteOption) *Plan {
+			result := doc.media.Clone()
+			result.AudioStart++
+			return literalPlan(doc, flac, result, opts...)
+		})
+	})
+
+	split := func(m *core.Media, empty bool) {
+		r := m.EssenceRanges()[0]
+		mid := (r[0] + r[1]) / 2
+		m.AudioRanges = [][2]int64{{r[0], mid}, {mid, r[1]}}
+		if empty {
+			m.AudioRanges = [][2]int64{{r[0], r[0]}, {r[0], mid}, {mid, mid}, {mid, r[1]}}
+		}
+	}
+	for _, c := range []struct {
+		name            string
+		limits          Limits // zero is the default
+		move            func(m *core.Media)
+		verifiedRefuses bool // refused under WithVerifyEssence; every case is written without it
+	}{
+		{"ranges split", Limits{}, func(m *core.Media) { split(m, false) }, false},
+		{"ranges split around empty ones", Limits{}, func(m *core.Media) { split(m, true) }, false},
+		{"start moved, read back under a raised limit", Limits{MaxElements: bits.DefaultLimits.MaxElements - 1}, func(m *core.Media) { m.AudioStart++ }, true},
+	} {
+		for _, verify := range []bool{false, true} {
+			for _, dest := range []string{"SaveAsFile", "WriteTo"} {
+				name := c.name + " " + dest
+				var opts []WriteOption
+				if verify {
+					name += " verified"
+					opts = append(opts, WithVerifyEssence())
+				}
+				t.Run(name, func(t *testing.T) {
+					path, _ := tempFixture(t, "sample.flac")
+					doc, err := ParseFile(ctx, path, WithLimits(c.limits))
+					if err != nil {
+						t.Fatal(err)
+					}
+					plan, err := doc.Edit().Set(tag.Title, "Placed").Prepare(opts...)
+					if err != nil {
+						t.Fatal(err)
+					}
+					result := plan.plan.Result.Clone()
+					c.move(result)
+					plan.plan.Result = result
+					dst := map[string]Destination{"SaveAsFile": SaveAsFile(filepath.Join(t.TempDir(), "out.flac")), "WriteTo": WriteTo(&bytes.Buffer{}, nil)}[dest]
+					_, res, err := plan.Execute(ctx, dst)
+					if verify && c.verifiedRefuses {
+						if !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), "not where the plan placed it") || res.Committed {
+							t.Fatalf("Execute = (committed %v, err %v), want the placement refusal before any commit", res.Committed, err)
+						}
+						return
+					}
+					if err != nil || !res.Committed {
+						t.Fatalf("Execute = (committed %v, err %v), want it written", res.Committed, err)
+					}
+				})
+			}
+		}
+	}
+}
+
 // TestVerifyComparesReparsedEssence: WithVerifyEssence hashes the output once, over the essence a
 // fresh parse finds, and compares it with the source's digest, so audio one byte longer than the
-// source's is refused. A plan whose own essence ranges cover other bytes than that parse finds is
-// refused; the same bytes split differently pass. WriteTo verifies too, hashing the source's essence
-// first.
+// source's is refused. WriteTo verifies too, hashing the source's essence first.
 func TestVerifyComparesReparsedEssence(t *testing.T) {
 	ctx := context.Background()
 	var passes int
@@ -343,42 +413,6 @@ func TestVerifyComparesReparsedEssence(t *testing.T) {
 				t.Errorf("essence hash passes = %d, want %d", passes, wantPasses)
 			}
 		})
-	}
-
-	split := func(m *core.Media, empty bool) {
-		r := m.EssenceRanges()[0]
-		mid := (r[0] + r[1]) / 2
-		m.AudioRanges = [][2]int64{{r[0], mid}, {mid, r[1]}}
-		if empty {
-			m.AudioRanges = [][2]int64{{r[0], r[0]}, {r[0], mid}, {mid, mid}, {mid, r[1]}}
-		}
-	}
-	for name, c := range map[string]struct {
-		move    func(m *core.Media)
-		refused bool
-	}{
-		"ranges split":                   {func(m *core.Media) { split(m, false) }, false},
-		"ranges split around empty ones": {func(m *core.Media) { split(m, true) }, false},
-		"start moved":                    {func(m *core.Media) { m.AudioStart++ }, true},
-	} {
-		for dest := range destinations(t) {
-			t.Run(name+" "+dest, func(t *testing.T) {
-				plan := verifiedTitlePlan(t)
-				result := plan.plan.Result.Clone()
-				c.move(result)
-				plan.plan.Result = result
-				_, res, err := plan.Execute(ctx, destinations(t)[dest])
-				if !c.refused {
-					if err != nil || !res.Committed {
-						t.Fatalf("Execute = (committed %v, err %v), want it written: the ranges cover the read-back's bytes", res.Committed, err)
-					}
-					return
-				}
-				if !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), "not where the plan placed it") || res.Committed {
-					t.Fatalf("Execute = (committed %v, err %v), want the placement refusal before any commit", res.Committed, err)
-				}
-			})
-		}
 	}
 
 	// copyPlan copies the whole source, with one byte inserted mid-audio when insert is set and the

@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -515,6 +517,150 @@ func TestWavPackDifferentialFFmpegDecodes(t *testing.T) {
 	}
 	if got := mustParseFile(t, path).Fields().Title; got != "Valid WavPack" {
 		t.Errorf("title after edit = %q", got)
+	}
+}
+
+// A WavPack block whose marker is damaged, or its whole header mid-stream, is read as part of the
+// stream, so sample.wv reads its 66150 samples and every block with its first or its second block's
+// marker damaged, or the second's 32 header bytes, its first block stating the total or none, which
+// the index then gives: the length is what the file holds, not what a decoder plays. With its last
+// block's header damaged nothing in sequence follows, and the stream ends ahead of it. ffmpeg 8.0.1
+// does not open the file whose first block is damaged (here behind a stray tag, without which no
+// reader takes the file for WavPack), and of the others plays the blocks ahead of the damaged one,
+// then stops ("Invalid block header"). wvunpack 5.6.0 (`wvunpack -y -r f.wv -o f.raw`, the files
+// without the tag) skips the damaged first block and plays 44100 samples (176400 bytes); of the
+// second damaged, its marker or its header, it writes 66150 (264600 bytes), with "missing data or
+// crc errors detected in 1 block(s)!", and "file has 66150 extra samples!" where no total is
+// stated; of the last's header 44100, with "file is missing 22050 samples!".
+func TestWavPackDifferentialDamagedBlock(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	for i, c := range []struct {
+		name    string
+		block   int    // the block damaged
+		with    []byte // what its first bytes are overwritten with
+		noTotal bool   // the first block states no total
+		ends    bool   // the stream ends ahead of the damaged block
+		played  int    // samples ffmpeg plays before it stops at the damaged block, -1 where it does not open the file
+	}{
+		{"the first block's marker", 0, []byte("xxxx"), false, false, -1},
+		{"the second block's marker", 1, []byte("xxxx"), false, false, 22050},
+		{"the second block's header", 1, make([]byte, 32), false, false, 22050},
+		{"the second block's header, no total stated", 1, make([]byte, 32), true, false, 22050},
+		{"the last block's header", 2, make([]byte, 32), false, true, 44100},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			wv := readFixture(t, sampleWV)
+			blocks := apeTagStart(wv)
+			at := unitStarts("WavPack", wv)[c.block]
+			copy(wv[at:], c.with)
+			if c.noTotal {
+				copy(wv[11:16], make([]byte, 5))
+			}
+			if c.block == 0 {
+				tg := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title"))
+				wv, at = slices.Concat(tg, wv), at+len(tg)
+			}
+			path := filepath.Join(dir, fmt.Sprintf("damaged%d.wv", i))
+			if err := os.WriteFile(path, wv, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			doc := mustParseFile(t, path)
+			if got := doc.Properties().First().TotalSamples; got != 66150 {
+				t.Errorf("TotalSamples %d, want 66150", got)
+			}
+			essence := blocks
+			if c.ends {
+				essence = at
+			}
+			entries := doc.Native().Describe()
+			if i := slices.IndexFunc(entries, func(e wl.NativeEntry) bool { return e.Kind == "WavPack blocks" }); i < 0 || entries[i].Size != essence {
+				t.Errorf("native view %+v, want the WavPack blocks %d bytes", entries, essence)
+			}
+			named := slices.ContainsFunc(doc.Warnings(), func(w wl.Warning) bool {
+				return w.Code == wl.WarnTrailingBytes && strings.Contains(w.Message, fmt.Sprintf("offset %d", at)) && strings.Contains(w.Message, "22050 samples")
+			})
+			if named == c.ends {
+				t.Errorf("warnings %v; want one naming the damaged block at offset %d and its samples: %v", doc.Warnings(), at, !c.ends)
+			}
+			var stderr bytes.Buffer
+			cmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-i", path,
+				"-map", "0:a:0", "-f", "s16le", "-c:a", "pcm_s16le", "-")
+			cmd.Stderr = &stderr
+			pcm, err := cmd.Output()
+			switch {
+			case c.played < 0 && (err == nil || len(pcm) > 0 || !strings.Contains(stderr.String(), "Error opening input")):
+				t.Errorf("ffmpeg decoded %d bytes (%v: %s), want it not to open the file", len(pcm), err, stderr.String())
+			case c.played >= 0 && (len(pcm) != c.played*4 || !strings.Contains(stderr.String(), "Invalid block header")):
+				t.Errorf("ffmpeg decoded %d samples (%v: %s), want %d and a stop at the damaged block", len(pcm)/4, err, stderr.String(), c.played)
+			}
+		})
+	}
+}
+
+// Bytes between two WavPack blocks too few to hold one are no damaged block: sample.wv with 5 bytes
+// where its second block was, or 5 bytes between its first and second, reads its blocks and those
+// bytes into the essence and warns of bytes between blocks, naming no damaged block.
+func TestWavPackBytesBetweenBlocksAreNoDamagedBlock(t *testing.T) {
+	wv := readFixture(t, sampleWV)
+	units := unitStarts("WavPack", wv)
+	junk := bytes.Repeat([]byte("j"), 5)
+	for _, c := range []struct {
+		name    string
+		data    []byte
+		samples string // what the warning says of the samples the index passes over, "" for none
+	}{
+		{"where a block was dropped", slices.Concat(wv[:units[1]], junk, wv[units[2]:]), "22050 samples"},
+		{"between blocks in sequence", slices.Concat(wv[:units[1]], junk, wv[units[1]:]), ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, c.data)
+			if got := doc.Properties().First().TotalSamples; got != 66150 {
+				t.Errorf("TotalSamples %d, want 66150", got)
+			}
+			entries := doc.Native().Describe()
+			if i := slices.IndexFunc(entries, func(e wl.NativeEntry) bool { return e.Kind == "WavPack blocks" }); i < 0 ||
+				entries[i].Size != apeTagStart(c.data) || strings.Contains(entries[i].Note, "damaged") {
+				t.Errorf("native view %+v, want every block and the bytes between, no damaged block", entries)
+			}
+			if slices.ContainsFunc(doc.Warnings(), func(w wl.Warning) bool { return strings.Contains(w.Message, "damaged") }) {
+				t.Errorf("warnings %v, want none naming a damaged block", doc.Warnings())
+			}
+			if !slices.ContainsFunc(doc.Warnings(), func(w wl.Warning) bool {
+				return w.Code == wl.WarnTrailingBytes && strings.Contains(w.Message, "5 byte(s) between the WavPack blocks") &&
+					strings.Contains(w.Message, "samples") == (c.samples != "") && strings.Contains(w.Message, c.samples)
+			}) {
+				t.Errorf("warnings %v, want one naming the 5 bytes between the blocks and %q", doc.Warnings(), c.samples)
+			}
+		})
+	}
+}
+
+// A stream whose every block states its total, as the reference encoder writes it, is settled from
+// the blocks ahead of the tags, and a block whose marker is damaged far ahead of them is still named:
+// the warning gives its offset and samples, and the native view notes it.
+func TestWavPackDamagedBlockAheadOfTheTailIsNamed(t *testing.T) {
+	const n = 300
+	var wv []byte
+	for i := range n {
+		flags := uint32(1 | wvRate44k | wvInitial | wvFinal)
+		wv = append(wv, wvGroupBlock(flags, n*4410, uint32(i)*4410, 4410, bytes.Repeat([]byte{0x55}, 1000))...)
+	}
+	at := 5 * 1032
+	copy(wv[at:], "xxxx")
+	doc := mustParseBytes(t, wv)
+	if got := doc.Properties().First().TotalSamples; got != n*4410 {
+		t.Errorf("TotalSamples %d, want %d", got, n*4410)
+	}
+	if !slices.ContainsFunc(doc.Warnings(), func(w wl.Warning) bool {
+		return w.Code == wl.WarnTrailingBytes && strings.Contains(w.Message, fmt.Sprintf("offset %d", at)) && strings.Contains(w.Message, "4410 samples")
+	}) {
+		t.Errorf("warnings %v, want one naming the damaged block at offset %d", doc.Warnings(), at)
+	}
+	entries := doc.Native().Describe()
+	if i := slices.IndexFunc(entries, func(e wl.NativeEntry) bool { return e.Kind == "WavPack blocks" }); i < 0 ||
+		entries[i].Size != len(wv) || !strings.Contains(entries[i].Note, "1 block(s) whose marker or size is damaged") {
+		t.Errorf("native view %+v, want the WavPack blocks, every block, noting the damaged one", entries)
 	}
 }
 

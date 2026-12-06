@@ -11,8 +11,9 @@ import (
 	"github.com/colespringer/waxlabel/internal/vorbis"
 )
 
-// Plan builds the rewrite from source to edited media. Unchanged blocks and
-// audio stay verbatim, then the tail, its legacy tags unless stripped. NoOp is
+// Plan builds the rewrite from source to edited media: what precedes "fLaC" as
+// [id3.Stray.Head] writes it unless a legacy strip drops it, then unchanged blocks
+// and audio verbatim, then the tail, its legacy tags unless stripped. NoOp is
 // true when nothing changed.
 func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions) (*core.WritePlan, error) {
 	if err := ctx.Err(); err != nil {
@@ -23,7 +24,7 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 		return nil, fmt.Errorf("flac: edited media has no FLAC native document")
 	}
 
-	legacyPresent := len(d.leadingID3) > 0 || d.layout.HasTags()
+	legacyPresent := len(d.stray.Raw) > 0 || d.layout.HasTags()
 
 	changed := diffKeys(base.Tags, edited.Tags)
 	vorbisChanged := len(changed) > 0
@@ -46,6 +47,17 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 	// still runs the serializer.
 	if !commentsChanged && !picturesChanged && !legacyChange && !vendorChanged && !opts.PaddingExplicit {
 		return core.NoOpPlan(report, edited.Identity.Size, base), nil
+	}
+	readOnly, stripOnly := d.stray.Refusals(d.layout.StripRefusal())
+	if readOnly != nil {
+		return nil, readOnly
+	}
+	if stripLegacy {
+		if err := d.layout.StripRefusal(); err != nil {
+			return nil, err
+		}
+	} else if stripOnly != nil {
+		return nil, stripOnly
 	}
 
 	newComments := d.comments
@@ -93,14 +105,14 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 	}
 
 	var segs []bits.Segment
-	newLeadingLen := d.flacStart
-	if stripLegacy && len(d.leadingID3) > 0 {
-		report.Operations = append(report.Operations, core.LeadingStripOp(int64(len(d.leadingID3)), d.flacStart))
-		newLeadingLen = 0
-	} else if len(d.leadingID3) > 0 {
-		segs = append(segs, bits.Copy(0, d.flacStart))
+	if stripLegacy && len(d.stray.Raw) > 0 {
+		report.Operations = append(report.Operations, core.LeadingStripOp(int64(len(d.stray.Raw)), d.flacStart))
+	} else if len(d.stray.Raw) > 0 {
+		segs = d.stray.Head(d.flacStart)
 		report.Operations = append(report.Operations, "leading ID3v2 preservation")
+		report.Operations = append(report.Operations, d.stray.Operations()...)
 	}
+	newLeadingLen := bits.OutputLen(segs)
 	segs = append(segs, bits.Lit(slices.Clone(flacMagic)), bits.Lit(metaBytes))
 
 	audioOutStart := newLeadingLen + 4 + int64(len(metaBytes))

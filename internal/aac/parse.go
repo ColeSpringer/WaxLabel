@@ -36,7 +36,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		return nil, err
 	}
 	d.firstFrameOff = at
-	if d.moved, err = id3.MovedOnRewrite(src, front, Codec{}, "ADTS frame"); err != nil {
+	if d.inFrame, err = id3.MovedOnRewrite(src, front, Codec{}); err != nil {
 		return nil, err
 	}
 	warnings = append(warnings, ws...)
@@ -59,20 +59,24 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 
 	// The frames, walked up to the tags peeled from the end of the file, end the audio; a last frame
 	// those tags or the end of the file cut short stays audio, so the audio then ends where they begin.
-	// Asked again without the tags, the walk goes on from the last frame it counted, which a tag found
-	// inside it cuts there: the bytes before that frame are the same with or without them. Joins past
-	// ID3 tags count toward MaxElements over both walks.
+	// Asked again without the tags, the walk goes on from the last frame the walk over the file
+	// counted, which a tag found inside it cuts there: the bytes before that frame are the same with or
+	// without them. Each such asking starts from that walk, whatever another one read. Joins past ID3
+	// tags count toward MaxElements over both walks.
 	walk := adtsWalk{stop: d.firstFrameOff, last: -1}
+	var overFile adtsWalk                 // the walk over the file, where every later asking starts
 	claim, peeled := int64(-1), int64(-1) // what the first walk's frames claim, and where its tags begin
 	audioEnd := func(in core.ReaderAtSized, boundary int64) (int64, error) {
 		if !headed {
 			return -1, nil
 		}
 		if peeled >= 0 {
+			walk = overFile
 			walk.rewind() // its last frame may run into a tag the view leaves out
 		}
 		err := walk.walk(ctx, in, boundary, limit, opts.Limits.MaxElements, d.header)
 		if peeled < 0 {
+			overFile = walk
 			claim, peeled = walk.stop, boundary
 			if walk.cut {
 				claim = walk.over
@@ -83,7 +87,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		}
 		return walk.stop, err
 	}
-	if d.layout, err = tail.ScanLegacy(src, size, floor, limit, opts.Limits.MaxElements, audioEnd); err != nil {
+	if d.layout, err = tail.ScanLegacy(src, size, d.firstFrameOff, floor, limit, opts.Limits.MaxElements, audioEnd); err != nil {
 		return nil, err
 	}
 
@@ -218,6 +222,7 @@ func (w *adtsWalk) walk(ctx context.Context, src core.ReaderAtSized, end, limit 
 		return err
 	}
 	buf := make([]byte, bufSize)
+	limits := bits.Limits{MaxAllocBytes: limit, MaxElements: maxJoins}
 windows:
 	for w.stop+int64(adtsHeaderSize) <= end {
 		if e := ctx.Err(); e != nil {
@@ -239,14 +244,14 @@ windows:
 					return nil
 				}
 				in := &windowAt{b: window, off: off, src: src}
-				at, tags, err := joinedAt(in, off+int64(p), end, first, limit)
+				at, tags, err := joinedAt(in, off+int64(p), end, first, limits)
 				if in.missed {
 					if p > 0 {
 						break // refill at the bad header, so that the window holds what follows it
 					}
-					// Tags longer than a window: their headers are read from the file.
+					// Tags longer than a window: they are read from the file.
 					in.fill, in.missed = true, false
-					at, tags, err = joinedAt(in, off+int64(p), end, first, limit)
+					at, tags, err = joinedAt(in, off+int64(p), end, first, limits)
 				}
 				if err != nil {
 					return err
@@ -309,22 +314,56 @@ func (r *windowAt) ReadAt(p []byte, off int64) (int, error) {
 }
 
 // joinedAt is where first's stream goes on past the ID3 tags at off, as a stream joined there opens
-// with them ([id3.SkipTags]), and how many tags it passes: two frames of first's config right after
-// them, read by their headers. It is -1 when no tag sits at off or no such frames follow.
-func joinedAt(src core.ReaderAtSized, off, end int64, first adtsHeader, limit int64) (int64, int, error) {
-	at, tags, err := id3.SkipTags(src, off, end, limit)
-	if err != nil || at == off {
+// with them ([id3.PassJoint]), and how many tags it passes. It is -1 when no tag sits at off or the
+// stream does not go on past them.
+func joinedAt(src core.ReaderAtSized, off, end int64, first adtsHeader, limits bits.Limits) (int64, int, error) {
+	p, err := id3.PassJoint(src, off, end, limits, adtsJoint{src: src, first: first, end: end, limit: limits.MaxAllocBytes})
+	if err != nil || !p.On || p.Tags == 0 {
 		return -1, 0, err
 	}
-	h, ok, err := headerAt(src, at, end, limit)
-	if err != nil || !ok || !sameConfig(first, h) {
-		return -1, 0, err
+	return p.At, p.Tags, nil
+}
+
+// adtsJoint is first's stream short of end in src, past the ID3 tags between joined streams, as
+// [id3.PassJoint] asks of it: a frame of first's config opens where a second one follows it, and
+// none opens a stream of its own.
+type adtsJoint struct {
+	src        core.ReaderAtSized
+	first      adtsHeader
+	end, limit int64
+}
+
+func (s adtsJoint) Opens(at int64) (frame, header bool, err error) {
+	h, ok, err := headerAt(s.src, at, s.end, s.limit)
+	if err != nil || !ok || !sameConfig(s.first, h) {
+		return false, false, err
 	}
-	n, ok, err := headerAt(src, at+int64(h.frameLength), end, limit)
-	if err != nil || !ok || !sameConfig(first, n) {
-		return -1, 0, err
+	n, ok, err := headerAt(s.src, at+int64(h.frameLength), s.end, s.limit)
+	return ok && sameConfig(s.first, n), false, err
+}
+
+// Runs follows the frames of first's config from at by their headers, the bytes up to to read
+// adtsScanChunk of them at a time, and reports whether one ends at to.
+func (s adtsJoint) Runs(at, to int64) (bool, error) {
+	for at < to {
+		b, err := bits.ReadWithin(s.src, at, min(to-at, adtsScanChunk), s.limit)
+		if err != nil || b == nil {
+			return false, err
+		}
+		p := 0
+		for p+adtsHeaderSize <= len(b) {
+			h, ok := decodeADTS(b[p:])
+			if !ok || !sameConfig(s.first, h) {
+				return false, nil
+			}
+			p += h.frameLength
+		}
+		if p == 0 {
+			return false, nil
+		}
+		at += int64(p)
 	}
-	return at, tags, nil
+	return at == to, nil
 }
 
 // headerAt decodes the ADTS header at off, before end, read as [bits.ReadWithin] reads: one past the

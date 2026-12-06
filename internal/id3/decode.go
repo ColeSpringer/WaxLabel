@@ -52,6 +52,23 @@ func decodeUserText(body []byte) (desc string, vals []string, ok bool) {
 	return desc, decodeStringsTracked(enc, rest, order), true
 }
 
+// decodeObjectDescription decodes the description of a GEOB frame, behind its encoding, its MIME type
+// and its filename; "" where the body does not hold it.
+func decodeObjectDescription(body []byte) string {
+	if len(body) < 1 || !validEncoding(body[0]) {
+		return ""
+	}
+	_, rest, ok := cutLatin1(body[1:])
+	if ok {
+		_, rest, ok = cutEncoded(body[0], rest)
+	}
+	if !ok {
+		return ""
+	}
+	desc, _, _ := cutEncoded(body[0], rest)
+	return desc
+}
+
 // decodeUFID decodes a UFID frame: an owner identifier (Latin-1, terminated)
 // followed by the raw identifier bytes.
 func decodeUFID(body []byte) (owner, id string, ok bool) {

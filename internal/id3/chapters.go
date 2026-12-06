@@ -199,7 +199,7 @@ func decodeCHAP(body []byte, major byte) (id string, ch core.Chapter, whole, ok 
 	if endMs != chapFieldUnused && endMs >= startMs {
 		ch.End = msToDuration(endMs)
 	}
-	subs, _, malformed, _, err := parseFrames(rest[16:], major, false, sizesSyncSafe, maxChapterSubframes)
+	subs, _, malformed, _, _, err := parseFrames(rest[16:], major, false, sizesSyncSafe, maxChapterSubframes)
 	if err != nil {
 		return id, ch, false, true
 	}
@@ -257,10 +257,10 @@ func tocCarried(body []byte, root bool) bool {
 
 // syncSafeChapterSubframes rewrites the subframes of the CHAP and CTOC frames of an ID3v2.4 tag
 // with sync-safe sizes where [v24FrameSizesArePlain] finds a frame's own subframe sizes plain, as
-// mutagen votes on each frame region: a writer that gets the tag's frame sizes wrong gets these
-// wrong too. Every later read of the body then walks it as the specification sizes it, and a
-// rewrite that carries the frame writes it sync-safe throughout. What the walk cannot read stays
-// as it was.
+// mutagen votes on each frame region, or a subframe's size holds a byte of 0x80 or more: a writer
+// that gets the tag's frame sizes wrong gets these wrong too. Every later read of the body then
+// walks it as the specification sizes it, and a rewrite that carries the frame writes it sync-safe
+// throughout. What the walk cannot read stays as it was.
 func syncSafeChapterSubframes(frames []Frame) {
 	for i, f := range frames {
 		if f.Opaque {
@@ -277,11 +277,15 @@ func syncSafeChapterSubframes(frames []Frame) {
 				at = len(f.Body) - len(c.subframes)
 			}
 		}
-		if at < 0 || !v24FrameSizesArePlain(f.Body[at:], maxChapterSubframes) {
+		if at < 0 {
 			continue
 		}
-		subs, rest, _, _, err := parseFrames(f.Body[at:], 4, false, sizesPlain, maxChapterSubframes)
-		if err != nil {
+		sizes := sizesSyncSafe
+		if v24FrameSizesArePlain(f.Body[at:], maxChapterSubframes) {
+			sizes = sizesPlain
+		}
+		subs, rest, _, _, high, err := parseFrames(f.Body[at:], 4, false, sizes, maxChapterSubframes)
+		if err != nil || sizes == sizesSyncSafe && !high {
 			continue
 		}
 		body := slices.Clone(f.Body[:at])

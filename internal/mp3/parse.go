@@ -47,18 +47,25 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		return nil, err
 	}
 	d.firstFrameOff = at
-	if d.moved, err = id3.MovedOnRewrite(src, front, Codec{}, "MPEG frame"); err != nil {
+	if d.inFrame, err = id3.MovedOnRewrite(src, front, Codec{}); err != nil {
 		return nil, err
 	}
 
-	// No tag starts inside the first frame.
+	// No tag starts inside the first frame, whose length the stream gives where it states no bitrate.
 	floor := d.firstFrameOff
 	if stream {
-		head, err := bits.ReadSlice(src, d.firstFrameOff, min(size-d.firstFrameOff, 4), limit)
+		rest := size - d.firstFrameOff
+		head, err := bits.ReadSlice(src, d.firstFrameOff, min(rest, 4), limit)
 		if err != nil {
 			return nil, err
 		}
 		if h, ok := decodeHeader(head); ok {
+			if h.frameBitrate == 0 {
+				if head, err = bits.ReadSlice(src, d.firstFrameOff, min(rest, int64(freeSpan(h))), limit); err != nil {
+					return nil, err
+				}
+				h.freeLen = freeLength(head, int64(len(head)) == rest)
+			}
 			floor += max(int64(frameLength(h)), 4)
 		}
 	}
@@ -75,7 +82,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	first, peeled := measure{end: -1}, int64(-1) // the first measure, over the file, and where its tags begin
 	var view core.ReaderAtSized                  // what the last asking measured: the file, or it without its tags
 	var bound int64                              // where the tags peeled from view begin
-	d.layout, err = tail.ScanLegacy(src, size, floor, limit, opts.Limits.MaxElements, func(in core.ReaderAtSized, boundary int64) (int64, error) {
+	d.layout, err = tail.ScanLegacy(src, size, d.firstFrameOff, floor, limit, opts.Limits.MaxElements, func(in core.ReaderAtSized, boundary int64) (int64, error) {
 		info, end, found, mixed, padded, view, bound = mpegInfo{}, measure{}, false, false, false, in, boundary
 		if !stream {
 			return -1, nil
@@ -85,14 +92,15 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 			// The bytes exist; surface the failed read rather than report no audio.
 			return 0, err
 		}
-		i, f, ok := parseMPEG(window)
+		ends := d.firstFrameOff+int64(len(window)) == boundary
+		i, f, ok := parseMPEG(window, ends)
 		if !ok {
 			return -1, nil
 		}
 		info, found = f, true
 		frameAt = d.firstFrameOff + int64(i)
-		mixed, padded = mixedAndPadded(window[i:], f)
-		end, err = audioEnd(ctx, in, f, frameAt, boundary, limit)
+		mixed, padded = mixedAndPadded(window[i:], f, ends)
+		end, err = audioEnd(ctx, in, f, frameAt, boundary, opts.Limits)
 		mixed, padded = mixed || end.mixed, padded || end.padded
 		if peeled < 0 {
 			first, peeled = end, boundary
@@ -146,14 +154,15 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		tags := end.tags  // the ID3 tags between the streams: those the measure met, or all, once every joint is passed
 		switch {
 		case info.vbrFrames > 0 && !end.joined:
-			sum.add(info.stated(audioBytes), info.samplesPerFrame)
+			// The header's own frame is no audio: counted in, its bytes would raise the bitrate.
+			sum.add(info.stated(max(audioBytes-int64(frameLength(info)), 0)), info.samplesPerFrame)
 		case info.vbrFrames > 0:
 			var rest mpegInfo
-			if sum, rest, from, err = hopStreams(ctx, view, info, frameAt, d.firstFrameOff+audioBytes, limit); err != nil {
+			if sum, rest, from, err = hopStreams(ctx, view, info, frameAt, d.firstFrameOff+audioBytes, opts.Limits); err != nil {
 				return nil, err
 			}
 			if from >= 0 && !rest.vbrHeader {
-				s, ok, err := headerless(ctx, view, rest, from, bound, limit)
+				s, ok, err := headerless(ctx, view, rest, from, bound, opts.Limits)
 				if err != nil {
 					return nil, err
 				}
@@ -163,14 +172,14 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 				}
 			}
 			tags = sum.tags
-		case countsFrames(info, mixed, end):
+		case countsFrames(info, mixed, padded, end):
 			from = frameAt
 		case end.whole >= 0:
 			wholeBytes = end.whole - frameAt
 		}
 		if from >= 0 {
 			// The essence is view's bytes from the stream's start, so from is that far into it.
-			walked, err := walkMPEGFrames(ctx, src, info, rangesFrom(d.layout.Essence(frameAt), from-frameAt), limit)
+			walked, err := walkMPEGFrames(ctx, src, info, rangesFrom(d.layout.Essence(frameAt), from-frameAt), opts.Limits)
 			if err != nil {
 				return nil, err
 			}
@@ -183,8 +192,10 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		// count or a frame that claims audio past a tag found before them, where the audio ends, unless
 		// the stream goes on after the tag. Where frames follow the tag, the measure over the file
 		// itself, the tag's bytes inside the stream, says how far a byte count runs past the file.
-		// Without a byte count that covers a frame, a frame count shows one only by an average bitrate
+		// Without a byte count that covers a frame, a frame count shows one only where the bytes of
+		// the audio, the header's frame among them, give the frames it counts an average bitrate
 		// below 8 kbps (incl. 0); CBR without a header or such a tag: undetectable here.
+		counted := streams{frames: uint64(info.vbrFrames), bytes: audioBytes}
 		tagged := d.layout.Start < peeled
 		on := tagged && end.end > d.layout.Start
 		past, n := end.past, end.past
@@ -199,7 +210,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 			warnings = core.WarnTruncated(warnings, fmt.Sprintf("the VBR header, by %d byte(s),", n))
 		case tagged && !on && first.claim > d.layout.Start:
 			warnings = core.WarnTruncated(warnings, fmt.Sprintf("the last MPEG frame, by %d byte(s),", first.claim-d.layout.Start))
-		case info.byteCount() == 0 && info.vbrFrames > 0 && d.track.Bitrate < 8000:
+		case info.byteCount() == 0 && info.vbrFrames > 0 && counted.average(info) < 8000:
 			warnings = core.Warn(warnings, core.WarnTruncatedAudio,
 				"fewer audio frames than the Xing/Info header declares; file may be truncated")
 		}
@@ -238,15 +249,15 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 // them from from, none at or past where the tags at the end of the file begin, as a tail scan
 // floored at from finds them with no audio end. So no frame is looked for inside those tags.
 func lenientStart(src core.ReaderAtSized, from, limit int64, maxElements int) (int64, bool, error) {
-	l, err := tail.ScanLegacy(src, src.Size(), from, limit, maxElements, nil)
+	tags, err := tail.TagsStart(src, src.Size(), from, limit, maxElements)
 	if err != nil {
 		return 0, false, err
 	}
-	window, err := bits.ReadSlice(src, from, min(l.Start-from, scanWindow), limit)
+	window, err := bits.ReadSlice(src, from, min(tags-from, scanWindow), limit)
 	if err != nil {
 		return 0, false, err
 	}
-	i, _, ok := firstFrame(window, confirmNextFrame)
+	i, _, ok := firstFrame(window, 0, confirmNextFrame)
 	return from + int64(i), ok, nil
 }
 
@@ -258,13 +269,13 @@ const maxHops = 1 << 10
 // the one f's frame opens at off to end, where the audio ends in src. A stream is what its header
 // states, frames, delay and padding, when the byte count stated with them can hold those frames
 // ([mpegInfo.countHolds]) and ends at end or where a frame of the stream that a second one confirms
-// opens the next, right there or past the ID3 tags a file joined there opens with ([skipJoint]),
-// which may also run to end. A tag's size alone bears out nothing, so a wrong one that leaves no
-// such frame stops the hop like a missing header or count does, or a count too small for its
-// frames. It returns the streams measured, with the ID3 tags between them and ahead of the first
-// stream that is not, and that stream's first frame and where it opens, -1 when the headers
-// measure them all: it and what follows it are left to measure.
-func hopStreams(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, end, limit int64) (streams, mpegInfo, int64, error) {
+// opens the next, right there or past the ID3 tags a file joined there opens with ([joint]), which
+// may also run to end. A tag's size alone bears out nothing, so a wrong one that leaves no such
+// frame stops the hop like a missing header or count does, or a count too small for its frames. It
+// returns the streams measured, with the ID3 tags between them and ahead of the first stream that is
+// not, and that stream's first frame and where it opens, -1 when the headers measure them all: it
+// and what follows it are left to measure.
+func hopStreams(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, end int64, limits bits.Limits) (streams, mpegInfo, int64, error) {
 	var sum streams
 	h := f
 	for range maxHops {
@@ -276,91 +287,63 @@ func hopStreams(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, en
 			break
 		}
 		// Where the count ends: at end, or where the next stream must open.
-		at, tags, frame, err := off+n, 0, []byte(nil), error(nil)
+		at, tags, frame := off+n, 0, []byte(nil)
 		if at < end {
-			if at, tags, frame, err = skipJoint(src, f, at, end, limit); err != nil {
+			p, s, err := joint(src, f, at, end, limits)
+			if err == nil && p.On {
+				frame, err = s.opened(p.At)
+			}
+			if err != nil {
 				return streams{}, mpegInfo{}, 0, err
 			}
-			if at < end && frame == nil {
+			if p.At < end && !p.On {
 				break
 			}
+			at, tags = p.At, p.Tags
 		}
 		sum.add(h.stated(n-int64(frameLength(h))), f.samplesPerFrame)
 		if at == end {
 			return sum, mpegInfo{}, -1, nil
 		}
 		off, sum.tags = at, sum.tags+tags
-		h, _ = decodeHeader(frame)
-		readHead(frame, &h)
+		h = readHead(f, frame, at+int64(len(frame)) == end)
 	}
 	return sum, h, off, nil
 }
 
-// skipJoint passes the ID3 tags that open at off, before end, as [id3.SkipTags] passes them, and
-// returns where the next stream opens, how many tags it passed and the bytes from there, which open
-// with a frame of f's stream that a second one confirms; none where no such frame opens there or
-// the tags run to end. Where that frame holds no VBR header, so the sizes may overstate by whole
-// frames of a stream and hide its header frame, the first tag that ends short of its size where
-// such a header frame opens ([shortTag]) ends the tags there. A tag whose body spells frames of the
-// stream, none of them a header frame, is passed whole.
-func skipJoint(src core.ReaderAtSized, f mpegInfo, off, end, limit int64) (int64, int, []byte, error) {
-	at, tags, err := id3.SkipTags(src, off, end, limit)
-	if err != nil || at == end {
-		return at, tags, nil, err
-	}
-	frame, err := bits.ReadWithin(src, at, min(end-at, maxFrameLen+4), limit)
-	if err != nil || !opensFrame(frame, f) {
-		return at, tags, nil, err
-	}
-	h, _ := decodeHeader(frame)
-	if readHead(frame, &h); h.vbrHeader {
-		return at, tags, frame, nil
-	}
-	for i, p := 0, off; i < tags; i++ {
-		head, err := bits.ReadWithin(src, p, min(end-p, 128), limit)
-		if err != nil {
-			return 0, 0, nil, err
-		}
-		n, _ := id3.JoinedTagSize(head)
-		to, b, err := shortTag(src, f, head, p, p+n, end, limit)
-		if err != nil || b != nil {
-			return to, i + 1, b, err
-		}
-		p += n
-	}
-	return at, tags, frame, nil
-}
-
 // countsFrames reports whether the frames of a stream no header counts must be counted, as its
 // bytes would not give them: f, its first frame, holds a header that states no count, its frames
-// are of mixed bitrates, at its head or before the tags, or m, its end, shows tags or other bytes
-// between its last frames, or no frame there to end them.
-func countsFrames(f mpegInfo, mixed bool, m measure) bool {
-	return f.vbrHeader || mixed || m.tags > 0 || m.gap > 0 || m.whole < 0 && f.frameBitrate > 0
+// are of mixed bitrates, at its head or before the tags, or free-format ones that pad there, whose
+// bitrate nothing states, or m, its end, shows tags or other bytes between its last frames, or no
+// frame there to end them.
+func countsFrames(f mpegInfo, mixed, padded bool, m measure) bool {
+	return f.vbrHeader || mixed || padded && f.frameBitrate == 0 && f.freeLen > 0 ||
+		m.tags > 0 || m.gap > 0 || m.whole < 0 && frameLength(f) > 0
 }
 
 // headerless measures the stream with no header that h's frame opens at off in src as a file of it
 // alone is measured, boundary being where the tags peeled from src begin: by the [cbrFrames] in
 // its bytes up to where its last whole frame ends. ok is false where its frames must be counted
 // instead ([countsFrames]). It reads the stream's first scanWindow bytes and what [audioEnd] reads.
-func headerless(ctx context.Context, src core.ReaderAtSized, h mpegInfo, off, boundary, limit int64) (s stream, ok bool, err error) {
-	if h.frameBitrate == 0 {
-		return stream{}, false, nil // no bitrate to count its bytes by
+func headerless(ctx context.Context, src core.ReaderAtSized, h mpegInfo, off, boundary int64, limits bits.Limits) (s stream, ok bool, err error) {
+	if frameLength(h) == 0 {
+		return stream{}, false, nil // no frame length to count its bytes by
 	}
-	window, err := bits.ReadSlice(src, off, min(boundary-off, scanWindow), limit)
+	window, err := bits.ReadSlice(src, off, min(boundary-off, scanWindow), limits.MaxAllocBytes)
 	if err != nil {
 		return stream{}, false, err
 	}
-	m, err := audioEnd(ctx, src, h, off, boundary, limit)
+	m, err := audioEnd(ctx, src, h, off, boundary, limits)
 	if err != nil {
 		return stream{}, false, err
 	}
-	mixed, padded := mixedAndPadded(window, h)
-	if countsFrames(h, mixed || m.mixed, m) {
+	mixed, padded := mixedAndPadded(window, h, off+int64(len(window)) == boundary)
+	padded = padded || m.padded
+	if countsFrames(h, mixed || m.mixed, padded, m) {
 		return stream{}, false, nil
 	}
 	bytes := m.whole - off
-	return stream{frames: cbrFrames(h, bytes, padded || m.padded), bytes: bytes}, true, nil
+	return stream{frames: cbrFrames(h, bytes, padded), bytes: bytes, rate: h.bitrate()}, true, nil
 }
 
 // rangesFrom returns ranges without their first n bytes.
@@ -377,10 +360,10 @@ func rangesFrom(ranges [][2]int64, n int64) [][2]int64 {
 
 // buildTrack assembles the audio properties. The length is that of the frames sum counts less the
 // delay and padding it takes off them; where it counts none, of the [cbrFrames] in wholeBytes, the
-// bytes from the first frame to where the last whole one ends. The bitrate is the one every frame
-// holds, where a walk found one or none is counted, as the first frame's; else the counted frames'
-// bytes over their length as encoded, delay and padding included. More frames than a sample count
-// holds give no length.
+// bytes from the first frame to where the last whole one ends. The bitrate is the one the streams
+// counted share ([streams]), or with none counted the first frame's ([mpegInfo.bitrate]); else the
+// counted frames' bytes over their length as encoded ([streams.average]). More frames than a sample
+// count holds give no length, and neither does a first frame of no length with none counted.
 func buildTrack(info mpegInfo, sum streams, wholeBytes int64, padded bool) core.AudioTrack {
 	t := core.AudioTrack{Codec: info.codec, SampleRate: info.sampleRate, Channels: info.channels}
 	switch over, encoded := mathbits.Mul64(sum.frames, uint64(info.samplesPerFrame)); {
@@ -388,10 +371,10 @@ func buildTrack(info mpegInfo, sum streams, wholeBytes int64, padded bool) core.
 		t.TotalSamples = encoded - sum.trim
 		t.Duration = core.SamplesToDuration(t.TotalSamples, info.sampleRate)
 		if t.Bitrate = sum.rate; t.Bitrate == 0 {
-			t.Bitrate = core.AverageBitrate(sum.bytes, core.SamplesToDuration(encoded, info.sampleRate).Seconds())
+			t.Bitrate = sum.average(info)
 		}
-	case info.frameBitrate > 0 && info.sampleRate > 0:
-		t.Bitrate = info.frameBitrate
+	case frameLength(info) > 0:
+		t.Bitrate = info.bitrate()
 		if n := cbrFrames(info, wholeBytes, padded); n <= math.MaxUint64/uint64(info.samplesPerFrame) {
 			t.TotalSamples = n * uint64(info.samplesPerFrame)
 			t.Duration = core.SamplesToDuration(t.TotalSamples, info.sampleRate)
@@ -400,11 +383,22 @@ func buildTrack(info mpegInfo, sum streams, wholeBytes int64, padded bool) core.
 	return t
 }
 
+// average is the bitrate of t's frames, which are of info's stream, by their bytes over their
+// length as encoded, delay and padding included; 0 for more frames than a sample count holds.
+func (t streams) average(info mpegInfo) int {
+	over, encoded := mathbits.Mul64(t.frames, uint64(info.samplesPerFrame))
+	if over != 0 {
+		return 0
+	}
+	return core.AverageBitrate(t.bytes, core.SamplesToDuration(encoded, info.sampleRate).Seconds())
+}
+
 // frameBytes is the length a stream of info's bitrate is counted by, den bytes over num a frame: the
 // nominal length the bitrate gives, which padding keeps a stream's total within a slot of, or, where
-// padded is false, the unpadded length, every frame's length in a stream that never pads.
+// padded is false, the unpadded length, every frame's length in a stream that never pads. A
+// free-format stream states no bitrate to give a nominal length, so its unpadded length counts it.
 func frameBytes(info mpegInfo, padded bool) (num, den uint64) {
-	if padded {
+	if padded && info.frameBitrate > 0 {
 		return 8 * uint64(info.sampleRate), uint64(info.samplesPerFrame) * uint64(info.frameBitrate)
 	}
 	info.header[2] &^= 2
