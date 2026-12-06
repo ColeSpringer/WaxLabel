@@ -31,16 +31,17 @@ All notable changes to this project are documented here.
   within 64 KiB with no page ending that stream between, and a FLAC, Monkey's Audio or Musepack
   stream's first bytes, or such a stream cut short, which a marker of the stream's kind follows
   within 64 KiB with no end of that stream between; a copy of silence alone, or of one or two
-  units right ahead of where they recur, is a stream's own bytes. A stream whole to its end, or joined to itself, is never passed over, and no
-  write drops it: an Ogg, FLAC, Monkey's Audio, Musepack or WavPack stream that ends ahead of
-  another, short or long, wherever the tag's size ends (a WavPack stream whose blocks from index 0
-  reach the total its first block states), or whose units, where its header states no end (a FLAC
-  STREAMINFO of no total, an SV7 frame count of 0, an unknown WavPack total), chain whole up to
-  the next stream; and an MPEG, ADTS or WavPack stream joined to itself, no more of the stream
-  behind where the second holds it again. Units that agree with the stream and that it does not
-  hold again are its start, a stream with a break to any reader. A stale `fLaC`, `MAC `, `MP+` or
-  `MPCK` marker behind such a tag's frames, or a marker of the stream's format in its last unit
-  that bytes behind the audio make whole, no longer starts the parse there.
+  units right ahead of where they recur, is a stream's own bytes. A stream whole to its end, or
+  joined to itself, is never passed over, and no write drops it: an Ogg, FLAC, Monkey's Audio,
+  Musepack or WavPack stream that ends ahead of another, short or long, wherever the tag's size ends
+  (a WavPack stream whose blocks from index 0 reach the total its first block states), or whose
+  units, where its header states no end (a FLAC STREAMINFO of no total, an SV7 frame count of 0, an
+  unknown WavPack total), chain whole up to the next stream; and an MPEG, ADTS or WavPack stream
+  joined to itself, no more of the stream behind where the second holds it again. Units that agree
+  with the stream and that it does not hold again are its start, a stream with a break to any
+  reader. A stale `fLaC`, `MAC `, `MP+` or `MPCK` marker behind such a tag's frames, or a marker of
+  the stream's format in its last unit that bytes behind the audio make whole, no longer starts the
+  parse there.
 - A leading ID3v2.4 tag of such a size whose frame sizes read two ways, sync-safe and plain, is
   settled by the frame where the readings part, its bytes ranked ahead of where either reading
   lands: a data-length indicator stating the plain reading, a size byte of 0x80 or more in a
