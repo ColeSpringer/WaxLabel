@@ -20,7 +20,7 @@ const headerWindow = 8192
 // parse reads geometry from the stream header, tags from the APE tag that is the store, and
 // legacy containers (leading ID3v2, trailing ID3v1) into the family view. An SV8 stream ends with
 // its SE packet; an SV7 stream says nowhere where its audio ends, and one whose header counts no
-// frames states no length: it is as long as the frames walked up to its tags ([sv7Frames]).
+// frames states no length: its frames are walked up to its tags ([sv7Frames]) and taken as counted.
 func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -30,7 +30,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d := &doc{}
 
 	// Optional leading ID3v2 (some SV7 encoders); preserved, never authoritative.
-	stray, streamAt, warnings, err := id3.ReadFrontStray(src, size, limit, opts.Limits.MaxElements, Codec{}, "Musepack", opts.Leading)
+	stray, streamAt, warnings, err := id3.ReadFrontStray(src, size, limit, opts.Limits.MaxElements, Codec{}, "Musepack", opts.Leading, tail.Behind())
 	if err != nil {
 		return nil, err
 	}
@@ -87,8 +87,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 
 	media := &core.Media{Format: core.FormatMusepack, Native: d, Chapters: d.chapters}
-	projected, audioLen, unread := d.trailer.Project(media, stray, d.streamAt, opts.Limits.MaxElements)
-	d.leadingUnread = unread
+	projected, audioLen, read := d.trailer.Project(media, stray, d.streamAt, opts.Limits.MaxElements)
+	d.strayRead = read
 	warnings = append(warnings, projected...)
 
 	total := h.totalSamples
@@ -99,7 +99,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		}
 		total = uint64(frames) * sv7FrameSamples
 	}
-	d.track = buildTrack(h, total, audioLen)
+	d.track = buildTrack(h, total-min(total, h.trim), audioLen)
 	media.Properties = core.Properties{Container: "Musepack", Tracks: []core.AudioTrack{d.track}}
 	if d.track.TotalSamples == 0 && d.trailer.Start > d.streamAt {
 		warnings = core.Warn(warnings, core.WarnNoAudioFrames,

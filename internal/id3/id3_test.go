@@ -1727,6 +1727,20 @@ func (markerCodec) Resync(window []byte) (int, bool) {
 	return i, i >= 0
 }
 
+// A read the limit refuses over the file followed by what a rewrite writes behind the stream refuses
+// a rewrite that keeps the tag as that limit's refusal, not as damaged data.
+func TestKeptOverClassesALimitRefusal(t *testing.T) {
+	lead := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Lead"))
+	ext := core.BytesSource(slices.Concat(lead, []byte{1, 2, 3}, []byte("MARK"), make([]byte, 8<<10)))
+	s := Stray{Raw: lead, stream: "marker"}
+	if err := s.keptOver(ext, lead[:10], 1<<10, 1000, markerCodec{}, int64(len(lead)+3), true); err != nil {
+		t.Fatal(err)
+	}
+	if _, stripOnly := s.Refusals(nil); !errors.Is(stripOnly, waxerr.ErrSizeTooLarge) || errors.Is(stripOnly, waxerr.ErrInvalidData) {
+		t.Errorf("refusal %v; want it classed as the limit's", stripOnly)
+	}
+}
+
 // ReadFrontStray returns the first leading tag and where the stream starts behind it: past chained
 // tags and a gap, which go with the tag, or at the tag's end when no stream is found there. A tag
 // whose declared size is not believed ends where its frames and padding do when the stream starts
@@ -1848,7 +1862,7 @@ func TestReadFrontStray(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			src := core.BytesSource(c.src)
-			stray, streamAt, ws, err := ReadFrontStray(src, src.Size(), c.limit, 0, markerCodec{}, "marker", nil)
+			stray, streamAt, ws, err := ReadFrontStray(src, src.Size(), c.limit, 0, markerCodec{}, "marker", nil, nil)
 			raw := stray.Raw
 			if !errors.Is(err, c.err) {
 				t.Fatalf("err = %v, want %v", err, c.err)
@@ -1881,7 +1895,7 @@ func TestReadFrontStray(t *testing.T) {
 		{"the window where those frames end", slices.Concat(lying(big, 1<<20), mark, make([]byte, 100)), len(big) + 50},
 	} {
 		src := &testfile.Faulty{Src: core.BytesSource(c.src), Fails: testfile.From(int64(c.from))}
-		if _, _, _, err := ReadFrontStray(src, src.Size(), 1<<20, 0, markerCodec{}, "marker", nil); !errors.Is(err, syscall.EIO) {
+		if _, _, _, err := ReadFrontStray(src, src.Size(), 1<<20, 0, markerCodec{}, "marker", nil, nil); !errors.Is(err, syscall.EIO) {
 			t.Errorf("a read failing in %s: err = %v, want the read's own failure", c.name, err)
 		}
 	}

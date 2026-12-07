@@ -139,7 +139,7 @@ type LegacyContent struct {
 // LegacyContent returns the content of each legacy container that holds any, in file order: a
 // stray leading ID3v2 tag, and the cover items of an APEv2 tag that is legacy. Deep copies, the
 // pictures settled as [Document.Pictures] settles them. An ID3v1 tag holds none. A Lyrics3 block
-// is not read; [Document.HasOpaqueLegacyContent] reports it and all else nothing reads.
+// is not read; [Document.HasUncarriedLegacyContent] reports it and all else no accessor returns.
 func (d *Document) LegacyContent() []LegacyContent {
 	if d.zero() || len(d.media.Legacy) == 0 {
 		return nil
@@ -180,15 +180,29 @@ func (d *Document) LegacyOnlyKeys() []tag.Key {
 	return core.LegacyOnlyKeys(d.media.Families, d.media.Tags)
 }
 
-// HasOpaqueLegacyContent reports legacy content the tags do not show (APEv2 binary,
-// a Lyrics3 block, leading ID3v2 pictures/chapters/lyrics, tags chained behind that
-// tag or bytes kept with it, or unreadable container). Safe fix keeps it.
-// [Document.LegacyContent] returns the legacy content that is read.
+// HasOpaqueLegacyContent reports legacy content the tags do not show, which a legacy strip loses
+// beside [Document.LegacyOnlyKeys] and the safe fix therefore keeps: what [Document.LegacyContent]
+// returns but a comment's or lyric's text (pictures, chapters, synced lyrics, a description or a
+// language other than the default), and what [Document.HasUncarriedLegacyContent] reports.
 func (d *Document) HasOpaqueLegacyContent() bool {
 	if d.zero() {
 		return false
 	}
 	return d.media.LegacyOpaqueContent
+}
+
+// HasUncarriedLegacyContent reports legacy content no accessor returns, neither [Document.Families]
+// nor [Document.LegacyContent]: a Lyrics3 block, an APEv2 item that is neither text a key takes nor
+// a cover that decodes, an ID3v2 frame no reader carries whole (a rating, private data, a chapter's
+// image), items or bytes a container holds past what is read, a tag chained behind a stray leading
+// one, or bytes kept with it. [Document.Native] lists the blocks that hold it, under each the frames
+// and items no reader takes. Where it reports none, a caller that carries what those accessors return
+// loses nothing to a legacy strip.
+func (d *Document) HasUncarriedLegacyContent() bool {
+	if d.zero() {
+		return false
+	}
+	return d.media.LegacyUncarried
 }
 
 // Warnings returns non-fatal parse conditions.

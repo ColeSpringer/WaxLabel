@@ -20,11 +20,13 @@ const (
 
 	// sv7HeaderLen: magic, version, frame count, 16-byte config.
 	sv7HeaderLen = 24
-	// sv7FrameSamples: fixed decoded frame size. Format stores frame count only;
-	// final-frame length is unknown, so whole-frame product is what decoders report.
+	// sv7FrameSamples is how many samples an SV7 frame decodes to.
 	sv7FrameSamples = 1152
-	sv7Version      = 0x07
-	sv7VersionAlt   = 0x17
+	// sv7SynthDelay is how many samples the reference decoder's synthesis filter delays an SV7
+	// stream by, which it takes off one not true-gapless.
+	sv7SynthDelay = 481
+	sv7Version    = 0x07
+	sv7VersionAlt = 0x17
 	// sv7FrameBit is where an SV7 stream's first frame starts, in bits from the end of its 24-byte
 	// header: the encoder's version, the header's last byte, opens the word behind them.
 	sv7FrameBit = 8
@@ -40,7 +42,11 @@ type header struct {
 	streamVersion int
 	sampleRate    int
 	channels      int
-	totalSamples  uint64
+	// totalSamples is the length the header states: SV8's samples less its beginning silence, SV7's
+	// frames of sv7FrameSamples each, the figure the essence extent hashes.
+	totalSamples uint64
+	// trim is what the reference decoder takes off an SV7 stream's frames ([sv7Trim]).
+	trim uint64
 	// headerLen: description region from stream start (floor for a trailing tag).
 	headerLen int64
 }
@@ -72,15 +78,30 @@ func parseSV7(b []byte) (header, error) {
 		sampleRate:    sampleRates[b[10]&3],
 		channels:      2,
 		totalSamples:  uint64(frames) * sv7FrameSamples,
+		trim:          sv7Trim(binary.LittleEndian.Uint32(b[20:24])),
 		headerLen:     sv7HeaderLen,
 	}, nil
+}
+
+// sv7Trim is what the reference decoder, libmpcdec, takes off an SV7 stream's frames, read from the
+// header's fifth word: where its top bit marks the stream true-gapless, what the last frame lacks of a
+// whole one, the 11 bits behind that bit counting its samples (a count of 0 is a whole frame, and so
+// is one past it, which libmpcdec refuses); else the synthesis delay.
+func sv7Trim(word uint32) uint64 {
+	if word>>31 == 0 {
+		return sv7SynthDelay
+	}
+	if last := uint64(word >> 20 & 0x7FF); last > 0 && last < sv7FrameSamples {
+		return sv7FrameSamples - last
+	}
+	return 0
 }
 
 // sv7Whole reports whether b, bytes from an SV7 marker on, hold as many frames as its header counts:
 // each opens with its length in bits, 20 bits wide, the frames packed into 32-bit little-endian words
 // read from their high bit, the first sv7FrameBit bits into them. Where the header counts none, they
-// are whole where they chain whole up to the last word of b, the next marker behind it; a length of 0
-// is no frame's.
+// are whole where they chain whole up to the end of b, the next marker behind it, but for what an
+// encoder writes behind the last ([sv7Trailer]). A length of 0 is no frame's.
 func sv7Whole(b []byte) bool {
 	if len(b) < sv7HeaderLen {
 		return false
@@ -88,39 +109,69 @@ func sv7Whole(b []byte) bool {
 	frames := binary.LittleEndian.Uint32(b[4:8])
 	words := b[sv7HeaderLen : sv7HeaderLen+(len(b)-sv7HeaderLen)/4*4]
 	bits := int64(len(words)) * 8
-	// length is the length field of the frame at pos, which pos+20 <= bits holds.
-	length := func(pos int64) int64 {
+	field := func(pos, n int64) int64 {
 		w := pos / 32 * 4
-		v := uint64(binary.LittleEndian.Uint32(words[w:])) << 32
-		if w+8 <= int64(len(words)) {
-			v |= uint64(binary.LittleEndian.Uint32(words[w+4:]))
-		}
-		return int64(v >> (44 - pos%32) & 0xFFFFF)
+		return sv7Field(words[w:min(w+8, int64(len(words)))], pos%32, n)
 	}
 	pos := int64(sv7FrameBit)
 	if frames == 0 {
 		for pos+20 <= bits {
-			n := length(pos)
-			if n == 0 {
+			n := field(pos, 20)
+			if n == 0 || pos+20+n > bits || sv7Trailer(pos, bits, field) {
 				break
 			}
 			pos += 20 + n
 		}
-		return pos > sv7FrameBit && pos <= bits && bits-pos < 32
+		return pos > sv7FrameBit && sv7Trailer(pos, bits, field)
 	}
 	for range frames {
 		if pos+20 > bits {
 			return false
 		}
-		pos += 20 + length(pos)
+		pos += 20 + field(pos, 20)
 	}
 	return pos <= bits
+}
+
+// sv7Trailer reports whether the bits of an SV7 stream from pos up to its end at bits read as what an
+// encoder writes behind its last frame: the 11 bits counting that frame's samples, which the reference
+// decoder reads there, then, where that count (0 for a whole frame) and the synthesis delay pass a
+// frame, the frame it decodes to drain the delay, which no count takes in, then zeros to the end of
+// their word. Fewer than 11 bits read as the count. field is the n bits at pos, n up to 32.
+func sv7Trailer(pos, bits int64, field func(pos, n int64) int64) bool {
+	zeros := func(end int64) bool {
+		return end <= bits && bits-end < 32 && (end == bits || field(end, bits-end) == 0)
+	}
+	count := pos + 11
+	if count >= bits || zeros(count) {
+		return true
+	}
+	if count+20 > bits {
+		return false
+	}
+	if last := field(pos, 11); last != 0 && last+sv7SynthDelay <= sv7FrameSamples {
+		return false
+	}
+	n := field(count, 20)
+	return n > 0 && zeros(count+20+n)
+}
+
+// sv7Field is the n bits, n up to 32, at bit at of b, one or two 32-bit little-endian words read from
+// their high bit, which at+n within them holds.
+func sv7Field(b []byte, at, n int64) int64 {
+	v := uint64(binary.LittleEndian.Uint32(b)) << 32
+	if len(b) >= 8 {
+		v |= uint64(binary.LittleEndian.Uint32(b[4:]))
+	}
+	return int64(v >> (64 - at - n) & (1<<n - 1))
 }
 
 // sv7Frames counts the frames of the SV7 stream at streamAt in src that chain whole up to end, as a
 // reader walks them where the header counts none: from sv7FrameBit bits behind the header, each opens
 // with its length in bits, 20 bits wide, a length of 0 being no frame's, and one that runs past end is
-// cut. The stream is read sv7Window bytes at a time, each within limit, ctx checked before each.
+// cut; the walk stops at what an encoder writes behind the last ([sv7Trailer]). The stream is read
+// sv7Window bytes at a time, each within limit, ctx checked before each, and its last two words, where
+// that check reads its end, apart.
 func sv7Frames(ctx context.Context, src core.ReaderAtSized, streamAt, end, limit int64) (int64, error) {
 	base := streamAt + sv7HeaderLen
 	if end <= base {
@@ -129,45 +180,51 @@ func sv7Frames(ctx context.Context, src core.ReaderAtSized, streamAt, end, limit
 	if err := bits.CheckAlloc(min(sv7Window, end-base), limit); err != nil {
 		return 0, err
 	}
-	total := (end - base) / 4 * 32
-	var buf []byte
-	bufAt := int64(-1)
-	// word is the w-th 32-bit word of the stream behind its header; ok is false where the source ends
-	// short of it.
-	word := func(w int64) (v uint64, ok bool, err error) {
-		if off := w * 4; bufAt < 0 || off < bufAt || off+4 > bufAt+int64(len(buf)) {
-			if err := ctx.Err(); err != nil {
-				return 0, false, err
-			}
-			buf = slices.Grow(buf[:0], sv7Window)[:min(sv7Window, total/8-off)]
-			if ok, err := bits.FillWithin(src, buf, base+off); !ok {
-				return 0, false, err
-			}
-			bufAt = off
-		}
-		return uint64(binary.LittleEndian.Uint32(buf[w*4-bufAt:])), true, nil
+	size := (end - base) / 4 * 4
+	tailAt := max(0, size-8)
+	tail := make([]byte, size-tailAt)
+	if ok, err := bits.FillWithin(src, tail, base+tailAt); !ok {
+		return 0, err
 	}
-	frames, pos := int64(0), int64(sv7FrameBit)
-	for pos+20 <= total {
-		hi, ok, err := word(pos / 32)
-		if err != nil || !ok {
-			return frames, err
-		}
-		v := hi << 32
-		if pos%32 > 12 {
-			lo, ok, err := word(pos/32 + 1)
-			if err != nil || !ok {
-				return frames, err
+	var (
+		buf   []byte
+		bufAt = int64(-1)
+		// stop is set where a read fails, with err, or the source ends short of the stream, without.
+		stop bool
+		err  error
+	)
+	field := func(pos, n int64) int64 {
+		from, to := pos/32*4, (pos+n+31)/32*4
+		switch {
+		case from >= tailAt:
+			return sv7Field(tail[from-tailAt:to-tailAt], pos%32, n)
+		case bufAt >= 0 && from >= bufAt && to <= bufAt+int64(len(buf)):
+		case stop:
+			return 0
+		default:
+			if err = ctx.Err(); err != nil {
+				stop = true
+				return 0
 			}
-			v |= lo
+			buf = slices.Grow(buf[:0], sv7Window)[:min(sv7Window, size-from)]
+			var ok bool
+			if ok, err = bits.FillWithin(src, buf, base+from); !ok {
+				stop = true
+				return 0
+			}
+			bufAt = from
 		}
-		n := int64(v >> (44 - pos%32) & 0xFFFFF)
-		if n == 0 || pos+20+n > total {
+		return sv7Field(buf[from-bufAt:to-bufAt], pos%32, n)
+	}
+	frames, pos, total := int64(0), int64(sv7FrameBit), size*8
+	for pos+20 <= total {
+		n := field(pos, 20)
+		if n == 0 || pos+20+n > total || sv7Trailer(pos, total, field) || stop {
 			break
 		}
 		frames, pos = frames+1, pos+20+n
 	}
-	return frames, nil
+	return frames, err
 }
 
 // parseSV8 walks for the first "SH" after the magic. Later packets are not decoded

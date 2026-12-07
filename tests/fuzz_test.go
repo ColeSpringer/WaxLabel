@@ -80,6 +80,8 @@ func FuzzParse(f *testing.F) {
 	f.Add(append([]byte("MPCK"), testfile.MPCPacket("SH", []byte{0, 0, 0, 0, 8, 0xFF, 0xFF, 0xFF, 0xFF})...))   // SH whose varlen sample count never terminates
 	f.Add(append(testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "x")), mpcSV7(4, 0)...))                       // SV7 behind a leading ID3v2
 	f.Add(slices.Concat(strayContentTag(), mpcSV7(4, 0)))                                                       // SV7 behind a stray tag holding legacy content
+	f.Add(slices.Concat(mp3Frames(3), mp3InfoStream(3, 128, 576, 1080)))                                        // headerless MP3 frames, a headed stream of their bitrate joined behind
+	f.Add(slices.Concat(mp3Frames(3), apeTagItems(apeItem{"Odd~Name", []byte("v"), false})))                    // a legacy APEv2 text item whose name no key takes
 	f.Add(testfile.MPCChaptered())                                                                              // SV8 with a chapter run before the end marker
 	f.Add(testfile.MPCStream(44100, 0, 2, testfile.MPCAudio(8),                                                 // chapter packets with a never-ending start sample and a short tag
 		testfile.MPCPacket("CT", []byte{0xFF, 0xFF}), testfile.MPCChapter(0, []byte("junk")), testfile.MPCEnd()))
@@ -456,6 +458,18 @@ func FuzzParse(f *testing.F) {
 	f.Add(relaidOverlaps) // the same behind trailing bytes, a Lyrics3 block and an ID3v1 tag
 	f.Add(relaidBudget)   // Musepack whose ID3v1 tags spend the tags a scan takes, which only a strip gives back
 	f.Add(relaidADTS)     // ADTS whose stream runs on from the tag a strip uncovers, which the strip's read must not count
+	// WavPack whose damaged first block only a block past the audio, running on into the APE tag an edit
+	// replaces, witnessed: the parse refuses it.
+	f.Add([]byte("ID3000000000000000\x10\x04\x0000000\x00\x00\x00\x0000008A020000wvpk0000\x10\x04\x0000000\x00\x00\x00\x0000008002APETAGEX00000\x00\x00\x000000000A00000000"))
+	// SV8 behind a stray tag, a stale marker between whose first packet the tag an edit writes behind
+	// the stream lets fit: an edit keeping the tag holds those bytes in it, or here is refused.
+	f.Add([]byte("ID300000000MPCKMPCKSH\x0f0000\b1000000"))
+	// WavPack whose first block states a size past the end of the file, read short: the tag an edit
+	// writes behind the stream would read as part of that block, so the file is read-only.
+	f.Add([]byte("ID300000000wvpk9\x00\x00\x00\x10\x04000000000000000A00000000000000\x10\x040000000000000000000000"))
+	// WavPack behind a stray tag found where it is only as the file ends: the APE tag an edit writes
+	// completes a block header the end of the file cuts, and the tag would read on, so it is not kept.
+	f.Add([]byte("ID3\x040A\x00\x00\x00$0wvpk0\x00\x00\x00\x10\x040000000000000000000000000wvpk0000\x10\x04000000000000wvpk0000\x10\x04"))
 	// Streams behind a stray tag whose declared size a rewrite writes true, and Ogg read-only for bytes
 	// between its header pages shaped as a page of the stream.
 	f.Add(strayFramePastTheEnd)   // FLAC, a frame of the tag past the end of the file
@@ -641,6 +655,9 @@ func FuzzParse(f *testing.F) {
 		assertChapterTimes(t, doc.Format().String(), doc.Chapters())
 		for _, l := range doc.LegacyContent() {
 			assertChapterTimes(t, doc.Format().String()+" legacy "+l.Family.String(), l.Chapters)
+		}
+		if doc.HasUncarriedLegacyContent() && !doc.HasOpaqueLegacyContent() {
+			t.Fatal("legacy content no accessor returns is not reported as content the tags do not show")
 		}
 
 		// A no-op write must reproduce the exact input bytes. A read-only format may refuse any plan,

@@ -101,7 +101,7 @@ func readHead(f mpegInfo, b []byte, ends bool) mpegInfo {
 		}
 	}
 	readVBR(frame, &info)
-	_, info.pads = mixedAndPadded(b[:min(len(b), maxFrameLen+4)], info, false)
+	info.pads = anyPadded(b[:min(len(b), maxFrameLen+4)], info, false)
 	return info
 }
 
@@ -464,13 +464,12 @@ func (f mpegInfo) byteCount() int64 {
 
 // countHolds reports whether the byte count of f's VBR header can hold the frames stated with it,
 // all but one of them. Behind an Info header they are of the bitrate of the frame behind the
-// header's, whatever bitrate that header's own frame is of, and of the length an estimate counts
-// frames of one bitrate by ([frameBytes]): the one they average where the stream's first frames
-// pad, else the unpadded one. Behind any other header they are of the shortest length the stream can
-// hold. A count that cannot ends inside its own stream, not at another. Free-format frames behind
-// the header are of the one length found for them, unpadded, whatever the header; where none is
-// found for them or for a header's frame that states no bitrate, nothing gives the frames a length,
-// so the count stands.
+// header's, whatever bitrate that header's own frame is of, and of the length frames of one bitrate
+// take ([frameBytes]): the one they average where the stream's first frames pad, else the unpadded
+// one. Behind any other header they are of the shortest length the stream can hold. A count that
+// cannot ends inside its own stream, not at another. Free-format frames behind the header are of the
+// one length found for them, unpadded, whatever the header; where none is found for them or for a
+// header's frame that states no bitrate, nothing gives the frames a length, so the count stands.
 func (f mpegInfo) countHolds() bool {
 	n, frames := f.byteCount(), int64(f.vbrFrames)-1
 	switch {
@@ -484,6 +483,18 @@ func (f mpegInfo) countHolds() bool {
 		return n*int64(num) >= frames*int64(den)
 	}
 	return n >= frames*int64(minFrameLen(f))
+}
+
+// frameBytes is the length the frames of a stream of info's bitrate take, den bytes over num a frame:
+// the nominal length the bitrate gives, which padding keeps a stream's total within a slot of, or,
+// where padded is false, the unpadded length, every frame's length in a stream that never pads. A
+// free-format stream states no bitrate to give a nominal length, so its frames take the unpadded one.
+func frameBytes(info mpegInfo, padded bool) (num, den uint64) {
+	if padded && info.frameBitrate > 0 {
+		return 8 * uint64(info.sampleRate), uint64(info.samplesPerFrame) * uint64(info.frameBitrate)
+	}
+	info.header[2] &^= 2
+	return 1, uint64(frameLength(info))
 }
 
 // nextLen is the unpadded length of the free-format frame behind f's, where [readHead] found one:
@@ -795,23 +806,22 @@ func readEncoderDelays(ext []byte, info *mpegInfo) {
 	}
 }
 
-// mixedAndPadded reports what the frames of f's stream that follow one another from the start of
-// window, where f's frame opens, hold: more than one bitrate, a variable-bitrate stream or
-// free-format frames of another length, and a frame that sets the padding bit. ends is as
-// [freeHeads.sized] takes it.
-func mixedAndPadded(window []byte, f mpegInfo, ends bool) (mixed, padded bool) {
+// anyPadded reports whether a frame of f's stream among those that follow one another from the start
+// of window, where f's frame opens, sets the padding bit. ends is as [freeHeads.sized] takes it.
+func anyPadded(window []byte, f mpegInfo, ends bool) bool {
 	var heads freeHeads
-	rate := f.bitrate()
 	for i := 0; i+4 <= len(window); {
 		h, ok := heads.sized(&f, window, i, ends)
 		n := frameLength(h)
 		if !ok || n == 0 {
-			break
+			return false
 		}
-		mixed, padded = mixed || h.bitrate() != rate, padded || h.padded()
+		if h.padded() {
+			return true
+		}
 		i, f = i+n, h
 	}
-	return mixed, padded
+	return false
 }
 
 // walkBuffer is how much of the stream [walkMPEGFrames] reads at a time.
@@ -826,9 +836,9 @@ const probeShare = 4
 
 // stream is one MPEG stream measured alone: the audio frames it holds, its VBR header's frame not
 // one of them, their bytes, and the samples of delay and padding that header states. rate is the
-// bitrate its frames share ([mpegInfo.bitrate]): the one a walk found in every frame, the one an
-// estimate counted them at, or that of the frame behind an Info header, which fronts a stream of one
-// bitrate; 0 where they share none or nothing says.
+// bitrate its frames share ([mpegInfo.bitrate]): the one a walk found in every frame, or that of the
+// frame behind an Info header, which fronts a stream of one bitrate; 0 where they share none or
+// nothing says.
 type stream struct {
 	frames         uint64
 	bytes          int64

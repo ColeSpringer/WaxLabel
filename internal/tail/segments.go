@@ -58,21 +58,21 @@ func Operations(l Layout, strip bool) []string {
 
 // Project fills m from l as the tail of a stream starting at start whose every tag is legacy: the
 // essence ([Layout.SetEssence]), the family view behind m.Tags, which is set first, the legacy
-// content and the opaque flag. It returns the tail's warnings, [Warnings] with subject, legacy-ape
-// for an APE tag, then what reading the APE tags raised ([legacyContent]), and how many bytes the
-// essence covers, the figure an average bitrate counts.
+// content and the opaque and uncarried flags. It returns the tail's warnings, [Warnings] with
+// subject, legacy-ape for an APE tag, then what reading the APE tags raised ([legacyContent]), and
+// how many bytes the essence covers, the figure an average bitrate counts.
 func (l Layout) Project(m *core.Media, start int64, subject string) ([]core.Warning, int64) {
 	audioLen := l.SetEssence(m, start)
 	return l.ProjectLegacy(m, subject), audioLen
 }
 
 // ProjectLegacy is [Layout.Project] without the essence, for a stream that places its own: the
-// family view, the legacy content, the opaque flag and the warnings.
+// family view, the legacy content, the opaque and uncarried flags and the warnings.
 func (l Layout) ProjectLegacy(m *core.Media, subject string) []core.Warning {
 	m.Families = append(m.Families, Families(m.Tags, l)...)
 	held, decoded := legacyContent(l)
 	m.Legacy = append(m.Legacy, held...)
-	m.LegacyOpaqueContent = l.Opaque()
+	m.LegacyOpaqueContent, m.LegacyUncarried = l.Opaque(), l.Uncarried()
 	ws := Warnings(l, subject)
 	if l.Tag() != nil {
 		ws = core.Warn(ws, core.WarnLegacyAPE, "APEv2 tag present; preserved")
@@ -89,27 +89,34 @@ func (l Layout) Entries(audioKind string) []core.NativeEntry {
 			out = append(out, core.NativeEntry{Kind: audioKind, Size: int(r.Len), Note: "the stream going on across a tag, kept in the essence"})
 			continue
 		}
-		out = append(out, r.entry())
+		out = append(out, r.entries()...)
 	}
 	return out
 }
 
-// entry describes r for the native view, a tag as legacy.
-func (r Region) entry() core.NativeEntry {
+// entries describe r for the native view, a tag as legacy, an APEv2 tag's items no reader takes
+// listed under it.
+func (r Region) entries() []core.NativeEntry {
 	switch r.Kind {
 	case KindAPEv2:
-		return core.NativeEntry{Kind: fmt.Sprintf("APEv%d", r.Tag.Version/1000), Size: int(r.Len),
-			Note: fmt.Sprintf("%d items, legacy, preserved", len(r.Tag.Items)) + core.UnparsedNote(int64(r.Tag.UnreadTail))}
+		var items []core.NativeEntry
+		for _, it := range r.Tag.Items {
+			if !ape.Carried(it) {
+				items = append(items, core.NotReadEntry(it.Key, len(it.Payload())))
+			}
+		}
+		return append([]core.NativeEntry{{Kind: fmt.Sprintf("APEv%d", r.Tag.Version/1000), Size: int(r.Len),
+			Note: fmt.Sprintf("%d items, legacy, preserved", len(r.Tag.Items)) + core.UnparsedNote(int64(r.Tag.UnreadTail)) + core.NotReadNote(len(items), "item")}}, items...)
 	case KindID3v1:
 		note := "legacy, preserved"
 		if r.Blocks > 1 {
 			note = fmt.Sprintf("%d stacked tags, legacy, preserved", r.Blocks)
 		}
-		return core.NativeEntry{Kind: "ID3v1", Size: int(r.Len), Note: note}
+		return []core.NativeEntry{{Kind: "ID3v1", Size: int(r.Len), Note: note}}
 	case KindLyrics3v1, KindLyrics3v2:
-		return core.NativeEntry{Kind: r.Kind.String(), Size: int(r.Len), Note: "legacy, preserved, not read"}
+		return []core.NativeEntry{{Kind: r.Kind.String(), Size: int(r.Len), Note: "legacy, preserved, not read"}}
 	default:
-		return core.NativeEntry{Kind: "trailing bytes", Size: int(r.Len), Note: "preserved"}
+		return []core.NativeEntry{{Kind: "trailing bytes", Size: int(r.Len), Note: "preserved"}}
 	}
 }
 

@@ -496,6 +496,15 @@ func UnparsedNote(n int64) string {
 	return fmt.Sprintf(", %d unparsed byte(s)", n)
 }
 
+// NotReadNote words, for a native view's note, how many of a legacy block's units (frames, items)
+// no reader takes, which the view lists under it ([NotReadEntry]); "" for none.
+func NotReadNote(n int, unit string) string {
+	if n <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(", %d %s(s) not read", n, unit)
+}
+
 // TrailingID3v1What is WarnTrailing's what for a preserved ID3v1 trailer.
 const TrailingID3v1What = "are an ID3v1 tag this format preserves but does not read"
 

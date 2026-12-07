@@ -612,13 +612,14 @@ func (s Stray) Clone() Stray {
 	return s
 }
 
-// Entries lists s for a native view, the stream starting at streamAt: the tag, unread of its bytes
-// unreadable, each tag chained behind it, and the bytes behind those up to the stream.
-func (s Stray) Entries(unread, streamAt int64) []core.NativeEntry {
+// Entries lists s for a native view, the stream starting at streamAt: the tag, with what reading it
+// could not take, each tag chained behind it, and the bytes behind those up to the stream.
+func (s Stray) Entries(read StrayRead, streamAt int64) []core.NativeEntry {
 	var out []core.NativeEntry
 	end := int64(len(s.Raw))
 	if end > 0 {
-		out = append(out, core.LeadingID3Entry(len(s.Raw), unread))
+		out = append(out, core.LeadingID3Entry(len(s.Raw), read.Unread, len(read.Frames)))
+		out = append(out, read.Frames...)
 		for _, n := range s.chained {
 			out, end = append(out, core.ChainedID3Entry(n)), end+n
 		}
@@ -756,12 +757,16 @@ func sizeFields(span core.LeadingSpan, flags byte, footer bool, n, extra int64) 
 // [Stray.Head] does. The warnings report each declared size that is not believed and the bytes ahead
 // of the stream; the tag's own is [Stray.Warning], stream naming the stream there and in the
 // refusals ([Stray.Refusals]). size, limit and maxElements bound the reads, and resolved stands for
-// the chain, as for [ReadFrontAll].
-func ReadFrontStray(src core.ReaderAtSized, size, limit int64, maxElements int, c core.Codec, stream string, resolved *core.LeadingChain) (s Stray, streamAt int64, ws []core.Warning, err error) {
+// the chain, as for [ReadFrontAll]. behind is what a rewrite may write past the end of the file, nil
+// for nothing: where the stream is found over src followed by it, or as much of it as keeps the reads
+// within limit, decides as over src alone what a rewrite that keeps the tags writes
+// ([Stray.keptOver], [Stray.writeSizes]).
+func ReadFrontStray(src core.ReaderAtSized, size, limit int64, maxElements int, c core.Codec, stream string, resolved *core.LeadingChain, behind []byte) (s Stray, streamAt int64, ws []core.Warning, err error) {
 	hdr, _, ok, err := frontHeader(src, 0, size, limit)
 	if err != nil || !ok {
 		return Stray{}, 0, nil, err
 	}
+	head := hdr
 	l, err := resolveFront(src, hdr, limit, maxElements, resolved)
 	if err != nil {
 		return Stray{}, 0, nil, err
@@ -806,27 +811,79 @@ func ReadFrontStray(src core.ReaderAtSized, size, limit int64, maxElements int, 
 		}
 		streamAt = at
 	}
+	// A rewrite of a stream whose tag store follows it writes past the end of the file, so the stream
+	// must be found where it is whatever lies there: detection is asked again over the file followed by
+	// such bytes. Its reads are windows of [core.ResyncWindow] at most, cut where the bytes end; under a
+	// limit less than that, as many follow the file as keep them within it.
+	var ext core.ReaderAtSized
+	n := int64(len(behind))
+	if limit < core.ResyncWindow {
+		n = min(n, max(limit-size, 0))
+	}
+	if n > 0 {
+		ext = bits.NewSegmentsReader(src, []bits.Segment{bits.Copy(0, size), bits.Lit(behind[:n])})
+	}
 	if keep {
+		if ext != nil {
+			if err = s.keptOver(ext, head, limit, maxElements, c, at, ok); err != nil {
+				return Stray{}, 0, nil, err
+			}
+		}
 		return s, streamAt, ws, nil
 	}
-	if err = s.writeSizes(src, l, limit, maxElements, streamAt, c); err != nil {
+	if err = s.writeSizes(src, ext, l, limit, maxElements, streamAt, c); err != nil {
 		return Stray{}, 0, nil, err
 	}
 	return s, streamAt, ws, nil
 }
 
+// keptOver sets the refusal of a rewrite that keeps the tags as the file holds them where, over ext,
+// the file followed by what a rewrite writes behind the stream, the chain resolves to a stream start
+// other than at, found as ok says: the tags would read otherwise behind the tag the rewrite writes.
+// head is the first tag's header. A read the limits refuse over ext refuses such a rewrite too, as
+// that refusal is classed; one that faults is an error.
+func (s *Stray) keptOver(ext core.ReaderAtSized, head []byte, limit int64, maxElements int, c core.Codec, at int64, ok bool) error {
+	l, err := resolveFront(ext, head, limit, maxElements, nil)
+	var at2 int64
+	ok2 := false
+	if err == nil {
+		at2, ok2, err = l.StrayStreamStart(ext, c)
+	}
+	switch {
+	case bits.IsFault(err):
+		return err
+	case err != nil:
+		s.refusal, s.class = fmt.Sprintf("where the %s stream is found behind a tag a rewrite writes past it is not known: %v", s.stream, err), waxerr.ErrInvalidData
+		if errors.Is(err, waxerr.ErrSizeTooLarge) {
+			s.class = waxerr.ErrSizeTooLarge
+		}
+	case ok2 != ok || at2 != at:
+		s.refusal, s.class = fmt.Sprintf("the %s stream is found where it is only as the file ends there: with a tag written behind the stream, as a rewrite writes one, the leading ID3v2 tag reads to elsewhere", s.stream), waxerr.ErrInvalidData
+	}
+	return nil
+}
+
 // writeSizes sets what a rewrite writes over the chain l ahead of c's stream, at streamAt: each tag
 // whose declared size is not believed with its true size; and, where the tags so written and the
-// bytes behind them would leave the stream where detection does not find it ([movedOnRewrite]), a
-// GEOB frame holding those bytes in the last tag that can take one ([keptHolder]), any tags behind
-// it in its object. Where none can, or the frame would overrun a size field, a rewrite that keeps
-// the tags is refused, as it is where a tag whose size it writes reads two ways that nothing tells
-// apart ([core.LeadingSpan.Unsure]); one in the GEOB's object is walked by no reading once written.
-// limit and maxElements bound the reads.
-func (s *Stray) writeSizes(src core.ReaderAtSized, l core.LeadingChain, limit int64, maxElements int, streamAt int64, c core.Codec) error {
+// bytes behind them would leave the stream where detection does not find it, in src or in ext, src
+// followed by what a rewrite writes behind the stream, nil for nothing ([movedOnRewrite]), a GEOB
+// frame holding those bytes in the last tag that can take one ([keptHolder]), any tags behind it in
+// its object. Where none can, or the frame would overrun a size field, a rewrite that keeps the tags
+// is refused, as it is where a tag whose size it writes reads two ways that nothing tells apart
+// ([core.LeadingSpan.Unsure]); one in the GEOB's object is walked by no reading once written. limit
+// and maxElements bound the reads.
+func (s *Stray) writeSizes(src, ext core.ReaderAtSized, l core.LeadingChain, limit int64, maxElements int, streamAt int64, c core.Codec) error {
 	moved, err := movedOnRewrite(src, l, c, streamAt)
 	if err != nil {
 		return err
+	}
+	if !moved && ext != nil {
+		// Over ext a read the limits refuse leaves where the stream is found unknown, as moved.
+		m, err := movedOnRewrite(ext, l, c, streamAt)
+		if bits.IsFault(err) {
+			return err
+		}
+		moved = m || err != nil
 	}
 	tags := l.Tags
 	var hold []sizeField

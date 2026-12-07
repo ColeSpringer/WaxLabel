@@ -27,7 +27,7 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 	d := &doc{}
 
 	// Stray leading ID3v2, preserved.
-	stray, flacStart, warnings, err := id3.ReadFrontStray(src, size, limit, opts.Limits.MaxElements, Codec{}, "FLAC", opts.Leading)
+	stray, flacStart, warnings, err := id3.ReadFrontStray(src, size, limit, opts.Limits.MaxElements, Codec{}, "FLAC", opts.Leading, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -126,14 +126,17 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 
 	// Legacy tags into family entries (not canonical), the tail's then the leading ID3v2's; conflicts
 	// flagged. Their content goes in file order. Opaque when either holds content the entries cannot
-	// carry, or bytes follow the leading tag, that a strip cannot prove redundant.
+	// carry, or bytes follow the leading tag, that a strip cannot prove redundant; uncarried where
+	// nothing carries it.
 	media.Tags, media.Families = projectComments(d.comments)
 	tailWarnings, audioLen := d.layout.Project(media, d.audioStart, "after the FLAC stream")
 	lead := id3.LegacyV2Families(media.Tags, stray, maxElements)
-	d.leadingUnread = lead.Unread
+	d.strayRead = lead.Read
 	media.Families = append(media.Families, lead.Families...)
 	media.Legacy = slices.Concat(lead.Content, media.Legacy)
-	media.LegacyOpaqueContent = media.LegacyOpaqueContent || lead.Opaque || d.flacStart > int64(len(d.stray.Raw))
+	behind := d.flacStart > int64(len(d.stray.Raw))
+	media.LegacyOpaqueContent = media.LegacyOpaqueContent || lead.Opaque || behind
+	media.LegacyUncarried = media.LegacyUncarried || lead.Uncarried || behind
 	if w, ok := d.stray.Warning(d.layout.StripRefusal()); ok {
 		warnings = slices.Insert(warnings, 0, w)
 	}

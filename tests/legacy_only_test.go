@@ -488,6 +488,94 @@ func TestLegacyAPECoverContent(t *testing.T) {
 	}
 }
 
+// Legacy content no accessor returns is reported apart from what LegacyContent returns: a stray
+// tag's rating, the image a chapter holds, its unreadable bytes, a tag chained behind it and bytes
+// kept with it, and a legacy APEv2 tag's binary item, a cover of it that does not decode, a text item
+// whose name no key takes, and a Lyrics3 block, are uncarried, while a stray tag's cover, chapters,
+// synced lyrics and qualified comments and a legacy APEv2 tag's cover are opaque alone. A WavPack
+// store's own binary item is no legacy content. Opaque content a strip cannot prove redundant, lint
+// --fix keeps the containers holding it.
+func TestUncarriedLegacyContent(t *testing.T) {
+	title := testfile.TextFrame(3, "TIT2", "Sample Title")
+	chapImage := testfile.ID3Frame(3, "CHAP", slices.Concat([]byte("ch0\x00"), testfile.BE32(0), testfile.BE32(1000),
+		[]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, testfile.TextFrame(3, "TIT2", "Intro"),
+		testfile.FrontCover("image/png", testfile.PNG())))
+	dirty := make([]byte, 40)
+	copy(dirty[30:], "JUNK")
+	cover := apeTagBinaryItem("Cover Art (Front)", slices.Concat([]byte("cover.png\x00"), testfile.PNG()))
+	flac, ogg, wv, mp3 := readFixture(t, sampleFLAC), readFixture(t, sampleOgg), readFixture(t, sampleWV), mp3Audio(t)
+	for _, c := range []struct {
+		name              string
+		src               []byte
+		opaque, uncarried bool
+	}{
+		{"a stray tag of values", slices.Concat(testfile.ID3v2(3, title), flac), false, false},
+		{"a stray tag's cover, chapters, synced lyrics and qualified text", slices.Concat(strayContentTag(), flac), true, false},
+		{"a legacy APEv2 tag's cover", slices.Concat(mp3, cover), true, false},
+		{"a stray tag's rating", slices.Concat(testfile.ID3v2(3, title, testfile.ID3Frame(3, "POPM", []byte("me@example.com\x00\xC8"))), flac), true, true},
+		{"a stray tag's chapter holding an image", slices.Concat(testfile.ID3v2(3, chapImage), flac), true, true},
+		{"a stray tag's unreadable bytes", slices.Concat(testfile.ID3v2(3, title, dirty), wv), true, true},
+		{"a tag chained behind a stray one", slices.Concat(testfile.ID3v2(3, title), testfile.ID3v2(3, title), ogg), true, true},
+		{"bytes behind a stray tag, FLAC", slices.Concat(testfile.ID3v2(3, title), leadingGap, flac), true, true},
+		{"bytes behind a stray tag, Ogg", slices.Concat(testfile.ID3v2(3, title), leadingGap, ogg), true, true},
+		{"bytes behind a stray tag, WavPack", slices.Concat(testfile.ID3v2(3, title), leadingGap, wv), true, true},
+		{"a legacy APEv2 tag's binary item", slices.Concat(mp3, apeTagBinaryItem("Extra", []byte{1, 2, 3})), true, true},
+		{"a legacy APEv2 cover that does not decode", slices.Concat(mp3, apeTagBinaryItem("Cover Art (Front)", []byte("no name"))), true, true},
+		{"a legacy APEv2 text item whose name no key takes", slices.Concat(mp3, apeTagItems(apeItem{"Odd~Name", []byte("value"), false})), true, true},
+		{"a Lyrics3 block behind MP3", slices.Concat(mp3, testfile.Lyrics3v1("la la la")), true, true},
+		{"a Lyrics3 block behind WavPack", slices.Concat(wv, testfile.Lyrics3v1("la la la")), true, true},
+		{"a WavPack store's binary item", slices.Concat(readFixture(t, notagsWV), apeTagBinaryItem("Extra", []byte{1, 2, 3})), false, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, c.src)
+			if doc.HasOpaqueLegacyContent() != c.opaque || doc.HasUncarriedLegacyContent() != c.uncarried {
+				t.Fatalf("opaque %v, uncarried %v; want %v, %v", doc.HasOpaqueLegacyContent(), doc.HasUncarriedLegacyContent(), c.opaque, c.uncarried)
+			}
+			if fixed := mustParseBytes(t, applyLintFix(t, c.src)); fixed.HasOpaqueLegacyContent() != c.opaque || fixed.HasUncarriedLegacyContent() != c.uncarried {
+				t.Errorf("after lint --fix: opaque %v, uncarried %v; want the content kept", fixed.HasOpaqueLegacyContent(), fixed.HasUncarriedLegacyContent())
+			}
+		})
+	}
+}
+
+// The native view lists, block by block, the legacy content no accessor returns: under a stray tag
+// each frame no reader carries whole, under a legacy APEv2 tag each item no reader takes, its cover
+// aside, the block's note counting them; and a tag chained behind a stray one, which is not read.
+func TestNativeViewNamesUncarriedLegacyContent(t *testing.T) {
+	title := testfile.TextFrame(3, "TIT2", "Sample Title")
+	popm := testfile.ID3Frame(3, "POPM", []byte("me@example.com\x00\xC8"))
+	priv := testfile.ID3Frame(3, "PRIV", []byte("owner\x00data"))
+	lead := testfile.ID3v2(3, title, popm, priv, popm)
+	ape := apeTagItems(apeItem{"Album", []byte("Ape Album"), false}, apeItem{"Extra", []byte{1, 2, 3}, true},
+		apeItem{"Cover Art (Front)", slices.Concat([]byte("cover.png\x00"), testfile.PNG()), true}, apeItem{"Odd~Name", []byte("v"), false})
+	entries := func(doc *wl.Document, from, n int) []wl.NativeEntry {
+		t.Helper()
+		native := doc.Native().Describe()
+		if from+n > len(native) {
+			t.Fatalf("native view %+v has no entries %d to %d", native, from, from+n-1)
+		}
+		return native[from : from+n]
+	}
+	flac := mustParseBytes(t, slices.Concat(lead, readFixture(t, sampleFLAC)))
+	if got, want := entries(flac, 0, 4), []wl.NativeEntry{
+		{Kind: "ID3v2", Size: len(lead), Note: "leading, legacy, preserved, 3 frame(s) not read"},
+		{Kind: "  POPM", Size: 16, Note: "not read"}, {Kind: "  PRIV", Size: 10, Note: "not read"}, {Kind: "  POPM", Size: 16, Note: "not read"},
+	}; !slices.Equal(got, want) {
+		t.Errorf("stray tag: %+v, want %+v", got, want)
+	}
+	wv := mustParseBytes(t, slices.Concat(testfile.ID3v2(3, title), lead, readFixture(t, sampleWV)))
+	if got := entries(wv, 1, 1)[0]; got.Note != "leading, chained, preserved, not read" {
+		t.Errorf("chained tag: %+v, want it not read", got)
+	}
+	mp3 := mustParseBytes(t, slices.Concat(mp3Audio(t), ape))
+	if got, want := entries(mp3, 1, 3), []wl.NativeEntry{
+		{Kind: "APEv2", Size: len(ape), Note: "4 items, legacy, preserved, 2 item(s) not read"},
+		{Kind: "  Extra", Size: 3, Note: "not read"}, {Kind: "  Odd~Name", Size: 1, Note: "not read"},
+	}; !slices.Equal(got, want) {
+		t.Errorf("legacy APEv2 tag: %+v, want %+v", got, want)
+	}
+}
+
 // The legacy content a Document returns is the caller's: changing it changes nothing a later call
 // returns.
 func TestLegacyContentIsDetached(t *testing.T) {
@@ -740,8 +828,8 @@ func TestTwoLegacyAPETagsNameTheirPlace(t *testing.T) {
 // empty one as no tag.
 func TestStrayTagShorterThanAHeader(t *testing.T) {
 	for _, raw := range [][]byte{[]byte("I"), []byte("ID3"), []byte("ID3\x04\x00\x00\x00\x00\x00")} {
-		if v := id3.LegacyV2Families(tag.NewTagSet(), id3.Stray{Raw: raw}, 0); !v.Opaque || v.Unread != int64(len(raw)) || v.Families != nil {
-			t.Errorf("%d byte(s): view %+v, want opaque and every byte unread", len(raw), v)
+		if v := id3.LegacyV2Families(tag.NewTagSet(), id3.Stray{Raw: raw}, 0); !v.Opaque || !v.Uncarried || v.Read.Unread != int64(len(raw)) || v.Families != nil {
+			t.Errorf("%d byte(s): view %+v, want opaque, uncarried and every byte unread", len(raw), v)
 		}
 	}
 	if v := id3.LegacyV2Families(tag.NewTagSet(), id3.Stray{}, 0); !reflect.DeepEqual(v, id3.LegacyV2View{}) {

@@ -2482,15 +2482,18 @@ func TestWholeWavPackStreamJoinedAheadIsTheStart(t *testing.T) {
 // A stream whose header states no end is whole where its units chain whole up to the next stream, as
 // a FLAC stream of no total is where its last frame is whole: notags.flac with its total cleared
 // ahead of sample.flac, a 3.97 Monkey's Audio stream, whose end only its seek table places, ahead of
-// notags.ape, an SV7 stream counting no frames ahead of another, and notags.wv's blocks with an
-// unknown total ahead of sample.wv. Each stays the start, a strip keeps both, and an edit keeps both
-// together, the FLAC's frames on, past the metadata it rewrites.
+// notags.ape, an SV7 stream counting no frames ahead of another, the sample count behind its last
+// frame running on into the next word or not, a frame draining the decoder's delay behind it or not,
+// and notags.wv's blocks with an unknown total ahead of sample.wv. Each stays the start, a strip
+// keeps both, and an edit keeps both together, the FLAC's frames on, past the metadata it rewrites.
 func TestStreamStatingNoEndIsWholeUpToTheNext(t *testing.T) {
 	flac := slices.Clone(readFixture(t, notagsFLAC))
 	flac[21] &= 0xF0
 	copy(flac[22:26], make([]byte, 4))
-	sv7 := mpcSV7Stream(40, 1)
-	copy(sv7[4:8], make([]byte, 4))
+	sv7, sv7Short, sv7Drained := mpcSV7Stream(40, 1), mpcSV7Stream(10, 1), sv7Stream(gapless(mpcSV7(10, 0), 1000), 10, 1)
+	for _, s := range [][]byte{sv7, sv7Short, sv7Drained} {
+		copy(s[4:8], make([]byte, 4))
+	}
 	notags := readFixture(t, "../testdata/notags.wv")
 	blocks := unitStarts("WavPack", notags)
 	wv := slices.Clone(notags[:blocks[len(blocks)-1]+8+int(binary.LittleEndian.Uint32(notags[blocks[len(blocks)-1]+4:]))])
@@ -2504,6 +2507,8 @@ func TestStreamStatingNoEndIsWholeUpToTheNext(t *testing.T) {
 		{"FLAC of no total, sample.flac", flac, readFixture(t, sampleFLAC), nil, slices.Concat(flac[frames:], readFixture(t, sampleFLAC))},
 		{"Monkey's Audio 3.97, notags.ape", legacyAPEStream(4, 3000, 1), readFixture(t, notagsAPE), nil, nil},
 		{"SV7 of no count, another", sv7, mpcSV7Stream(30, 2), nil, nil},
+		{"SV7 of no count, its last frame's count in the next word, another", sv7Short, mpcSV7Stream(30, 2), nil, nil},
+		{"SV7 of no count, a frame draining the delay behind its last, another", sv7Drained, mpcSV7Stream(30, 2), nil, nil},
 		{"WavPack of an unknown total, sample.wv", wv, sample, nil, slices.Concat(wv, sample[:len(sample)-213])},
 	} {
 		if c.kept == nil {
@@ -3261,6 +3266,201 @@ func TestStaleMarkerInAStrayTagIsNoStreamStart(t *testing.T) {
 				lead := declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title"), fill, s.data[:8], fill), over)
 				keepsTheStream(t, slices.Concat(lead, s.data), s.data, false)
 			})
+		}
+	}
+}
+
+// Bytes between a stray tag and the stream that hold a marker of the stream's format leave the stream
+// where detection finds it by the bytes behind that marker, which a rewrite need not keep: an SV8
+// marker whose first packet runs past the end of the file is passed over, until the tag a rewrite
+// writes behind the stream lets that packet fit. A rewrite that keeps the tag holds those bytes in a
+// frame of it, the stream right behind it; where no tag can hold them, a tag of an undefined version
+// here, it is refused and a legacy strip is written. Either output reads back.
+func TestStaleMarkerAheadOfTheStreamIsHeldInTheTag(t *testing.T) {
+	stream := []byte("MPCKSH\x0f0000\b1000000") // an SH packet of 15 bytes and nothing behind it
+	ahead := []byte("0MPCK")
+	for _, c := range []struct {
+		name string
+		tag  []byte
+		held bool
+	}{
+		{"an undefined version", []byte("ID300000000"), false},
+		{"ID3v2.3", declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title")), 1<<20), true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			src := slices.Concat(c.tag, ahead, stream)
+			doc := mustParseBytes(t, src)
+			if doc.Format() != wl.FormatMusepack || aheadOfStream(t, doc) != len(src)-len(stream) {
+				t.Fatalf("format %v, %d bytes ahead of the stream; want Musepack at %d", doc.Format(), aheadOfStream(t, doc), len(src)-len(stream))
+			}
+			plan, err := doc.Edit().Set(tag.Album, "Edited").Prepare()
+			if !c.held {
+				if !errors.Is(err, waxerr.ErrInvalidData) || doc.Capabilities().StripOnlyReason() == nil {
+					t.Fatalf("an edit keeping the tag: %v, strip-only %v; want it refused and a strip written", err, doc.Capabilities().StripOnlyReason())
+				}
+				if plan, err = doc.Edit().Set(tag.Album, "Edited").Prepare(wl.WithLegacyPolicy(wl.LegacyStrip)); err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+			out := applyToBytes(t, src, plan)
+			back := mustParseBytes(t, out)
+			if back.Fields().Album != "Edited" || !essenceOf(t, out).Equal(essenceOf(t, src)) {
+				t.Errorf("the output reads album %q; want the edit and the stream's digest", back.Fields().Album)
+			}
+			if c.held && (!bytes.Contains(out, ahead) || aheadOfStream(t, back) != bytes.Index(out, stream)) {
+				t.Errorf("the output holds the bytes ahead %v, the stream at %d; want them held, the stream at %d", bytes.Contains(out, ahead),
+					aheadOfStream(t, back), bytes.Index(out, stream))
+			}
+		})
+	}
+}
+
+// A WavPack stream holds a whole block: a block whose marker or size is damaged is the stream's where
+// the block it leads into is the stream's too. Behind a stray tag that declares more than the file
+// holds, a damaged block whose only witness is a "wvpk" header past the audio, declaring 808 MB and
+// running on into the APE tag behind it, which a rewrite replaces, is no stream: the parse refuses the
+// file, as it refuses a damaged first block that leads into no block.
+func TestDamagedBlockWitnessedOnlyPastTheAudioIsNoStream(t *testing.T) {
+	src := []byte("ID3000000000000000\x10\x04\x0000000\x00\x00\x00\x0000008A020000wvpk0000\x10\x04\x0000000\x00\x00\x00\x0000008002APETAGEX00000\x00\x00\x000000000A00000000")
+	if _, err := wl.Parse(context.Background(), wl.BytesSource(src)); !errors.Is(err, waxerr.ErrInvalidData) {
+		t.Errorf("parse error %v, want invalid data", err)
+	}
+}
+
+// A WavPack stream whose first block states a size past the end of the file, read short to the block
+// it leads into, reads otherwise once the bytes it states are there: a rewrite whose output holds them
+// from where the stream starts, the tag it writes behind the stream then read as the block's, is
+// refused; one whose output ends short of them goes ahead and reads back, the block still read short,
+// as does a no-op. Any rewrite of the first file holds them; notags.wv stating 0x30303030 bytes is
+// rewritten; stating 1000 bytes past its end, it takes an edit of its album, not one adding a cover of
+// 4 KiB.
+func TestWavPackFirstBlockStatingPastTheFileIsRewrittenShortOfIt(t *testing.T) {
+	src := []byte("ID300000000wvpk9\x00\x00\x00\x10\x04000000000000000A00000000000000\x10\x040000000000000000000000")
+	doc := mustParseBytes(t, src)
+	if doc.Format() != wl.FormatWavPack {
+		t.Fatalf("format %v, want WavPack", doc.Format())
+	}
+	if _, err := doc.Edit().Set(tag.Album, "Edited").Prepare(); !errors.Is(err, waxerr.ErrInvalidData) {
+		t.Errorf("an edit: %v; want it refused", err)
+	}
+	if plan, err := doc.Edit().Prepare(); err != nil || !plan.IsNoOp() {
+		t.Errorf("a no-op: %v; want it planned", err)
+	}
+
+	notags := readFixture(t, "../testdata/notags.wv")
+	stating := func(n int) []byte {
+		b := slices.Clone(notags)
+		binary.LittleEndian.PutUint32(b[4:], uint32(n-8))
+		return b
+	}
+	cover := slices.Concat(testfile.JPEG(), make([]byte, 4<<10))
+	for _, c := range []struct {
+		name  string
+		src   []byte
+		edit  func(*wl.Editor) *wl.Editor
+		takes bool
+	}{
+		{"stating 0x30303030 bytes, an album", stating(0x30303038), func(e *wl.Editor) *wl.Editor { return e.Set(tag.Album, "Edited") }, true},
+		{"stating 0x30303030 bytes, a cover", stating(0x30303038), func(e *wl.Editor) *wl.Editor {
+			return e.AddPicture(wl.Picture{Type: wl.PicFrontCover, Data: cover})
+		}, true},
+		{"stating 1000 bytes past its end, an album", stating(len(notags) + 1000), func(e *wl.Editor) *wl.Editor { return e.Set(tag.Album, "Edited") }, true},
+		{"stating 1000 bytes past its end, a cover", stating(len(notags) + 1000), func(e *wl.Editor) *wl.Editor {
+			return e.AddPicture(wl.Picture{Type: wl.PicFrontCover, Data: cover})
+		}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, c.src)
+			if doc.Capabilities().ReadOnly {
+				t.Fatalf("read-only: %v; want a rewrite planned where its output ends short of the block", doc.Capabilities().ReadOnlyReason())
+			}
+			plan, err := c.edit(doc.Edit()).Prepare(wl.WithVerifyEssence())
+			if !c.takes {
+				if !errors.Is(err, waxerr.ErrInvalidData) {
+					t.Errorf("the edit: %v; want it refused", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := applyToBytes(t, c.src, plan)
+			if back := mustParseBytes(t, out); !essenceOf(t, out).Equal(essenceOf(t, c.src)) || back.Properties().First().TotalSamples != doc.Properties().First().TotalSamples {
+				t.Errorf("read back %+v; want the stream as the file holds it", back.Properties().First())
+			}
+		})
+	}
+}
+
+// A stray tag whose declared size ends on a WavPack marker inside the stream's first block, kept as
+// the file holds it, finds the stream at that block only as the file ends: a "wvpk" header the end of
+// the file cuts, behind the stream, comes whole once a rewrite writes the APE tag behind it, and the
+// tag then reads to the marker inside the block. A rewrite that keeps the tag is refused, and a
+// legacy strip is written and reads back.
+func TestStrayTagFoundOnlyAsTheFileEndsIsStrippedNotKept(t *testing.T) {
+	src := []byte("ID3\x040A\x00\x00\x00$0wvpk0\x00\x00\x00\x10\x040000000000000000000000000wvpk0000\x10\x04000000000000wvpk0000\x10\x04")
+	doc := mustParseBytes(t, src)
+	if doc.Format() != wl.FormatWavPack || aheadOfStream(t, doc) != 11 {
+		t.Fatalf("format %v, %d bytes ahead of the stream; want WavPack at 11", doc.Format(), aheadOfStream(t, doc))
+	}
+	if _, err := doc.Edit().Set(tag.Album, "Edited").Prepare(); !errors.Is(err, waxerr.ErrInvalidData) || doc.Capabilities().StripOnlyReason() == nil {
+		t.Fatalf("an edit keeping the tag: %v; want it refused and a strip written", err)
+	}
+	plan, err := doc.Edit().Set(tag.Album, "Edited").Prepare(wl.WithLegacyPolicy(wl.LegacyStrip))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if back := mustParseBytes(t, applyToBytes(t, src, plan)); back.Fields().Album != "Edited" {
+		t.Errorf("the strip reads album %q, want the edit", back.Fields().Album)
+	}
+}
+
+// A stray tag kept with bytes between it and the stream, under an allocation limit below the window
+// detection reads, is written as under the default limits: the check that a tag written behind the
+// stream leaves it found where it is reads within the limit, as the parse does. That holds for a tag
+// of a true size behind zeros, kept as it is, and for one declaring a size past the end of the file
+// behind other bytes, its size written true. The output reads back with the edit and the tag.
+func TestStrayTagKeptUnderALimitBelowAWindow(t *testing.T) {
+	tg := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title"))
+	for _, name := range []string{"notags.ape", "notags.wv", "chapters.mpc"} {
+		audio := readFixture(t, filepath.Join("..", "testdata", name))
+		for _, c := range []struct {
+			shape string
+			src   []byte
+		}{
+			{"true size", slices.Concat(tg, make([]byte, 100), audio)},
+			{"size past the end", slices.Concat(declaring(tg, 1<<20), bytes.Repeat([]byte{0xAA}, 100), audio)},
+		} {
+			want, err := mustParseBytes(t, c.src).Edit().Set(tag.Album, "Edited").Prepare()
+			if err != nil {
+				t.Fatalf("%s, %s: %v", name, c.shape, err)
+			}
+			for _, kib := range []int64{24, 40, 60} {
+				if int64(len(audio)) > kib<<10 {
+					continue // the stream's first block or header is over the limit
+				}
+				t.Run(fmt.Sprintf("%s, %s, %d KiB", name, c.shape, kib), func(t *testing.T) {
+					doc, err := wl.Parse(context.Background(), bytes.NewReader(c.src), wl.WithLimits(wl.Limits{MaxAllocBytes: kib << 10}))
+					if err != nil {
+						t.Fatal(err)
+					}
+					plan, err := doc.Edit().Set(tag.Album, "Edited").Prepare()
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !slices.Equal(plan.Report().Operations, want.Report().Operations) {
+						t.Errorf("operations %v; want %v, as under the default limits", plan.Report().Operations, want.Report().Operations)
+					}
+					back := mustParseBytes(t, applyToBytes(t, c.src, plan))
+					if back.Fields().Album != "Edited" || !slices.ContainsFunc(back.Families(), func(f wl.FamilyValue) bool {
+						return f.Family == wl.FamilyID3v2 && f.Legacy && f.Key == tag.Title && slices.Equal(f.Values, []string{"Tag Title"})
+					}) {
+						t.Errorf("read back album %q, families %+v; want the edit and the stray tag's title", back.Fields().Album, back.Families())
+					}
+				})
+			}
 		}
 	}
 }
@@ -4096,15 +4296,18 @@ func TestEveryChainedTagOfAWrongSizeIsReported(t *testing.T) {
 
 // A parse walks the stream behind a tag whose declared size is in doubt once: the parser takes the
 // chain detection resolved, where each resolved it. 4 MiB of MPEG frames behind a tag past the end
-// of the file take 68 reads to resolve the chain alone, and the parse, which estimates their
-// length, 80, where it took 148.
+// of the file take 68 reads to resolve the chain alone, and the parse, which takes their length from
+// the Info header ahead of them, 79.
 func TestParseResolvesTheLeadingChainOnce(t *testing.T) {
 	frame := make([]byte, 417)
 	copy(frame, []byte{0xFF, 0xFB, 0x90, 0x00})
 	for i := 4; i < len(frame); i++ {
 		frame[i] = byte(i*7 + 1)
 	}
-	stream := bytes.Repeat(frame, (4<<20)/len(frame))
+	n := (4 << 20) / len(frame)
+	stream := slices.Concat(mp3InfoStream(0, 128, 576, 1080), bytes.Repeat(frame, n))
+	binary.BigEndian.PutUint32(stream[44:], uint32(n))
+	binary.BigEndian.PutUint32(stream[48:], uint32(len(stream)))
 	src := slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title")), len(stream)+1000), stream)
 	walk := &countingSource{ReaderAtSized: core.BytesSource(src)}
 	if _, err := core.ResolveLeading(walk, id3.Leading(bits.DefaultLimits), src[:10]); err != nil {
@@ -4116,5 +4319,29 @@ func TestParseResolvesTheLeadingChainOnce(t *testing.T) {
 	}
 	if parse.reads >= walk.reads*3/2 {
 		t.Errorf("the parse made %d reads, the chain's resolution alone %d; want it resolved once", parse.reads, walk.reads)
+	}
+}
+
+// A stray tag kept ahead of a WavPack stream, its declared size ending at a block far into the stream,
+// is resolved by a parse once over the file and once more over the file followed by what a rewrite
+// writes behind the stream ([id3.ReadFrontStray]): beyond the reads the stream alone takes, the parse
+// makes fewer than two and a half resolutions' worth.
+func TestParseResolvesAKeptStrayChainOnceMore(t *testing.T) {
+	const n = 500
+	stream := wvStream(n, 1|wvRate44k, 4410, n*4410, 8<<10)
+	src := slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title")), 400*len(stream)/n), stream)
+	walk := &countingSource{ReaderAtSized: core.BytesSource(src)}
+	l, err := core.ResolveLeading(walk, id3.Leading(bits.DefaultLimits), src[:10])
+	if err != nil || len(l.Tags) != 1 || !l.Tags[0].AtStream {
+		t.Fatalf("chain %+v, error %v; want one tag, kept, read to where the stream starts", l.Tags, err)
+	}
+	bare, parse := &countingSource{ReaderAtSized: core.BytesSource(stream)}, &countingSource{ReaderAtSized: core.BytesSource(src)}
+	for _, s := range []*countingSource{bare, parse} {
+		if _, err := wl.Parse(context.Background(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if extra := parse.reads - bare.reads; extra >= walk.reads*5/2 {
+		t.Errorf("the parse made %d reads more than the stream alone, the chain's resolution %d; want it resolved twice at most", extra, walk.reads)
 	}
 }

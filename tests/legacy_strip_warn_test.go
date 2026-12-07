@@ -428,10 +428,8 @@ func TestMP3EveryLegacyShape(t *testing.T) {
 // file, so an APE tag between two concatenated streams leaves the second in the essence, kept around
 // the tag, and a tag filling the MP3 resync window hides nothing from it. Each shape parses, strips
 // under the essence check and re-reads to the digest of the stripped file, which a plain edit, which
-// keeps the tags, shares; a long second stream costs a few reads, not a walk of its frames, which
-// only the length of a stream of mixed bitrates takes, so the long rows open with a headed stream
-// of one bitrate. The ID3 tags between two joined files are no tail tags: they stay in the audio
-// with both streams, reported by their count, whether or not the last tag is stripped.
+// keeps the tags, shares. The ID3 tags between two joined files are no tail tags: they stay in the
+// audio with both streams, reported by their count, whether or not the last tag is stripped.
 func TestLegacyStripKeepsTheAudioEnd(t *testing.T) {
 	mp3, aac := readFixture(t, notagsMP3), readFixture(t, notagsAAC)
 	headed := mp3VBRStream(40, 40)
@@ -447,72 +445,64 @@ func TestLegacyStripKeepsTheAudioEnd(t *testing.T) {
 		audio  []byte   // what its essence covers
 		strip  []byte   // what the strip leaves
 		ape    bool     // the APE tag is a legacy tail tag, in the family view
-		reads  int      // most reads a parse may make, 0 for no bound
 		native []string // the native view's entries
 		warn   []string // how its trailing-bytes warnings begin, in order
 	}{
-		{"mp3: a tag between two streams", slices.Concat(mp3, ape, mp3, v1), slices.Concat(mp3, mp3), slices.Concat(mp3, mp3), true, 0,
+		{"mp3: a tag between two streams", slices.Concat(mp3, ape, mp3, v1), slices.Concat(mp3, mp3), slices.Concat(mp3, mp3), true,
 			[]string{"MPEG audio", "APEv2", "MPEG audio", "ID3v1"}, []string{"16482 byte(s) after an APE tag are audio"}},
-		{"aac: a tag between two streams", slices.Concat(aac, ape, aac, v1), slices.Concat(aac, aac), slices.Concat(aac, aac), true, 0,
+		{"aac: a tag between two streams", slices.Concat(aac, ape, aac, v1), slices.Concat(aac, aac), slices.Concat(aac, aac), true,
 			[]string{"ADTS audio", "APEv2", "ADTS audio", "ID3v1"}, []string{"23548 byte(s) after an APE tag are audio"}},
-		{"mp3: a tag before a long second stream", slices.Concat(headed, ape, long, v1), slices.Concat(headed, long), slices.Concat(headed, long), true, 64,
+		{"mp3: a tag before a long second stream", slices.Concat(headed, ape, long, v1), slices.Concat(headed, long), slices.Concat(headed, long), true,
 			[]string{"MPEG audio", "APEv2", "MPEG audio", "ID3v1"}, []string{fmt.Sprintf("%d byte(s) after an APE tag are audio", len(long))}},
 		{"mp3: a tag filling the resync window", slices.Concat(mp3Frames(40), apeTag(map[string]string{"Title": strings.Repeat("x", 100<<10)}), trailerJunk(10)),
-			mp3Frames(40), slices.Concat(mp3Frames(40), trailerJunk(10)), true, 0,
+			mp3Frames(40), slices.Concat(mp3Frames(40), trailerJunk(10)), true,
 			[]string{"MPEG audio", "APEv2", "trailing bytes"}, []string{"10 byte(s) after the MPEG stream belong to no tag"}},
 		// The count of the first stream ends at a tag the second goes on behind, as cat leaves two
 		// tagged files: the tags between stay in the audio and are counted, whether they lie in the
 		// resync window before the tags at the end or before it.
-		{"mp3: an ID3v1 tag between two streams", slices.Concat(mp3, v1, mp3, v1), slices.Concat(mp3, v1, mp3), slices.Concat(mp3, v1, mp3), false, 0,
+		{"mp3: an ID3v1 tag between two streams", slices.Concat(mp3, v1, mp3, v1), slices.Concat(mp3, v1, mp3), slices.Concat(mp3, v1, mp3), false,
 			[]string{"MPEG audio", "ID3v1"}, []string{"1 ID3 tag(s) between joined MPEG streams"}},
 		{"mp3: two ffmpeg-made files", slices.Concat(lead, mp3, lead, mp3, v1), slices.Concat(mp3, lead, mp3),
-			slices.Concat(lead, mp3, lead, mp3), false, 0,
+			slices.Concat(lead, mp3, lead, mp3), false,
 			[]string{"ID3v2.4", "MPEG audio", "ID3v1"}, []string{"1 ID3 tag(s) between joined MPEG streams"}},
 		{"mp3: two ffmpeg-made files, the second long", slices.Concat(lead, headed, lead, long, v1), slices.Concat(headed, lead, long),
-			slices.Concat(lead, headed, lead, long), false, 64,
+			slices.Concat(lead, headed, lead, long), false,
 			[]string{"ID3v2.4", "MPEG audio", "ID3v1"}, []string{"1 ID3 tag(s) between joined MPEG streams"}},
 		// The resync window opens 34 bytes before the tag, inside the first stream's last frame.
 		{"mp3: two ffmpeg-made files, the join at the window's start", slices.Concat(lead, mp3, lead, mp3Frames(157)),
-			slices.Concat(mp3, lead, mp3Frames(157)), slices.Concat(lead, mp3, lead, mp3Frames(157)), false, 0,
+			slices.Concat(mp3, lead, mp3Frames(157)), slices.Concat(lead, mp3, lead, mp3Frames(157)), false,
 			[]string{"ID3v2.4", "MPEG audio"}, []string{"1 ID3 tag(s) between joined MPEG streams"}},
 		// With no VBR header the frames in the window pass the tag the second file opens with.
 		{"mp3: two files without a VBR header", slices.Concat(mp3Frames(40), lead, mp3Frames(40), trailerJunk(10)),
-			slices.Concat(mp3Frames(40), lead, mp3Frames(40)), slices.Concat(mp3Frames(40), lead, mp3Frames(40), trailerJunk(10)), false, 0,
+			slices.Concat(mp3Frames(40), lead, mp3Frames(40)), slices.Concat(mp3Frames(40), lead, mp3Frames(40), trailerJunk(10)), false,
 			[]string{"MPEG audio", "trailing bytes"},
 			[]string{"10 byte(s) after the MPEG stream belong to no tag", "1 ID3 tag(s) between joined MPEG streams"}},
 		// The frame walk goes on past the tag the second file opens with, as the frames after it are
 		// the same stream's, and past every such tag after it.
 		{"aac: two ffmpeg-made files", slices.Concat(lead, aac, lead, aac, v1), slices.Concat(aac, lead, aac),
-			slices.Concat(lead, aac, lead, aac), false, 0,
+			slices.Concat(lead, aac, lead, aac), false,
 			[]string{"ID3v2.4", "ADTS audio", "ID3v1"}, []string{"1 ID3 tag(s) between joined ADTS streams"}},
 		{"aac: three ffmpeg-made files", slices.Concat(lead, aac, lead, aac, lead, aac, v1), slices.Concat(aac, lead, aac, lead, aac),
-			slices.Concat(lead, aac, lead, aac, lead, aac), false, 0,
+			slices.Concat(lead, aac, lead, aac, lead, aac), false,
 			[]string{"ID3v2.4", "ADTS audio", "ID3v1"}, []string{"2 ID3 tag(s) between joined ADTS streams"}},
 		{"aac: an ID3v1 and an ID3v2 tag between two streams", slices.Concat(aac, v1, lead, aac, v1), slices.Concat(aac, v1, lead, aac),
-			slices.Concat(aac, v1, lead, aac), false, 0,
+			slices.Concat(aac, v1, lead, aac), false,
 			[]string{"ADTS audio", "ID3v1"}, []string{"2 ID3 tag(s) between joined ADTS streams"}},
 		// The first stream's count holds over the file, where a single frame follows it before the tag,
 		// and not over it without the tag, where the frames after the tag go on from that frame.
 		{"mp3: one frame, then a tag the stream goes on past", slices.Concat(mp3, mp3Frames(1), ape, mp3Frames(39), v1),
-			slices.Concat(mp3, mp3Frames(40)), slices.Concat(mp3, mp3Frames(40)), true, 0,
+			slices.Concat(mp3, mp3Frames(40)), slices.Concat(mp3, mp3Frames(40)), true,
 			[]string{"MPEG audio", "MPEG audio", "APEv2", "MPEG audio", "ID3v1"},
 			[]string{"417 byte(s) before an APE tag are audio", "16263 byte(s) after an APE tag are audio"}},
 		// With no VBR header the frames in the window claim the tag between two runs of them as audio,
 		// and the tag wins: it is read and stripped, and the second run goes on from the first across it.
 		{"mp3: a tag between two runs of frames", slices.Concat(mp3Frames(40), ape, mp3Frames(40), trailerJunk(10)),
-			slices.Concat(mp3Frames(40), mp3Frames(40)), slices.Concat(mp3Frames(40), mp3Frames(40), trailerJunk(10)), true, 0,
+			slices.Concat(mp3Frames(40), mp3Frames(40)), slices.Concat(mp3Frames(40), mp3Frames(40), trailerJunk(10)), true,
 			[]string{"MPEG audio", "APEv2", "MPEG audio", "trailing bytes"},
 			[]string{fmt.Sprintf("%d byte(s) after an APE tag are audio", 40*417), "10 byte(s) after the MPEG stream belong to no tag"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			src := &countingSource{ReaderAtSized: wl.BytesSource(c.data)}
-			doc, err := wl.Parse(context.Background(), src)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if c.reads > 0 && src.reads > c.reads {
-				t.Errorf("%d reads of a %d-byte file, want at most %d", src.reads, len(c.data), c.reads)
-			}
+			doc := mustParseBytes(t, c.data)
 			var native []string
 			for _, e := range doc.Native().Describe() {
 				if !strings.HasPrefix(e.Kind, " ") {

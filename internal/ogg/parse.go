@@ -37,7 +37,7 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 
 	// Stray leading ID3v2, preserved.
 	d := &doc{}
-	stray, streamStart, warnings, err := id3.ReadFrontStray(src, size, limit, maxElements, c, "Ogg", opts.Leading)
+	stray, streamStart, warnings, err := id3.ReadFrontStray(src, size, limit, maxElements, c, "Ogg", opts.Leading, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -133,14 +133,15 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 	media.Tags, media.Families = vorbis.Project(d.comments)
 	// Legacy tags into family entries, not canonical, and their content in file order. Opaque:
 	// content the entries cannot carry, or bytes behind the leading tag, which a strip cannot
-	// prove redundant.
+	// prove redundant; uncarried where nothing carries it.
 	tailWarnings := d.layout.ProjectLegacy(media, "after the Ogg stream")
 	lead := id3.LegacyV2Families(media.Tags, stray, maxElements)
-	d.leadingUnread = lead.Unread
+	d.strayRead = lead.Read
 	media.Families = append(media.Families, lead.Families...)
 	media.Legacy = slices.Concat(lead.Content, media.Legacy)
-	leadingGap := d.streamStart - int64(len(d.stray.Raw))
-	media.LegacyOpaqueContent = media.LegacyOpaqueContent || lead.Opaque || len(d.stray.Raw) > 0 && leadingGap > 0
+	behind := len(d.stray.Raw) > 0 && d.streamStart > int64(len(d.stray.Raw))
+	media.LegacyOpaqueContent = media.LegacyOpaqueContent || lead.Opaque || behind
+	media.LegacyUncarried = media.LegacyUncarried || lead.Uncarried || behind
 	warnings = append(warnings, lead.Warnings...)
 
 	owned := vorbis.ProjectOwned(d.comments)

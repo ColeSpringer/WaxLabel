@@ -26,13 +26,16 @@ import (
 // trailer.Start is the end of audio. Implements core.NativeDoc.
 type doc struct {
 	stray id3.Stray // stray ID3v2 before the first block, preserved
-	// leadingUnread is how many bytes of stray.Raw the parse could not read.
-	leadingUnread int64
-	streamAt      int64 // first block offset: past the stray tag and any leading bytes kept with it
+	// strayRead is what the parse could not take of the stray tag.
+	strayRead id3.StrayRead
+	streamAt  int64 // first block offset: past the stray tag and any leading bytes kept with it
 	// stripRefusal is why a legacy strip, which drops the bytes ahead of streamAt, is refused
 	// ([doc.refusal]); nil when it is not.
 	stripRefusal error
-	damaged      damage // blocks of the stream whose marker or size is damaged
+	// overrun is how many bytes the first block states where they run past the end of the file, 0
+	// for none ([tail.TrailingWrite]).
+	overrun int64
+	damaged damage // blocks of the stream whose marker or size is damaged
 
 	trailer tail.Trailer
 
@@ -47,7 +50,7 @@ func (d *doc) TrailingWrite() tail.TrailingWrite {
 		return tail.TrailingWrite{}
 	}
 	return tail.TrailingWrite{Format: core.FormatWavPack, Trailer: d.trailer, Leading: d.stray, StreamAt: d.streamAt,
-		LeadingStripRefusal: d.leadingStripRefusal()}
+		LeadingStripRefusal: d.leadingStripRefusal(), Overrun: d.overrun}
 }
 
 func (d *doc) Format() core.Format { return core.FormatWavPack }
@@ -111,5 +114,5 @@ func (d *doc) Describe() []core.NativeEntry {
 	if d.damaged.n > 0 {
 		note += fmt.Sprintf(", %d block(s) whose marker or size is damaged", d.damaged.n)
 	}
-	return d.trailer.Describe(d.stray, d.leadingUnread, d.streamAt, "WavPack blocks", note)
+	return d.trailer.Describe(d.stray, d.strayRead, d.streamAt, "WavPack blocks", note)
 }

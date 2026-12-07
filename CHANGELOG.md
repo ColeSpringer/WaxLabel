@@ -2,6 +2,67 @@
 
 All notable changes to this project are documented here.
 
+## [1.11.0]
+
+### Fixed
+
+- An MP3 stream with no Xing, Info or VBRI header, first in the file or joined behind headed
+  streams, is measured by its frames, read through, where only its first and last 64 KiB were
+  looked at: a stream joined behind it at its bitrate has its header's frame, delay and padding
+  taken off, and tags or other bytes among its frames no longer count as audio. A 10.03 s
+  headerless file and a 10.00 s LAME one joined read 20.03 s, where they read 20.09 s, and more by
+  the bytes of a tag between them.
+- A Musepack SV7 stream reads as long as the reference decoder, libmpcdec, plays it: its frames of
+  1152 samples less what the last lacks where the header marks the stream true-gapless, else less
+  the decoder's 481-sample synthesis delay, whether the header counts the frames or they are
+  walked. It read as whole frames, a 2.000 s encode as 2.011 s, its bitrate as much too low. The
+  digest does not change.
+- An SV7 stream whose header counts no frames is whole up to what an encoder writes behind its last
+  frame: the 11 bits counting that frame's samples and, where those and the decoder's delay pass a
+  frame, the frame that drains the delay. Joined ahead of another behind a stray tag, it was passed
+  over as a stale copy, as 13 of 15 real encodes with their count cleared were. Its frames are
+  counted up to that count: where the last frame is whole, counted 0, the count and the high bits of
+  the draining frame's length were taken for a frame, and the stream read a frame or two long.
+- A legacy APEv2 tag holding a text item whose name no key takes (`Odd~Name`, a name that is not
+  ASCII) holds content the tags do not show (`legacy-opaque-content`): `lint --fix` stripped the
+  tag, losing the item, and `--legacy strip` did not warn of it (`legacy-strip-dropped`).
+- A WavPack, Monkey's Audio or Musepack stream behind a stray leading ID3v2 tag that is found where
+  it is only as the file ends moved once an edit wrote its APE tag behind it, and the read-back
+  refused the output (`invalid-data`) after `Prepare` accepted the edit: an SV8 marker between the
+  tag and the stream whose first packet ran past the end of the file came to fit, or a block header
+  the end of the file cut came whole. Detection is asked again over the file followed by such a tag:
+  where the stream moves, a rewrite that keeps the tag as the file holds it is refused and a legacy
+  strip written, and one that gives the tag its true size holds the bytes ahead of the stream in a
+  GEOB frame of it, or is refused where no tag can hold them.
+- A WavPack file whose damaged first block is witnessed only by a block past its audio, that
+  block's header running on into the APE tag, holds no whole block and is refused
+  (`invalid-data`). It read with the damaged header's length, 4790 hours for 32 bytes, and an
+  edit, rewriting that tag, failed its read-back after `Prepare` accepted it.
+- A WavPack file whose first block states a size past the end of the file, read short to the block
+  it leads into, is refused a rewrite whose output holds that many bytes from where the stream
+  starts (`invalid-data`): the tag written behind the stream gave the block the bytes it states, and
+  the read-back refused the output after `Prepare` accepted the edit. A rewrite whose output ends
+  short of them goes ahead.
+
+### Changed
+
+- A parse reads every frame of an MP3 stream with no Xing, Info or VBRI header, so a file that opens
+  with one is read whole; headed streams still cost a few reads each, and the `Duration` doc lists
+  the joins a header's byte count hides.
+- In `dump --native` each frame of a stray ID3v2 tag and each item of a legacy APEv2 tag that no
+  reader takes is listed under its block (`not read`), the block's note counting them, and a chained
+  stray tag reads `not read`. The legacy content note names only what no reader returns, as the view
+  lists the rest, and the legacy-only tags note points to the families. The notes and
+  `legacy-opaque-content` name frames and items not read among their kinds.
+
+### Added
+
+- `Document.HasUncarriedLegacyContent`: legacy content no accessor returns, neither `Families` nor
+  `LegacyContent`: a Lyrics3 block, an APEv2 item neither text a key takes nor a cover that
+  decodes, an ID3v2 frame no reader carries whole (a rating, private data, a chapter's image), items
+  or bytes past what is read, a tag chained behind a stray leading one, or bytes kept with it.
+  `HasOpaqueLegacyContent` reports it beside what `LegacyContent` returns.
+
 ## [1.10.0]
 
 ### Fixed

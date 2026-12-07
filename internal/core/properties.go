@@ -179,17 +179,15 @@ func (p Properties) First() AudioTrack {
 // frame no audio. A file of MP3 streams joined end to end holds each stream's, measured alone, so
 // its length is their sum; a decoder that trims by the first header alone also plays each later
 // header's frame and the delay and padding between the streams, 0.05 to 0.1 s a joint, so a time
-// taken from its playback can lie past this length. Where no header counts the frames and the
-// stream's bytes do not give them (more than one bitrate, free-format frames that pad, a header
-// without a frame count, tags or other bytes among the last frames or in place of them), the
-// parse counts the frames, reading them.
+// taken from its playback can lie past this length. Where no header counts the frames (a stream
+// with no header, first or behind headed ones, or a header without a frame count), the parse counts
+// them, reading them, a header among them opening a stream of its own. A Musepack SV7 stream's is
+// its frames less what the reference decoder takes off: what the last frame lacks where the header
+// marks the stream true-gapless, else the 481 samples of its synthesis delay.
 //
-// A parse that does not read the whole file sees a join where a header's byte count ends at
-// another stream, and in the first and last 64 KiB of a stream with no header. So:
+// Headed MP3 streams are measured from header to header, a few reads each, so a join is seen where
+// a header's byte count ends at another stream. So:
 //   - A first header that counts frames but no bytes is taken to count the file's.
-//   - A stream with no header, first or behind headed ones, is measured by its bytes, and what
-//     lies in it outside those 64 KiB reads as its audio: a headed stream of its bitrate joined
-//     behind it, with that header's frame, delay and padding, and an ID3 tag between the two.
 //   - A byte count that stops inside its own stream reads as a join of the stream with its own
 //     rest, whose frames then count twice, where it can still hold the frames stated with it:
 //     short of a stream of one bitrate (an Info header) by no more than a frame and the header's

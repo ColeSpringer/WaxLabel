@@ -385,7 +385,7 @@ func lintOpaqueLegacy(opaque bool) []Finding {
 		return nil
 	}
 	return []Finding{{Severity: LintInfo, Code: "legacy-opaque-content",
-		Message: "a legacy container holds content not shown (picture, chapter, binary item, Lyrics3 block, chained tag, leading bytes, or unreadable bytes); see dump --native"}}
+		Message: "a legacy container holds content not shown (picture, chapter, lyrics, comment, unread frame or item, Lyrics3 block, chained tag, leading bytes, or unreadable bytes); see dump --native"}}
 }
 
 // Shared wording for duplicate-picture / multiple-front-covers (lint and editor).

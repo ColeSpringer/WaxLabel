@@ -10,9 +10,9 @@ import (
 // trailer.Start is the end of audio. Implements core.NativeDoc.
 type doc struct {
 	stray id3.Stray // stray ID3v2 before the MAC marker, preserved
-	// leadingUnread is how many bytes of stray.Raw the parse could not read.
-	leadingUnread int64
-	streamAt      int64 // MAC marker offset: past the stray tag and any leading bytes kept with it
+	// strayRead is what the parse could not take of the stray tag.
+	strayRead id3.StrayRead
+	streamAt  int64 // MAC marker offset: past the stray tag and any leading bytes kept with it
 
 	trailer tail.Trailer
 	header  header
@@ -43,5 +43,5 @@ func (d *doc) Clone() core.NativeDoc {
 
 // Describe summarizes native structure for dump/native views.
 func (d *doc) Describe() []core.NativeEntry {
-	return d.trailer.Describe(d.stray, d.leadingUnread, d.streamAt, "Monkey's Audio frames", d.track.Codec)
+	return d.trailer.Describe(d.stray, d.strayRead, d.streamAt, "Monkey's Audio frames", d.track.Codec)
 }

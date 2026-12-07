@@ -2063,7 +2063,8 @@ func TestInputTooLargeAggregateRank(t *testing.T) {
 
 // sv7CountingNoFrames is a Musepack SV7 file of 40 frames that ffmpeg decodes to silence, its header
 // counting none: the header's 24 bytes, the encoder's version, then the frames, each its 20-bit length
-// in bits and 8 bits coding no samples, packed into 32-bit little-endian words from their high bit.
+// in bits and 8 bits coding no samples, and the last frame's sample count, 11 bits, packed into 32-bit
+// little-endian words from their high bit.
 func sv7CountingNoFrames() []byte {
 	out := append([]byte("MP+\x07"), make([]byte, 20)...)
 	var word uint32
@@ -2081,13 +2082,15 @@ func sv7CountingNoFrames() []byte {
 		put(8, 20)
 		put(0, 8)
 	}
+	put(1152, 11)
 	word <<= 32 - used
 	return append(out, byte(word), byte(word>>8), byte(word>>16), byte(word>>24))
 }
 
 // A Musepack SV7 file whose header counts no frames is audio, as ffmpeg reads it: dump reads its 40
-// frames, 1045 ms, verify takes its digest, and set and a legacy strip write it, keeping every byte of
-// the stream and its digest, plain and behind a stray leading tag.
+// frames less the reference decoder's synthesis delay, 1034 ms, verify takes its digest, and set and a
+// legacy strip write it, keeping every byte of the stream and its digest, plain and behind a stray
+// leading tag.
 func TestSV7CountingNoFramesIsAudio(t *testing.T) {
 	stream := sv7CountingNoFrames()
 	tagged := append([]byte("ID3\x03\x00\x00\x00\x00\x00\x10TIT2\x00\x00\x00\x06\x00\x00\x00Title"), stream...)
@@ -2098,8 +2101,8 @@ func TestSV7CountingNoFramesIsAudio(t *testing.T) {
 				t.Fatal(err)
 			}
 			jd := decodeJSONOne[jsonDocument](t, mustDumpJSON(t, path))
-			if jd.Properties == nil || jd.Properties.DurationMs != 1045 || slices.ContainsFunc(jd.Warnings, func(w jsonWarning) bool { return w.Code == "no-audio" }) {
-				t.Fatalf("dump %+v, warnings %+v; want 1045 ms and no missing audio", jd.Properties, jd.Warnings)
+			if jd.Properties == nil || jd.Properties.DurationMs != 1034 || slices.ContainsFunc(jd.Warnings, func(w jsonWarning) bool { return w.Code == "no-audio" }) {
+				t.Fatalf("dump %+v, warnings %+v; want 1034 ms and no missing audio", jd.Properties, jd.Warnings)
 			}
 			essence := decodeJSONOne[jsonVerify](t, mustRun(t, 0, "--json", "verify", path)).Essence
 			mustRun(t, 0, "set", path, "--set", "ALBUM=Edited")

@@ -293,9 +293,10 @@ func ffmpegDecodedSamples(t *testing.T, path string, channels int) int {
 	return len(pcm) / 2 / channels
 }
 
-// An SV7 stream is as long as the frames a player plays, whether its header counts them or counts none:
-// ffmpeg decodes 40 frames of silence to 46,080 samples either way, reading on to the stream's end
-// where the count is 0, and the stream reads as long.
+// An SV7 stream reads as its frames, whether its header counts them or counts none: ffmpeg decodes 40
+// frames of silence whole, 46,080 samples, either way, reading on to the stream's end where the count
+// is 0, and the stream reads as those frames less the 481-sample synthesis delay the reference decoder
+// takes off and ffmpeg leaves in.
 func TestDifferentialSV7FrameCount(t *testing.T) {
 	requireTool(t, "ffmpeg")
 	for _, count := range []uint32{40, 0} {
@@ -304,8 +305,8 @@ func TestDifferentialSV7FrameCount(t *testing.T) {
 		if err := os.WriteFile(path, data, 0o644); err != nil {
 			t.Fatal(err)
 		}
-		if got, want := mustParseBytes(t, data).Properties().First().TotalSamples, ffmpegDecodedSamples(t, path, 2); got != uint64(want) || want != 40*1152 {
-			t.Errorf("counting %d frames: %d samples, ffmpeg decodes %d", count, got, want)
+		if got, decoded := mustParseBytes(t, data).Properties().First().TotalSamples, ffmpegDecodedSamples(t, path, 2); decoded != 40*1152 || got != uint64(decoded)-481 {
+			t.Errorf("counting %d frames: %d samples, ffmpeg decodes %d; want its frames less 481", count, got, decoded)
 		}
 	}
 }

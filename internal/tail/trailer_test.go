@@ -42,7 +42,7 @@ func TestTrailerDescribeItemTypes(t *testing.T) {
 	)
 	tr, _ := scanTrailer(t, raw)
 	notes := map[string]string{}
-	for _, e := range tr.Describe(id3.Stray{}, 0, 0, "test audio", "codec") {
+	for _, e := range tr.Describe(id3.Stray{}, id3.StrayRead{}, 0, "test audio", "codec") {
 		notes[strings.TrimSpace(e.Kind)] = e.Note
 	}
 	for kind, want := range map[string]string{
@@ -61,7 +61,7 @@ func TestTrailerDescribeItemTypes(t *testing.T) {
 	// A tag marked read-only, its footer counting two of the five items.
 	marked := put32(put32(put32(raw, 20, 0xA0000001), -12, 0x80000001), -16, 2)
 	tr, _ = scanTrailer(t, marked)
-	entries := tr.Describe(id3.Stray{}, 0, 0, "test audio", "codec")
+	entries := tr.Describe(id3.Stray{}, id3.StrayRead{}, 0, "test audio", "codec")
 	if got, want := entries[1].Note, "2 items, read-only, 61 unparsed byte(s)"; got != want {
 		t.Errorf("marked tag: note = %q, want %q", got, want)
 	}

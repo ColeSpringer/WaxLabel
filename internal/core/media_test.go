@@ -31,10 +31,10 @@ func TestCloneDetachesLegacyContent(t *testing.T) {
 		SyncedLyrics: []SyncedLyrics{{Lines: []SyncedLine{{Text: "s"}}}},
 		Comments:     []TextItem{{Text: "c", Description: "d"}},
 		Lyrics:       []TextItem{{Text: "l", Language: "deu"}},
-	}}}
+	}}, LegacyOpaqueContent: true, LegacyUncarried: true}
 	c := m.Clone()
-	if !reflect.DeepEqual(c.Legacy, m.Legacy) {
-		t.Fatalf("clone legacy content = %+v, want %+v", c.Legacy, m.Legacy)
+	if !reflect.DeepEqual(c.Legacy, m.Legacy) || !c.LegacyOpaqueContent || !c.LegacyUncarried {
+		t.Fatalf("clone legacy content = %+v, opaque %v, uncarried %v; want %+v, both set", c.Legacy, c.LegacyOpaqueContent, c.LegacyUncarried, m.Legacy)
 	}
 	l := c.Legacy[0]
 	l.Pictures[0].MIME = "changed"

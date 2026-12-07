@@ -106,15 +106,22 @@ func LeadingBytesEntry(n int64) NativeEntry {
 }
 
 // LeadingID3Entry describes an n-byte stray ID3v2 tag before a stream whose tags live elsewhere;
-// unread is how many of its bytes could not be read.
-func LeadingID3Entry(n int, unread int64) NativeEntry {
-	return NativeEntry{Kind: "ID3v2", Size: n, Note: "leading, legacy, preserved" + UnparsedNote(unread)}
+// unread is how many of its bytes could not be read, and notRead how many of its frames no reader
+// carries whole.
+func LeadingID3Entry(n int, unread int64, notRead int) NativeEntry {
+	return NativeEntry{Kind: "ID3v2", Size: n, Note: "leading, legacy, preserved" + UnparsedNote(unread) + NotReadNote(notRead, "frame")}
+}
+
+// NotReadEntry describes, under the legacy block that holds it, a frame or item of n bytes, named
+// name, that no reader takes.
+func NotReadEntry(name string, n int) NativeEntry {
+	return NativeEntry{Kind: "  " + name, Size: n, Note: "not read"}
 }
 
 // ChainedID3Entry describes an n-byte ID3v2 tag chained behind a stray leading one, whose legacy view
 // reads that one alone.
 func ChainedID3Entry(n int64) NativeEntry {
-	return NativeEntry{Kind: "ID3v2", Size: int(n), Note: "leading, chained, preserved"}
+	return NativeEntry{Kind: "ID3v2", Size: int(n), Note: "leading, chained, preserved, not read"}
 }
 
 // NativeDoc is a codec's editable native document (clone + describe only).
@@ -176,8 +183,11 @@ type Media struct {
 	// Substituted is nil where no text was read with a substitution.
 	Substituted *SubstitutedText
 
-	// LegacyOpaqueContent: legacy container holds content projection cannot fold (APE binary, etc.).
+	// LegacyOpaqueContent: legacy containers hold content the family view does not carry, what Legacy
+	// holds beyond a comment's or lyric's text and what LegacyUncarried reports.
 	LegacyOpaqueContent bool
+	// LegacyUncarried: legacy containers hold content neither the family view nor Legacy carries.
+	LegacyUncarried bool
 	// Legacy holds the content of each legacy container that holds any, in file order.
 	Legacy []LegacyContent
 
@@ -252,6 +262,7 @@ func (m *Media) Clone() *Media {
 		AudioEnd:     m.AudioEnd,
 
 		LegacyOpaqueContent: m.LegacyOpaqueContent,
+		LegacyUncarried:     m.LegacyUncarried,
 		Legacy:              cloneLegacy(m.Legacy),
 	}
 	if m.AudioRanges != nil {

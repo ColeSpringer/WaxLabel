@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/colespringer/waxlabel/internal/ape"
 	"github.com/colespringer/waxlabel/internal/bits"
@@ -140,6 +141,17 @@ func (t Trailer) rewritten(src core.ReaderAtSized, strip bool) *view {
 	return v
 }
 
+// Behind is what a rewrite of a stream whose APE tag is its tag store may write past the end of the
+// file, for [id3.ReadFrontStray] to ask detection over: a store as the writer lays one out where the
+// file holds none, its header first, then zeros up to [core.ResyncWindow], as far as detection looks.
+var Behind = sync.OnceValue(func() []byte {
+	b, err := ape.Render(nil, ape.WriteVersion, true, 0)
+	if err != nil {
+		panic(err) // a tag of no item is within every limit Render checks
+	}
+	return append(b, make([]byte, core.ResyncWindow-len(b))...)
+})
+
 // bareFooter is an APE tag of no item, the store a rewrite adds where the file holds none.
 var bareFooter = func() []byte {
 	b, err := ape.Render(nil, ape.WriteVersion, false, 0)
@@ -235,43 +247,45 @@ func unreadWarnings(ws []core.Warning, t *ape.Tag, store bool) []core.Warning {
 }
 
 // LegacyFamilies projects t's ID3v1 tags into legacy family entries, none promoted into auth, and
-// reports whether t holds legacy content they cannot carry: a Lyrics3 block. The store is projected
+// reports whether t holds legacy content nothing carries: a Lyrics3 block. The store is projected
 // as the canonical set; a duplicate is not projected.
 func LegacyFamilies(auth tag.TagSet, t Trailer) ([]core.FamilyValue, bool) {
 	legacy := t.Without(KindAPEv2)
-	return Families(auth, legacy), legacy.Opaque()
+	return Families(auth, legacy), legacy.Uncarried()
 }
 
 // Project fills m from t, the leading ID3v2 tag kept ahead of the stream at streamAt and the bytes
 // between them: the essence, the store's tags and pictures, the family view, where the ID3
 // containers are legacy only, and the leading tag's legacy content, the only legacy container
 // that holds any. It returns the store's warnings and the leading tag's, how many bytes the essence
-// covers, the figure an average bitrate counts, and how many bytes of the leading tag could not be
-// read, for [Trailer.Describe].
-func (t Trailer) Project(m *core.Media, leading id3.Stray, streamAt int64, maxElements int) (ws []core.Warning, audioLen, leadingUnread int64) {
+// covers, the figure an average bitrate counts, and what reading the leading tag could not take, for
+// [Trailer.Describe].
+func (t Trailer) Project(m *core.Media, leading id3.Stray, streamAt int64, maxElements int) (ws []core.Warning, audioLen int64, read id3.StrayRead) {
 	audioLen = t.SetEssence(m, streamAt)
 	store := t.Tag()
 	proj := ape.Project(store)
 	m.Tags, m.Pictures = proj.Tags, proj.Pictures
 	ws = slices.Concat(proj.Warnings, ape.EncoderNoise(t.Items()), ape.ItemWarnings(store))
-	trailing, trailingOpaque := LegacyFamilies(m.Tags, t)
+	trailing, lyrics3 := LegacyFamilies(m.Tags, t)
 	lead := id3.LegacyV2Families(m.Tags, leading, maxElements)
 	m.Families = slices.Concat(proj.Families, trailing, lead.Families)
 	m.Legacy = lead.Content
-	m.LegacyOpaqueContent = trailingOpaque || lead.Opaque || streamAt > int64(len(leading.Raw))
-	return append(ws, lead.Warnings...), audioLen, lead.Unread
+	behind := streamAt > int64(len(leading.Raw)) // tags chained behind the leading one, or bytes kept with it
+	m.LegacyOpaqueContent = lyrics3 || lead.Opaque || behind
+	m.LegacyUncarried = lyrics3 || lead.Uncarried || behind
+	return append(ws, lead.Warnings...), audioLen, lead.Read
 }
 
-// Describe lists t for the native view: the stray leading ID3v2 tag if any, leadingUnread of its
-// bytes unreadable ([Trailer.Project]), the tags chained behind it, and the bytes after them up to
-// streamAt ([id3.Stray.Entries]), the audio from streamAt (named audioKind), then each region after it
-// in file order, the store's items under it.
-func (t Trailer) Describe(leading id3.Stray, leadingUnread, streamAt int64, audioKind, codec string) []core.NativeEntry {
-	out := append(leading.Entries(leadingUnread, streamAt), core.NativeEntry{Kind: audioKind, Size: int(t.Start - streamAt), Note: codec})
+// Describe lists t for the native view: the stray leading ID3v2 tag if any, with what reading it could
+// not take ([Trailer.Project]), the tags chained behind it, and the bytes after them up to streamAt
+// ([id3.Stray.Entries]), the audio from streamAt (named audioKind), then each region after it in file
+// order, the store's items under it.
+func (t Trailer) Describe(leading id3.Stray, read id3.StrayRead, streamAt int64, audioKind, codec string) []core.NativeEntry {
+	out := append(leading.Entries(read, streamAt), core.NativeEntry{Kind: audioKind, Size: int(t.Start - streamAt), Note: codec})
 	store := t.Tag()
 	for _, r := range t.Regions {
 		if r.Kind != KindAPEv2 {
-			out = append(out, r.entry())
+			out = append(out, r.entries()...)
 			continue
 		}
 		e := core.NativeEntry{Kind: fmt.Sprintf("APEv%d", r.Tag.Version/1000), Size: int(r.Len),
@@ -459,13 +473,17 @@ func itemHash(it ape.Item) uint64 {
 // and the bytes after it up to StreamAt, which a legacy strip drops together and any other rewrite
 // writes as [id3.Stray.Head] does, the audio from StreamAt up to the trailer, and the trailer.
 // LeadingStripRefusal is why a strip may not drop those bytes, for a block of the stream they hold,
-// nil where it may.
+// nil where it may. Overrun is how many bytes the stream's first block states where they run past the
+// end of the file, which it is read short of, 0 for none: a rewrite whose output holds as many from
+// where the stream starts in it is refused, as the tags written behind the stream would read as that
+// block's.
 type TrailingWrite struct {
 	Format              core.Format
 	Trailer             Trailer
 	Leading             id3.Stray
 	StreamAt            int64
 	LeadingStripRefusal error
+	Overrun             int64
 }
 
 // stripRefusal is why a legacy strip of w is refused: for the bytes it would drop with the leading
@@ -559,6 +577,11 @@ func PlanTrailingWrite(w TrailingWrite, base, edited *core.Media, opts core.Writ
 	if np := core.DowngradeNoOp(w.Format, edited.Identity.Size, base, res,
 		base.Tags.Equal(res.Tags), stripLeading || stripTrailing || clearCovers, report.Warnings); np != nil {
 		return np, nil
+	}
+	if w.Overrun > 0 && newLeadingLen+w.Overrun <= report.BytesAfter {
+		return nil, fmt.Errorf("%w: the %s stream's first block, at offset %d, states %d bytes, past the end of the file, and is read short of them; "+
+			"the %d bytes the rewrite writes hold them, the tags behind the stream then read as the block's; refusing to rewrite",
+			waxerr.ErrInvalidData, w.Format, w.StreamAt, w.Overrun, report.BytesAfter)
 	}
 	return &core.WritePlan{Segments: segs, NoOp: false, Report: report, Result: res}, nil
 }

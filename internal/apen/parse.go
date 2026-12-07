@@ -28,7 +28,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d := &doc{}
 
 	// Optional leading ID3v2; preserved, never authoritative.
-	stray, streamAt, warnings, err := id3.ReadFrontStray(src, size, limit, opts.Limits.MaxElements, Codec{}, "Monkey's Audio", opts.Leading)
+	stray, streamAt, warnings, err := id3.ReadFrontStray(src, size, limit, opts.Limits.MaxElements, Codec{}, "Monkey's Audio", opts.Leading, tail.Behind())
 	if err != nil {
 		return nil, err
 	}
@@ -62,8 +62,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d.header = h
 
 	media := &core.Media{Format: core.FormatMonkeysAudio, Native: d}
-	projected, audioLen, unread := d.trailer.Project(media, stray, d.streamAt, opts.Limits.MaxElements)
-	d.leadingUnread = unread
+	projected, audioLen, read := d.trailer.Project(media, stray, d.streamAt, opts.Limits.MaxElements)
+	d.strayRead = read
 	warnings = append(warnings, projected...)
 
 	d.track = buildTrack(h, audioLen)

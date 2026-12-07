@@ -508,12 +508,22 @@ type LegacyV2View struct {
 	Warnings []core.Warning
 	// Opaque reports content the canonical set does not fold in, which a legacy strip cannot prove
 	// redundant: pictures, chapters or synced lyrics, a comment's or lyric's description or
-	// language ([beyondDefault]), a frame the canonical view does not carry whole ([carried]), or
-	// bytes it could not read.
+	// language ([beyondDefault]), or what Uncarried reports.
 	Opaque bool
-	// Unread is how many bytes could not be read, for the native view: all of a tag that does not
-	// parse or is ignored whole ([Tag.Ignored]), which is opaque with no entries.
+	// Uncarried reports content neither Families nor Content carries: a frame the canonical view
+	// does not carry whole ([carried]), or bytes it could not read.
+	Uncarried bool
+	// Read is what reading the tag could not take, for the native view ([Stray.Entries]).
+	Read StrayRead
+}
+
+// StrayRead is what reading a stray tag's legacy view could not take: how many of its bytes could not
+// be read, all of a tag that does not parse or is ignored whole ([Tag.Ignored]), which is opaque with
+// no entries, and the frames the canonical view does not carry whole ([carried]), in frame order, as
+// the native view lists them ([core.NotReadEntry]).
+type StrayRead struct {
 	Unread int64
+	Frames []core.NativeEntry
 }
 
 // unreadOf parses raw, a tag the chain's resolution read as span, as its legacy view does, and
@@ -546,12 +556,12 @@ func LegacyV2Families(auth tag.TagSet, s Stray, maxElements int) LegacyV2View {
 	t, unread := unreadOf(s.Raw, s.span, maxElements)
 	switch {
 	case len(s.Raw) < 10: // no header: no tag at all, else bytes that cannot be one
-		return LegacyV2View{Opaque: len(s.Raw) > 0, Unread: unread}
+		return LegacyV2View{Opaque: len(s.Raw) > 0, Uncarried: len(s.Raw) > 0, Read: StrayRead{Unread: unread}}
 	case t == nil && !s.span.HeaderOnly && (s.Raw[3] < 2 || s.Raw[3] > 4):
-		return LegacyV2View{Opaque: true, Unread: unread,
+		return LegacyV2View{Opaque: true, Uncarried: true, Read: StrayRead{Unread: unread},
 			Warnings: core.LegacyWarnings(core.Warn(nil, core.WarnMalformedTagEntry, undefinedVersion(s.Raw[3])), strayBlock)}
 	case t == nil:
-		return LegacyV2View{Opaque: true, Unread: unread}
+		return LegacyV2View{Opaque: true, Uncarried: true, Read: StrayRead{Unread: unread}}
 	}
 	proj := Project(t)
 	var contribs []core.Contribution
@@ -582,14 +592,19 @@ func LegacyV2Families(auth tag.TagSet, s Stray, maxElements int) LegacyV2View {
 			proj.Warnings[i].NativeNames = frames[w.Keys[0]]
 		}
 	}
+	var notRead []core.NativeEntry
+	for _, f := range t.uncarried() {
+		notRead = append(notRead, core.NotReadEntry(f.ID, len(f.Body)))
+	}
+	uncarried := unread > 0 || len(notRead) > 0
 	return LegacyV2View{
 		Families: core.LegacyFamilies(auth, core.FamilyID3v2, contribs),
 		Content: core.AppendLegacy(nil, core.LegacyContent{Family: core.FamilyID3v2, Pictures: proj.Pictures, Chapters: proj.Chapters,
 			SyncedLyrics: proj.SyncedLyrics, Comments: proj.Comments, Lyrics: proj.Lyrics}),
 		Warnings: core.LegacyWarnings(proj.Warnings, strayBlock),
-		Opaque: unread > 0 || len(proj.Pictures) > 0 || len(proj.Chapters) > 0 ||
-			len(proj.SyncedLyrics) > 0 || len(t.uncarried()) > 0 ||
+		Opaque: uncarried || len(proj.Pictures) > 0 || len(proj.Chapters) > 0 || len(proj.SyncedLyrics) > 0 ||
 			slices.ContainsFunc(proj.Comments, beyondDefault) || slices.ContainsFunc(proj.Lyrics, beyondDefault),
-		Unread: unread,
+		Uncarried: uncarried,
+		Read:      StrayRead{Unread: unread, Frames: notRead},
 	}
 }

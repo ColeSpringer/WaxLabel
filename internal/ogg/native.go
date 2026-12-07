@@ -88,8 +88,8 @@ type doc struct {
 	// so data already readable under the parse limit stays writable under a lower write limit.
 	origCommentPacketLen int64
 
-	stray         id3.Stray // stray ID3v2 before the first page, preserved
-	leadingUnread int64     // how many bytes of stray.Raw the parse could not read
+	stray     id3.Stray     // stray ID3v2 before the first page, preserved
+	strayRead id3.StrayRead // what the parse could not take of it
 	// streamStart is where the first page sits: past the stray tag and any bytes that precede the
 	// page, kept with the tag, or alone and then copied verbatim.
 	streamStart int64
@@ -185,7 +185,7 @@ func (d *doc) Describe() []core.NativeEntry {
 	if g := opusOutputGain(d.idPacket); d.kind == kindOpus && g != 0 {
 		idNote = "output gain " + core.OutputGainDB(g)
 	}
-	out := append(d.stray.Entries(d.leadingUnread, d.streamStart),
+	out := append(d.stray.Entries(d.strayRead, d.streamStart),
 		core.NativeEntry{Kind: idKind, Size: len(d.idPacket), Note: idNote},
 		core.NativeEntry{Kind: commentKind, Note: "vendor=" + d.vendor})
 	if len(d.setupPacket) > 0 {

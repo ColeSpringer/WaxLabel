@@ -13,9 +13,9 @@ import (
 // trailer.Start is the end of audio. Implements core.NativeDoc.
 type doc struct {
 	stray id3.Stray // stray ID3v2 before the stream marker, preserved
-	// leadingUnread is how many bytes of stray.Raw the parse could not read.
-	leadingUnread int64
-	streamAt      int64 // Musepack marker offset: past the stray tag and any leading bytes kept with it
+	// strayRead is what the parse could not take of the stray tag.
+	strayRead id3.StrayRead
+	streamAt  int64 // Musepack marker offset: past the stray tag and any leading bytes kept with it
 
 	trailer tail.Trailer
 	header  header
@@ -60,7 +60,7 @@ func (d *doc) Describe() []core.NativeEntry {
 	if d.header.streamVersion >= 8 {
 		kind = "Musepack SV8 packets"
 	}
-	entries := d.trailer.Describe(d.stray, d.leadingUnread, d.streamAt, kind, d.track.Codec)
+	entries := d.trailer.Describe(d.stray, d.strayRead, d.streamAt, kind, d.track.Codec)
 	if d.ctEnd > d.ctStart {
 		// Nested under the stream entry (size already includes it), like APEv2 items.
 		stream := slices.IndexFunc(entries, func(e core.NativeEntry) bool { return e.Kind == kind })

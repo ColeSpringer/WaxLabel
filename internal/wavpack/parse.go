@@ -35,7 +35,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d := &doc{}
 
 	// Optional leading ID3v2; preserved, never authoritative.
-	stray, streamAt, warnings, err := id3.ReadFrontStray(src, size, limit, opts.Limits.MaxElements, Codec{}, "WavPack", opts.Leading)
+	stray, streamAt, warnings, err := id3.ReadFrontStray(src, size, limit, opts.Limits.MaxElements, Codec{}, "WavPack", opts.Leading, tail.Behind())
 	if err != nil {
 		return nil, err
 	}
@@ -48,12 +48,17 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if err != nil {
 		return nil, fmt.Errorf("%w: WavPack file shorter than a block header", waxerr.ErrInvalidData)
 	}
-	h, err := parseBlockHeader(head, size-d.streamAt)
-	if err != nil {
+	h, headErr := parseBlockHeader(head, size-d.streamAt)
+	if headErr != nil {
+		// A first block whole but for a size past the end of the file is read short, to the block it
+		// leads into; an output that holds the bytes it states reads otherwise.
+		if len(head) == blockHeaderLen && string(head[:4]) == blockMagic && h.supported() && h.blockSize >= blockHeaderLen-8 && h.totalLen() > size-d.streamAt {
+			d.overrun = h.totalLen()
+		}
 		var ok bool
 		var derr error
 		if h, ok, derr = damagedBlock(src, d.streamAt, size, head, nil, limit); derr != nil || !ok {
-			return nil, cmp.Or(derr, err)
+			return nil, cmp.Or(derr, headErr)
 		}
 		d.damaged.add(d.streamAt, h.totalLen(), uint64(h.blockSamples))
 	}
@@ -85,6 +90,11 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if walk.firstLen > 0 {
 		d.header.blockSize = uint32(walk.firstLen - 8)
 	}
+	// A damaged first block is the stream's where the block it leads into is: one past the audio, in
+	// bytes a rewrite of the tags lays out anew, witnesses nothing.
+	if headErr != nil && d.streamAt+d.header.totalLen() >= d.trailer.Start {
+		return nil, headErr
+	}
 	if d.damaged = d.damaged.then(walk.damaged); d.damaged.n > 0 {
 		warnings = core.Warn(warnings, core.WarnTrailingBytes, d.damaged.warning())
 	}
@@ -93,8 +103,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 
 	media := &core.Media{Format: core.FormatWavPack, Native: d}
-	projected, audioLen, unread := d.trailer.Project(media, stray, d.streamAt, opts.Limits.MaxElements)
-	d.leadingUnread = unread
+	projected, audioLen, read := d.trailer.Project(media, stray, d.streamAt, opts.Limits.MaxElements)
+	d.strayRead = read
 	warnings = append(warnings, projected...)
 
 	d.track, err = buildTrack(ctx, src, d, walk, audioLen, limit)

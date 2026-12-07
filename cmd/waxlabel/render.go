@@ -85,12 +85,20 @@ func renderDocument(w io.Writer, path string, doc *wl.Document, native bool) {
 		fmt.Fprintf(w, "  padding: %s\n", wl.HumanBytes(pad))
 	}
 	renderTags(w, doc.Tags(), tagNotesOf(doc))
-	// Legacy-only tags and opaque legacy content are separate notes; see --native for detail.
+	// Legacy-only tags and legacy content the tags do not show are separate notes. --native lists the
+	// families and the legacy content, so its notes point there and name only what no reader returns.
 	if lo := doc.LegacyOnlyKeys(); len(lo) > 0 {
-		fmt.Fprintf(w, "  note:    %s only in a legacy container; see --native\n", pluralUnit(len(lo), "tag"))
+		see := "see --native"
+		if native {
+			see = "see the families"
+		}
+		fmt.Fprintf(w, "  note:    %s only in a legacy container; %s\n", pluralUnit(len(lo), "tag"), see)
 	}
-	if doc.HasOpaqueLegacyContent() {
-		fmt.Fprintln(w, "  note:    a legacy container holds content not shown (picture, chapter, binary item, Lyrics3 block, chained tag, leading bytes, or unreadable bytes); see --native")
+	switch {
+	case native && doc.HasUncarriedLegacyContent():
+		fmt.Fprintln(w, "  note:    a legacy container holds content no reader returns (unread frame or item, Lyrics3 block, chained tag, leading bytes, or unreadable bytes); see the native blocks")
+	case !native && doc.HasOpaqueLegacyContent():
+		fmt.Fprintln(w, "  note:    a legacy container holds content not shown (picture, chapter, lyrics, comment, unread frame or item, Lyrics3 block, chained tag, leading bytes, or unreadable bytes); see --native")
 	}
 	renderPictures(w, doc.Pictures())
 	renderChapters(w, doc.Chapters())

@@ -344,7 +344,7 @@ func TestChainedStrayTagsAreEachReported(t *testing.T) {
 				doc, want := mustParseBytes(t, src), mustParseBytes(t, plain)
 				native := doc.Native().Describe()
 				wantAhead := []wl.NativeEntry{{Kind: "ID3v2", Size: len(lead), Note: "leading, legacy, preserved"},
-					{Kind: "ID3v2", Size: len(second), Note: "leading, chained, preserved"}, {Kind: "ID3v2", Size: len(third), Note: "leading, chained, preserved"}}
+					{Kind: "ID3v2", Size: len(second), Note: "leading, chained, preserved, not read"}, {Kind: "ID3v2", Size: len(third), Note: "leading, chained, preserved, not read"}}
 				if len(gap) > 0 {
 					wantAhead = append(wantAhead, wl.NativeEntry{Kind: "leading bytes", Size: len(gap), Note: "preserved"})
 				}
@@ -400,7 +400,7 @@ func TestStreamBehindALargeSecondTag(t *testing.T) {
 			if doc.Format() != want.Format() {
 				t.Fatalf("format = %v, want %v found past both tags", doc.Format(), want.Format())
 			}
-			if e := doc.Native().Describe(); len(e) < 2 || e[1] != (wl.NativeEntry{Kind: "ID3v2", Size: len(second), Note: "leading, chained, preserved"}) ||
+			if e := doc.Native().Describe(); len(e) < 2 || e[1] != (wl.NativeEntry{Kind: "ID3v2", Size: len(second), Note: "leading, chained, preserved, not read"}) ||
 				hasWarning(doc, wl.WarnLeadingBytes) || !reflect.DeepEqual(doc.Properties(), want.Properties()) {
 				t.Errorf("native view %+v, warnings %v, properties %+v; want the second tag reported, no leading bytes and the plain file's %+v",
 					e, doc.Warnings(), doc.Properties(), want.Properties())

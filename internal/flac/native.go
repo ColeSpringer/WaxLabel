@@ -43,8 +43,8 @@ type comment = vorbis.Comment
 
 // doc is the parsed FLAC native document. Implements [core.NativeDoc].
 type doc struct {
-	stray         id3.Stray // stray ID3v2 before "fLaC", preserved
-	leadingUnread int64     // how many bytes of stray.Raw the parse could not read
+	stray     id3.Stray     // stray ID3v2 before "fLaC", preserved
+	strayRead id3.StrayRead // what the parse could not take of it
 
 	blocks   []block   // all metadata blocks, in original order
 	vendor   string    // Vorbis comment vendor string
@@ -81,7 +81,7 @@ func (d *doc) Format() core.Format { return core.FormatFLAC }
 func (d *doc) Clone() core.NativeDoc {
 	c := &doc{
 		stray:            d.stray.Clone(),
-		leadingUnread:    d.leadingUnread,
+		strayRead:        d.strayRead,
 		vendor:           d.vendor,
 		comments:         slices.Clone(d.comments),
 		origCommentCount: d.origCommentCount,
@@ -115,7 +115,7 @@ func cloneByteSlices(in [][]byte) [][]byte {
 
 // Describe summarizes native blocks for dump/native views.
 func (d *doc) Describe() []core.NativeEntry {
-	out := d.stray.Entries(d.leadingUnread, d.flacStart)
+	out := d.stray.Entries(d.strayRead, d.flacStart)
 	for _, b := range d.blocks {
 		e := core.NativeEntry{Kind: blockName(b.code), Size: len(b.body)}
 		switch b.code {

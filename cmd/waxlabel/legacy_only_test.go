@@ -144,19 +144,65 @@ func TestDumpNoteNamesChainedTags(t *testing.T) {
 	}
 }
 
+// TestDumpNativeNotesOnlyContentNoReaderReturns: dump --native lists a stray tag's cover and chapters
+// as legacy content, so its note names only what no reader returns, a rating here, and is left out
+// where nothing is; dump without --native notes both.
+func TestDumpNativeNotesOnlyContentNoReaderReturns(t *testing.T) {
+	cover := testfile.ID3v2(3, testfile.FrontCover("image/png", testfile.PNG()))
+	rated := testfile.ID3v2(3, testfile.FrontCover("image/png", testfile.PNG()), testfile.ID3Frame(3, "POPM", []byte("me@example.com\x00\xC8")))
+	for _, c := range []struct {
+		name              string
+		lead              []byte
+		native, notNative string
+	}{
+		{"a cover", cover, "", "content not shown"},
+		{"a cover and a rating", rated, "content no reader returns", "content not shown"},
+	} {
+		path := filepath.Join(t.TempDir(), "lead.flac")
+		if err := os.WriteFile(path, slices.Concat(c.lead, testfile.TaggedFLAC("test")), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, args := range [][]string{{"dump", "--native", path}, {"dump", path}} {
+			out, _, code := runCLI(t, args...)
+			want := c.notNative
+			if len(args) == 3 {
+				want = c.native
+			}
+			var note string
+			for line := range strings.Lines(out) {
+				if strings.Contains(line, "note:    a legacy container holds content") {
+					note = line
+				}
+			}
+			if code != 0 || want == "" && note != "" || want != "" && (!strings.Contains(note, want) || !strings.Contains(note, "unread frame or item")) {
+				t.Errorf("%s, %v: exit %d, note %q; want one naming %q and an unread frame among its kinds", c.name, args[:len(args)-1], code, note, want)
+			}
+		}
+	}
+}
+
 // TestDumpAndLintSurfaceLegacyOnly: dump legacy note and lint legacy-only-tags for legacy-only tag.
+// The note points dump to --native, and dump --native to the families it lists.
 func TestDumpAndLintSurfaceLegacyOnly(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.flac")
 	if err := os.WriteFile(path, legacyOnlyFLAC(), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	out, _, code := runCLI(t, "dump", path)
-	if code != 0 {
-		t.Fatalf("dump exit = %d", code)
-	}
-	if !strings.Contains(out, "only in a legacy container") {
-		t.Errorf("dump missing the legacy note:\n%s", out)
+	for _, c := range []struct {
+		args []string
+		see  string
+	}{
+		{[]string{"dump", path}, "see --native"},
+		{[]string{"dump", "--native", path}, "see the families"},
+	} {
+		out, _, code := runCLI(t, c.args...)
+		if code != 0 {
+			t.Fatalf("%v exit = %d", c.args[:len(c.args)-1], code)
+		}
+		if !strings.Contains(out, "only in a legacy container; "+c.see+"\n") {
+			t.Errorf("%v missing the legacy note, %q:\n%s", c.args[:len(c.args)-1], c.see, out)
+		}
 	}
 
 	lintOut, _, _ := runCLI(t, "lint", path)
