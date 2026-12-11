@@ -2,6 +2,85 @@
 
 All notable changes to this project are documented here.
 
+## [1.12.0]
+
+### Fixed
+
+- A USLT frame's text drops its trailing terminators by the encoding's width, as a COMM frame's
+  does: lyrics written through mutagen, by Picard, beets or `mid3v2`, kept their closing NUL,
+  linted `invalid-text`, and a copy to another format dropped them.
+- A FLAC stream whose STREAMINFO its encoder never finished, as `ffmpeg -f flac pipe:1` and
+  `flac -c` reading a pipe write it, reads the samples its frames hold: a total of 0 read no
+  length, and the 0x3FFFFFFF a piped WAV gives read 24347 s and `truncated-audio`. A
+  STREAMINFO with an all-zero MD5 and a minimum frame size of 0 is unfinished and states no total,
+  so only a last frame the end of the file cuts warns there; a finished total the frames fall short
+  of warns "STREAMINFO declares N samples, but the frames hold M", as Ogg FLAC does.
+- A fragmented MP4, as ffmpeg's `frag_keyframe`, `empty_moov`, DASH and ismv output, reads the
+  samples its fragments hold: one whose `moov` holds none read no length, a hybrid its sample
+  table's half, and an ismv's all-ones `mdhd` duration 9223372036 s. An Opus track with no edit list
+  loses its `dOps` pre-skip, which read as audio.
+- A Matroska or WebM file with no Duration, as ffmpeg writes to a pipe, reads its frames; it read
+  no length. An LC AAC track at 22.05 or 24 kHz that mkvmerge states at twice its rate reads the
+  rate its config holds, as ffmpeg plays it; it read 44.1 or 48 kHz. An HE-AAC track mkvmerge
+  remuxes reads the rate and channels a decoder plays, as MP4 and ADTS do, the digest unchanged:
+  fdk's downsampled SBR read 96 kHz where 48 kHz plays, or 48 where 96 does, and HE-AACv2 1
+  channel where 2 play.
+- A chained Ogg file, as an Icecast stream ripped to disk, reads its links' lengths added up, each
+  measured as it plays alone, and its bitrate over every link; it read its first link's alone: a
+  file of a 0.4 s and a 0.3 s link read 0.4 s of 0.7 s. Tags and other properties stay the first
+  link's, writes and the digest stay refused, and the warning and the digest's refusal say so.
+- A Musepack stream written to a pipe, whose header holds the encoder's placeholder count, reads
+  the frames it holds, as libmpcdec plays them, with no warning: mpcenc's SV8 read 17 hours,
+  mppenc's SV7 10000 or 24 hours.
+- A WMA file cut short reads the span of its whole packets and warns `truncated-audio`: its Data
+  Object running past the end of the file was dropped, and it read `no-audio` at its full length.
+- An ADTS stream, or an MP3 stream with no Xing, Info or VBRI header, whose last frame the end of
+  the file cuts warns `truncated-audio`, as one a tag cuts did.
+
+### Changed
+
+- An MP3 stream whose Xing or Info header carries a LAME, Lavf or Lavc extension is trimmed as
+  ffmpeg and mpg123 play it: the encoder's delay and the decoder's 529 samples at the head, the
+  padding past those 529 at the tail. Streams padded under 529, as libshine, `ffmpeg -c:a copy`
+  (stating a delay and padding of 0) and `-ss`/`-t` copies write them, read up to 529 samples
+  shorter; those padded 529 or more read as before. Joined streams each take their own.
+- A file cut short, as an interrupted download leaves it, reads the whole units it holds, trimmed
+  as a decoder trims what they hold, where it read its header's length: MP3 and FLAC frames, MP4
+  samples, Matroska blocks, WavPack blocks, Monkey's Audio frames, Musepack SV7 frames and
+  SV8 frames as libmpcdec decodes them, and ASF packets. Each warns `truncated-audio`. A 1 s LAME
+  MP3 cut near its middle read 1 s and reads 0.47 s, what ffmpeg decodes; a cut WavPack, Monkey's
+  Audio or Musepack file read its header's length with no warning.
+- In a Matroska or WebM file with no video track of more than one frame (a cover-art frame, as
+  `ffmpeg -c copy` carries from an MP3, leaves it audio), a track's length is its frames' samples,
+  every block and lace counted, less its CodecDelay (Opus with none: its pre-skip) and every
+  DiscardPadding, as ffmpeg plays it, and `TotalSamples` is set; a parse of such a file reads every
+  cluster. Info Duration, which it read, rounds to the millisecond and need not trim as the codec
+  does: ffmpeg's encodes read 2 to 25 ms long, its stream copies off by their codec delay and
+  padding either way (an MP3 copied in read 30 to 51 ms long, an M4A with an edit list 22 ms
+  short). Opus, Vorbis, FLAC, AAC (not AAC-LD, AAC-ELD or xHE-AAC), MPEG audio, AC-3 and PCM
+  frames are counted, under the header removal older mkvmerge applies too; a track of another
+  codec, or in a file whose video track holds more than one frame, ends where its last block does.
+- An MP4's length is its sound track's samples the file holds, from the sample table and each
+  fragment, less the first edit's media time, capped at the edit list's segments where they fall
+  short by more than a movie tick (a segment of 0, as ffmpeg's `delay_moov` writes, caps nothing),
+  and `TotalSamples` is set. It read `mdhd`'s duration capped by the segments; besides the
+  fragmented and cut files above, a file whose edit list rounded its length to the movie's
+  milliseconds moves by under one tick.
+- ffmpeg's Matroska and WebM files read one `ENCODER` value, the album's `Lavf` stamp, the track's
+  `Lavc` stamp its echo: they read two, with `conflicting-families`, `single-valued-multi` and a
+  `conflict` cardinality. A stamp beside a value that is no stamp still conflicts. Each stamp the
+  file holds warns `inherited-encoder` once, one the tags leave out naming its scope; that warning
+  in Matroska and MP4, and Matroska's `conflicting-families`, carry their key.
+- A WAV, RF64, AIFF, Matroska, WebM, MP4 or ASF file behind a leading ID3v2 tag, as `mid3v2` and
+  mutagen's `ID3().save` put ahead of any file, reads as itself, as FLAC and Ogg do: its own tags
+  canonical, the ID3v2 tag a legacy family, `stray-leading-id3` first, the clean file's properties
+  and digest. It read `could not identify`. An edit keeps the tag and `--legacy strip` removes it;
+  on WAV and AIFF `lint --fix` removes a redundant one alone, leaving LIST/INFO and text chunks
+  where they are. A fragmented MP4, or a Matroska file that is not rewritten (two SeekHeads, as
+  mkvpropedit can leave), takes a strip that copies the container; ASF stays read-only. An MP4's
+  warning adds that a player counting its offsets from the start of the file misreads the audio,
+  where a sample table or a base data offset places it.
+
 ## [1.11.0]
 
 ### Fixed

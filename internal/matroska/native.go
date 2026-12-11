@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 )
 
 // simpleTag is one parsed Matroska SimpleTag: its name, its string value (or the length
@@ -104,6 +105,9 @@ type doc struct {
 	bitDepth   int
 
 	wb *writeBase // byte-level rewrite base; nil if the layout was unparseable
+
+	// ahead is the stray leading ID3v2 tag ahead of the EBML header, which every offset counts from.
+	ahead id3.StrayAhead
 }
 
 // writeBase is the structural snapshot the writer needs: the Segment header and
@@ -253,13 +257,21 @@ func (d *doc) Clone() core.NativeDoc {
 	}
 	c.attachments = slices.Clone(d.attachments)
 	c.tracks = slices.Clone(d.tracks)
+	c.ahead = d.ahead.Clone()
 	return &c
 }
 
+// StrayAhead is the stray leading tag ahead of the EBML header ([id3.FrontedDoc]).
+func (d *doc) StrayAhead() *id3.StrayAhead { return &d.ahead }
+
+// CopyRefusal is nil: the EBML document, copied as the file holds it, reads alike behind no tag,
+// whatever keeps the writer from rewriting it ([id3.FrontedDoc]).
+func (d *doc) CopyRefusal() error { return nil }
+
 // Describe summarizes the scoped tag tree, attachments, and tracks for the
-// dump/native views.
+// dump/native views, a stray leading tag first.
 func (d *doc) Describe() []core.NativeEntry {
-	out := make([]core.NativeEntry, 0, len(d.groups)+len(d.attachments)+2)
+	out := d.ahead.Entries()
 	dt := d.docType
 	if dt == "" {
 		dt = "matroska"

@@ -8,7 +8,8 @@
 // verbatim. An item keeps the encoding the file gave it while its value stands.
 //
 // The audio essence is the sound tracks' sample chunks; without readable sample tables,
-// the mdats.
+// the mdats. The length is that of the first sound track's samples the file holds, in its
+// sample table and its movie fragments, trimmed as its edit list says (soundLength).
 //
 // Chapters: Nero chpl and QuickTime text track, projected together; an edit rewrites
 // both (chpl plus the text track a tref "chap" entry names, samples in an mdat behind the
@@ -29,6 +30,7 @@ import (
 	"time"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 	"github.com/colespringer/waxlabel/tag"
 )
 
@@ -48,9 +50,6 @@ func (Codec) Format() core.Format { return core.FormatMP4 }
 func (Codec) Extensions() []string {
 	return []string{".m4a", ".mp4", ".m4b", ".m4r", ".mov", ".alac"}
 }
-
-// SkipsLeadingID3 is false: MP4 expects an atom at offset 0.
-func (Codec) SkipsLeadingID3() bool { return false }
 
 // Sniff matches ....ftyp. Brand is not inspected here; Parse rejects moov-less
 // fragments and marks fragmented files unwritable.
@@ -79,15 +78,29 @@ func (Codec) Sniff(header []byte) bool {
 	return false
 }
 
-// Parse reads metadata from src into a Media.
+// Parse reads metadata from src into a Media, behind a stray leading ID3v2 tag if one precedes it:
+// the file reads as it did before the tag was put ahead of it, its offsets counted from its first
+// box.
 func (c Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
-	return parse(ctx, src, opts)
+	return id3.ReadFronted(ctx, src, opts, c, "MP4", strayNote, parse)
+}
+
+// strayNote ends the warning of a stray leading tag ahead of m where a player that counts the
+// offsets placing the audio from the start of the file finds it elsewhere. Fragments based on their
+// moof are found from it wherever it lies.
+func strayNote(m *core.Media) string {
+	if d, ok := m.Native.(*doc); !ok || !d.offsetsFromStart {
+		return ""
+	}
+	return "; the MP4's sample offsets count from its first box, so a player that counts them from the start of the file misreads the audio, which a legacy strip repairs"
 }
 
 // Capabilities: ilst tags/art fully writable; chapters from chpl and QT text track
 // (edit rewrites both). Numeric gnre reads; a write keeps it only for an unchanged
 // value or with NumericGenre, else it becomes a text genre.
-// Fragmented files (top-level moof) report ReadOnly; m == nil reports writable.
+// Fragmented files (top-level moof) report ReadOnly; m == nil reports writable. Behind a stray
+// leading tag, which a strip that changes nothing else takes off any file, such a file's tags are
+// read-only instead ([core.Capabilities.TagsReadOnlyReason]).
 func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabilities {
 	fields := core.Capability{
 		Read: core.AccessFull, Write: core.AccessFull,
@@ -158,12 +171,18 @@ func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabiliti
 	add(tag.ITunesGapless, core.WithValueDrop(fields, gaplessValueDropped))
 	add(tag.ShowMovement, core.WithValueDrop(fields, showMovementValueDropped))
 	// ReadOnly from the same refuseWrite Plan uses (capability matches write outcome).
-	var refusal error
+	var refusal, stripOnly, tagsReadOnly error
 	var parsed []item
 	ilst := true
 	if m != nil {
 		if d, ok := m.Native.(*doc); ok && d != nil {
 			refusal, parsed = d.refuseWrite(), d.items
+			if len(d.ahead.Stray.Raw) > 0 {
+				// The boxes are always copied as the file holds them, so behind the tag a file
+				// refusing every rewrite takes a strip that changes nothing else.
+				refusal, tagsReadOnly = nil, refusal
+				_, stripOnly = d.ahead.Refusals(nil, opts)
+			}
 			// A keys store, the file's own or a second one beside its ilst, holds what an
 			// iTunes ilst has no form for: the plan's own result grades those.
 			ilst = !mdtaStore(d) && d.second == nil
@@ -177,6 +196,8 @@ func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabiliti
 	// An edit that fits reuses the ilst and free region in place unless the policy reuses none.
 	caps := core.NewCapabilities(core.FormatMP4, refusal != nil, fields, pictures, chapters, core.AccessPartial, perField).
 		WithReadOnlyReason(refusal).
+		WithStripOnlyReason(stripOnly).
+		WithTagsReadOnlyReason(tagsReadOnly).
 		WithValueSizeLimit(limit, store)
 	if ilst {
 		return caps.WithRenderedFields(ilstRendering(opts.NumericGenre))

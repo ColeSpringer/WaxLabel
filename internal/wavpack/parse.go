@@ -86,7 +86,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if err != nil {
 		return nil, err
 	}
-	warnings = append(warnings, d.trailer.Warnings("after the WavPack stream")...)
+	warnings = append(warnings, cutHeaderUnwarned(d.trailer, walk.header)...)
 	if walk.firstLen > 0 {
 		d.header.blockSize = uint32(walk.firstLen - 8)
 	}
@@ -100,6 +100,15 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 	if walk.gaps.bytes > 0 {
 		warnings = core.Warn(warnings, core.WarnTrailingBytes, walk.gaps.warning())
+	}
+	switch {
+	case walk.cut && h.statedTotal() > 0:
+		warnings = core.Warn(warnings, core.WarnTruncatedAudio, fmt.Sprintf(
+			"the first WavPack block declares %d samples, but the whole blocks hold %d; file may be truncated", h.totalSamples, walk.samples))
+	case walk.cut && walk.past > 0:
+		warnings = core.WarnTruncated(warnings, fmt.Sprintf("the last WavPack block, by %d byte(s),", walk.past))
+	case walk.cut:
+		warnings = core.WarnTruncated(warnings, "the last WavPack block")
 	}
 
 	media := &core.Media{Format: core.FormatWavPack, Native: d}
@@ -134,9 +143,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 // refused, and one that fails with a device error is that error. The length is what the file holds:
 // the total the first block states, or the samples the walk counts by index, take in those of a
 // block whose marker or size is damaged, or that is damaged past its header fields behind the
-// first, which a decoder skips, stops at or refuses the file for. A first block damaged past its
-// header fields is no block: the stream starts behind it, past index 0, and the walk measures a
-// length without its samples.
+// first, which a decoder skips, stops at or refuses the file for; a stream cut short of the total
+// holds its whole sample groups. A first block damaged past its header fields is no block: the
+// stream starts behind it, past index 0, and the walk measures a length without its samples.
 func buildTrack(ctx context.Context, src core.ReaderAtSized, d *doc, walk chain, audioLen, limit int64) (core.AudioTrack, error) {
 	h := d.header
 	t := core.AudioTrack{
@@ -150,9 +159,9 @@ func buildTrack(ctx context.Context, src core.ReaderAtSized, d *doc, walk chain,
 		t.BitsPerSample = 32
 	}
 	switch {
-	case h.blockIndex == 0 && h.statesTotal():
+	case h.blockIndex == 0 && h.statesTotal() && !walk.cut:
 		t.TotalSamples = h.totalSamples
-	case walk.end >= 0:
+	case walk.end >= 0 || walk.cut:
 		t.TotalSamples = walk.samples
 	}
 
@@ -204,4 +213,18 @@ func buildTrack(ctx context.Context, src core.ReaderAtSized, d *doc, walk chain,
 	t.Duration = core.SamplesToDuration(t.TotalSamples, t.SampleRate)
 	t.Bitrate = core.AverageBitrate(audioLen, t.Duration.Seconds())
 	return t, nil
+}
+
+// cutHeaderUnwarned is the trailer's warnings, but for the bytes after the stream where they are
+// just the n bytes of a block header the cut lost, which the truncated-audio warning stands for.
+func cutHeaderUnwarned(t tail.Trailer, n int64) []core.Warning {
+	ws := t.Warnings("after the WavPack stream")
+	if n == 0 || len(t.Regions) == 0 || t.Regions[0].Kind != tail.KindJunk || t.Regions[0].Len != n {
+		return ws
+	}
+	// The first region's warning is the first of its code.
+	if i := slices.IndexFunc(ws, func(w core.Warning) bool { return w.Code == core.WarnTrailingBytes }); i >= 0 {
+		ws = slices.Delete(ws, i, i+1)
+	}
+	return ws
 }

@@ -31,10 +31,6 @@ func init() { core.Register(New()) }
 func (Codec) Format() core.Format  { return core.FormatMonkeysAudio }
 func (Codec) Extensions() []string { return []string{".ape"} }
 
-// SkipsLeadingID3 is true: some taggers write a front ID3v2, preserved as legacy.
-// core.DetectLeading peeks past it for "MAC ".
-func (Codec) SkipsLeadingID3() bool { return true }
-
 // Sniff matches "MAC " at offset 0 (trailing space is part of the marker). Leading-ID3v2 files are
 // recognized via DetectLeading instead.
 func (Codec) Sniff(header []byte) bool {

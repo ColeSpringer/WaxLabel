@@ -272,8 +272,10 @@ func TestOggChainedReadBestEffortWriteRefused(t *testing.T) {
 	chained := append(slices.Clone(readFixture(t, sampleOgg)), readFixture(t, notagsOgg)...)
 	doc := mustParseBytes(t, chained)
 
-	if !hasWarning(doc, wl.WarnChainedStream) {
-		t.Error("expected a chained-stream warning")
+	if !slices.ContainsFunc(doc.Warnings(), func(w wl.Warning) bool {
+		return w.Code == wl.WarnChainedStream && strings.Contains(w.Message, "its length and bitrate are its links' added up")
+	}) {
+		t.Errorf("warnings = %v, want chained-stream saying the links are added up", doc.Warnings())
 	}
 	if doc.Fields().Title != "Sample Title" {
 		t.Errorf("best-effort read should still surface the first stream's title, got %q", doc.Fields().Title)
@@ -281,9 +283,10 @@ func TestOggChainedReadBestEffortWriteRefused(t *testing.T) {
 	if _, err := doc.Edit().Set(tag.Title, "nope").Prepare(); !errors.Is(err, waxerr.ErrChainedStream) {
 		t.Errorf("writing a chained stream should fail with ErrChainedStream, got %v", err)
 	}
-	// Only the first link is read, so there is no digest of the file's audio to give.
-	if _, err := doc.HashAudioEssence(context.Background(), wl.WithHashSource(wl.BytesSource(chained))); !errors.Is(err, waxerr.ErrChainedStream) {
-		t.Errorf("hashing a chained stream's essence: err = %v, want ErrChainedStream", err)
+	// The later links are measured, not kept as essence, so there is no digest of the file's audio to give.
+	if _, err := doc.HashAudioEssence(context.Background(), wl.WithHashSource(wl.BytesSource(chained))); !errors.Is(err, waxerr.ErrChainedStream) ||
+		!strings.Contains(err.Error(), "later links count toward its length and bitrate") {
+		t.Errorf("hashing a chained stream's essence: err = %v, want ErrChainedStream saying why", err)
 	}
 	if _, err := doc.HashFile(context.Background(), wl.WithHashSource(wl.BytesSource(chained))); err != nil {
 		t.Errorf("the whole-file digest of a chained stream: %v", err)

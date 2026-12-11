@@ -14,8 +14,6 @@ type longCodec struct{ Codec }
 
 func init() { Register(longCodec{}) }
 
-func (longCodec) SkipsLeadingID3() bool { return true }
-
 func (longCodec) Format() Format { return FormatUnknown }
 
 func (longCodec) Resync(window []byte) (int, bool) {
@@ -47,8 +45,6 @@ func TestStreamWithinSeesAUnitThatNeedsAThirdOfAWindow(t *testing.T) {
 type spanCodec struct{ Codec }
 
 func init() { Register(spanCodec{}) }
-
-func (spanCodec) SkipsLeadingID3() bool { return true }
 
 func (spanCodec) Format() Format { return FormatWavPack }
 

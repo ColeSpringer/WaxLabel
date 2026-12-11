@@ -3,7 +3,8 @@
 // chapters. Cluster/essence rewrite is out of scope. Codec is internal.
 //
 // EBML tree: Tags as Tag+Targets+SimpleTag; title in Info.Title; cover in
-// Attachments; geometry from Tracks. Cluster payloads are ranged, not read.
+// Attachments; geometry from Tracks; lengths from the Clusters' block headers and the
+// first bytes of their frames, whose payloads are otherwise ranged, not read.
 // Native doc keeps the full scoped tag tree. Reimplemented from RFC 8794/9559.
 //
 // The canonical tags are the file's own: a Tag naming an attachment, a chapter, an
@@ -17,6 +18,7 @@ import (
 	"time"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 )
 
 // Codec implements core.Codec for Matroska (read + tag/title/attachment/chapter write).
@@ -30,23 +32,23 @@ func init() { core.Register(New()) }
 func (Codec) Format() core.Format  { return core.FormatMatroska }
 func (Codec) Extensions() []string { return []string{".mka", ".webm", ".mkv", ".mk3d", ".mks"} }
 
-// SkipsLeadingID3 is false: files begin with an EBML header.
-func (Codec) SkipsLeadingID3() bool { return false }
-
 // Sniff matches EBML magic via idEBML (same as the parser).
 func (Codec) Sniff(header []byte) bool {
 	return len(header) >= 4 && binary.BigEndian.Uint32(header[:4]) == idEBML
 }
 
-// Parse reads metadata from src into a Media.
+// Parse reads metadata from src into a Media, behind a stray leading ID3v2 tag if one precedes it.
 func (c Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
-	return parse(ctx, src, opts)
+	return id3.ReadFronted(ctx, src, opts, c, "Matroska", nil, parse)
 }
 
 // Capabilities: tags + title + default-edition chapters; cover as AttachedFile
 // except WebM (no Attachments). WebM picture Write=AccessNone when m is WebM
 // (report==result); nil m stays optimistic Matroska (Plan refuses WebM cover). WebM
-// chapters lose the hidden and disabled flags its subset lacks.
+// chapters lose the hidden and disabled flags its subset lacks. A stray leading tag the file
+// cannot keep leaves only a strip written ([id3.StrayAhead.Refusals]). Behind a stray tag, which a
+// strip that changes nothing else takes off any file, a file the writer refuses to rewrite has its
+// tags read-only instead ([core.Capabilities.TagsReadOnlyReason]).
 func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabilities {
 	fields := core.Capability{
 		Read: core.AccessFull, Write: core.AccessFull,
@@ -118,16 +120,24 @@ func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabiliti
 			"a hidden or disabled chapter is written visible and enabled, and a new edition carries no default flag: the WebM subset has none of the three")
 	}
 	// ReadOnly from the same refuseWrite Plan uses.
-	var refusal error
+	var refusal, stripOnly, tagsReadOnly error
 	if m != nil {
-		if d, ok := m.Native.(*doc); ok && d != nil && d.wb != nil {
-			refusal = d.refuseWrite()
+		if d, ok := m.Native.(*doc); ok && d != nil {
+			if d.wb != nil {
+				refusal = d.refuseWrite()
+			}
+			if len(d.ahead.Stray.Raw) > 0 {
+				refusal, tagsReadOnly = nil, refusal
+				_, stripOnly = d.ahead.Refusals(nil, opts)
+			}
 		}
 	}
 	return core.NewCapabilities(core.FormatMatroska, refusal != nil, fields, pictures, chapters, core.AccessNone, nil).
 		WithTextQualifiers(core.TextLossDescription, "").
 		WithFieldClassifier(TransferClassifier).
-		WithReadOnlyReason(refusal)
+		WithReadOnlyReason(refusal).
+		WithStripOnlyReason(stripOnly).
+		WithTagsReadOnlyReason(tagsReadOnly)
 }
 
 // EssenceExtent: matroska-clusters-v2 + first-track CodecID/geometry, then

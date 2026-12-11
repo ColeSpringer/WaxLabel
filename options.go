@@ -67,7 +67,8 @@ func WithPadding(p PaddingPolicy) WriteOption {
 // they alone hold, which the plan warns of ([WarnLegacyStripDropped]); a strip whose output would
 // not read back with the same audio, or could lose some, is refused. On WAV and AIFF it moves
 // the LIST/INFO and native text chunk values into the ID3 chunk and removes those
-// chunks. [Document.PlanLintFix] never chooses strip when that would destroy unique data.
+// chunks. [Document.PlanLintFix] never chooses strip when that would destroy unique data, and
+// ahead of a WAV or AIFF removes a stray leading ID3v2 tag alone, the chunks left as they are.
 func WithLegacyPolicy(p LegacyPolicy) WriteOption {
 	return func(o *core.WriteOptions) { o.Legacy = p }
 }

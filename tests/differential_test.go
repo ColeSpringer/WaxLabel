@@ -349,7 +349,8 @@ func TestDifferentialMP3Duration(t *testing.T) {
 
 // A headerless constant-bitrate MP3 cut inside its last frame plays its whole frames, padded or not.
 // ffmpeg's decoder (6.1 and 8.0 alike) also plays the cut frame, as a whole frame of samples, once
-// the cut leaves its 4-byte header: samples of bytes the file does not hold, so they are not counted.
+// the cut leaves its 4-byte header: samples of bytes the file does not hold, so they are not counted,
+// and the file reads truncated.
 func TestDifferentialMP3CutLastFrame(t *testing.T) {
 	requireTool(t, "ffmpeg")
 	for _, rate := range []int{44100, 48000} { // 48 kHz frames at 128 kbps are never padded
@@ -375,12 +376,159 @@ func TestDifferentialMP3CutLastFrame(t *testing.T) {
 				if keep >= 4 {
 					want -= 1152
 				}
-				if got := mustParseFile(t, cut).Properties().First().TotalSamples; got != uint64(want) {
+				doc := mustParseFile(t, cut)
+				if got := doc.Properties().First().TotalSamples; got != uint64(want) {
 					t.Errorf("%d bytes of the last frame left: %d samples, want the %d of the whole frames ffmpeg decodes", keep, got, want)
+				}
+				if warned := hasWarning(doc, wl.WarnTruncatedAudio); warned != (keep >= 4) {
+					t.Errorf("%d bytes of the last frame left: warnings %v; want truncated-audio once its header is left", keep, doc.Warnings())
 				}
 			}
 		})
 	}
+}
+
+// An MP3 ffmpeg's muxer wrote around frames it did not encode, copied with -c:a copy from a pipe, out
+// of MP4 or cut by -ss and -t, or encoded by libshine, carries an Info header that states no delay or
+// padding, or the source's delay alone: ffmpeg still skips the decoder's own 529 samples with the
+// delay, and the length is what it decodes, with no warning.
+func TestDifferentialMP3InfoWithoutPadding(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	tone := func(rate int) []string {
+		return []string{"-f", "lavfi", "-i", fmt.Sprintf("sine=frequency=440:duration=1:sample_rate=%d", rate), "-ac", "1"}
+	}
+	// piped is a LAME encode at rate and kbps written to a pipe, as a file holds what ffmpeg wrote to it.
+	piped := func(t *testing.T, name string, rate int, kbps string) string {
+		args := append([]string{"-hide_banner", "-loglevel", "error"}, tone(rate)...)
+		out, err := exec.Command("ffmpeg", append(args, "-c:a", "libmp3lame", "-b:a", kbps, "-f", "mp3", "pipe:1")...).Output()
+		if err != nil {
+			t.Fatalf("ffmpeg to a pipe: %v", err)
+		}
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, out, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, c := range []struct {
+		name string
+		make func(t *testing.T, path string) string
+	}{
+		{"a copy of a pipe at 44.1 kHz", func(t *testing.T, path string) string {
+			return ffmpegEncode(t, path, "-f", "mp3", "-i", piped(t, "pipe44.mp3", 44100, "64k"), "-c:a", "copy")
+		}},
+		{"a copy of a pipe at 22.05 kHz", func(t *testing.T, path string) string {
+			return ffmpegEncode(t, path, "-f", "mp3", "-i", piped(t, "pipe22.mp3", 22050, "32k"), "-c:a", "copy")
+		}},
+		{"a cut copy", func(t *testing.T, path string) string {
+			lame := ffmpegEncode(t, filepath.Join(dir, "lame.mp3"), append(tone(44100), "-c:a", "libmp3lame", "-b:a", "64k")...)
+			return ffmpegEncode(t, path, "-ss", "0.3", "-t", "0.5", "-i", lame, "-c", "copy")
+		}},
+		{"a copy out of MP4", func(t *testing.T, path string) string {
+			mp4 := ffmpegEncode(t, filepath.Join(dir, "lame.mp4"), append(tone(44100), "-c:a", "libmp3lame", "-b:a", "64k")...)
+			return ffmpegEncode(t, path, "-i", mp4, "-c:a", "copy")
+		}},
+		{"libshine", func(t *testing.T, path string) string {
+			if out, err := exec.Command("ffmpeg", "-hide_banner", "-encoders").Output(); err != nil || !bytes.Contains(out, []byte(" libshine ")) {
+				t.Skip("this ffmpeg has no libshine encoder")
+			}
+			return ffmpegEncode(t, path, append(tone(44100), "-c:a", "libshine", "-b:a", "64k")...)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			path := c.make(t, filepath.Join(dir, "out.mp3"))
+			doc := mustParseFile(t, path)
+			if got, want := doc.Properties().First().TotalSamples, ffmpegDecodedSamples(t, path, 1); got != uint64(want) {
+				t.Errorf("TotalSamples %d, want the %d ffmpeg decodes", got, want)
+			}
+			if hasWarning(doc, wl.WarnTruncatedAudio) {
+				t.Errorf("warnings %v, want no truncated-audio", doc.Warnings())
+			}
+		})
+	}
+}
+
+// A LAME file a download cut short, at a frame or inside one, at one bitrate or several, plays its
+// whole frames less the head's trim and what they hold of the padding ffmpeg drops: what ffmpeg
+// decodes from those frames alone. ffmpeg plays a cut frame whose header is left as a whole one, of
+// bytes the file does not hold, so its decode of the cut file is no witness. The lame command line
+// pads up to 2802 samples, past the last frame and the decoder's 529; ffmpeg's libmp3lame pads less,
+// so its header is given such a padding, which ffmpeg trims by. The file reads truncated.
+func TestDifferentialMP3CutDownload(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	for _, c := range []struct {
+		name    string
+		args    []string
+		padding int // the padding the header is given; 0 keeps the encoder's
+	}{
+		{"cbr", []string{"-b:a", "64k"}, 0},
+		{"vbr", []string{"-q:a", "5"}, 0},
+		{"cbr, padded as the lame command line pads", []string{"-b:a", "64k"}, 2604},
+	} {
+		path := ffmpegEncode(t, filepath.Join(dir, "lame.mp3"), append([]string{"-f", "lavfi", "-i",
+			"sine=frequency=440:duration=1:sample_rate=44100", "-ac", "1", "-c:a", "libmp3lame"}, c.args...)...)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := 0
+		if bytes.HasPrefix(data, []byte("ID3")) {
+			at = 10 + (int(data[6])<<21 | int(data[7])<<14 | int(data[8])<<7 | int(data[9]))
+		}
+		if c.padding > 0 {
+			setLAMEPadding(t, data[at:], c.padding)
+		}
+		starts := mpegFrameStarts(data[at:])
+		if len(starts) < 40 {
+			t.Fatalf("setup: %s holds %d frames", c.name, len(starts))
+		}
+		for _, frame := range []int{20, len(starts) - 2, len(starts) - 1} {
+			whole := filepath.Join(dir, "whole.mp3")
+			if err := os.WriteFile(whole, data[:at+starts[frame]], 0o644); err != nil {
+				t.Fatal(err)
+			}
+			want := ffmpegDecodedSamples(t, whole, 1)
+			for _, inside := range []int{0, 50} {
+				cut := filepath.Join(dir, "cut.mp3")
+				if err := os.WriteFile(cut, data[:at+starts[frame]+inside], 0o644); err != nil {
+					t.Fatal(err)
+				}
+				doc := mustParseFile(t, cut)
+				if got := doc.Properties().First().TotalSamples; got != uint64(want) {
+					t.Errorf("%s cut %d bytes into frame %d: %d samples, want the %d ffmpeg decodes from the whole frames", c.name, inside, frame, got, want)
+				}
+				if !hasWarning(doc, wl.WarnTruncatedAudio) {
+					t.Errorf("%s cut %d bytes into frame %d: warnings %v, want truncated-audio", c.name, inside, frame, doc.Warnings())
+				}
+			}
+		}
+	}
+}
+
+// setLAMEPadding sets the padding the extension behind the Xing or Info header of stream's first
+// frame states.
+func setLAMEPadding(t *testing.T, stream []byte, padding int) {
+	t.Helper()
+	at := bytes.Index(stream[:200], []byte("Info"))
+	if at < 0 {
+		at = bytes.Index(stream[:200], []byte("Xing"))
+	}
+	if at < 0 {
+		t.Fatal("setup: no Xing or Info header")
+	}
+	flags, ext := stream[at+7], at+8
+	for bit, size := range map[byte]int{1: 4, 2: 4, 4: 100, 8: 4} {
+		if flags&bit != 0 {
+			ext += size
+		}
+	}
+	if name := string(stream[ext : ext+4]); name != "LAME" && name != "Lavc" {
+		t.Fatalf("setup: extension %q", name)
+	}
+	stream[ext+22] = stream[ext+22]&0xF0 | byte(padding>>8)
+	stream[ext+23] = byte(padding)
 }
 
 // A joined MP3 holds what its parts hold: the samples ffmpeg decodes from each part alone, where it
@@ -447,6 +595,107 @@ func TestDifferentialMP3FreeFormatJoin(t *testing.T) {
 	want := ffmpegDecodedSamples(t, notagsMP3, 1) + freeformatSamples
 	if got := mustParseFile(t, path).Properties().First().TotalSamples; got != uint64(want) {
 		t.Errorf("TotalSamples %d, want the %d ffmpeg decodes from notags.mp3 and mpg123 from the free-format file", got, want)
+	}
+}
+
+// ffprobePacketStarts lists where the packets of a file's first audio stream start, in bytes.
+func ffprobePacketStarts(t *testing.T, path string) []int {
+	t.Helper()
+	out, err := exec.Command("ffprobe", "-hide_banner", "-loglevel", "error", "-select_streams", "a:0",
+		"-show_entries", "packet=pos", "-of", "csv=p=0", path).Output()
+	if err != nil {
+		t.Fatalf("ffprobe %s: %v", path, err)
+	}
+	var starts []int
+	for f := range strings.FieldsSeq(string(out)) {
+		n, err := strconv.Atoi(f)
+		if err != nil {
+			t.Fatalf("ffprobe %s: packet position %q: %v", path, f, err)
+		}
+		starts = append(starts, n)
+	}
+	return starts
+}
+
+// A FLAC ffmpeg writes to a pipe, whose STREAMINFO states no total, reads the samples ffmpeg
+// decodes, with no warning. Cut, it and a file ffmpeg finished read what ffmpeg decodes from the cut
+// copy, its whole frames, and warn: a cut inside a frame header, at its end, in its body, or just
+// short of its CRC-16.
+func TestDifferentialFLACPipeAndCut(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	requireTool(t, "ffprobe")
+	dir := t.TempDir()
+	pipeArgs := []string{"-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+		"-ac", "2", "-ar", "44100", "-c:a", "flac", "-f", "flac", "pipe:1"}
+	piped, err := exec.Command("ffmpeg", pipeArgs...).Output()
+	if err != nil {
+		t.Fatalf("ffmpeg to a pipe: %v", err)
+	}
+	pipePath := filepath.Join(dir, "pipe.flac")
+	if err := os.WriteFile(pipePath, piped, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	finished := ffmpegSine(t, filepath.Join(dir, "file.flac"), 2, 44100, "-c:a", "flac")
+	doc := mustParseFile(t, pipePath)
+	if got, want := doc.Properties().First().TotalSamples, ffmpegDecodedSamples(t, pipePath, 2); got != uint64(want) || hasWarning(doc, wl.WarnTruncatedAudio) {
+		t.Errorf("piped: TotalSamples %d, warnings %v; want the %d ffmpeg decodes, no truncated-audio", got, doc.Warnings(), want)
+	}
+	for _, src := range []string{pipePath, finished} {
+		data, err := os.ReadFile(src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		starts := ffprobePacketStarts(t, src)
+		if len(starts) < 8 {
+			t.Fatalf("setup: %s has %d frames", src, len(starts))
+		}
+		for _, k := range []int{3, len(starts) / 2, len(starts) - 1} {
+			next := len(data)
+			if k+1 < len(starts) {
+				next = starts[k+1]
+			}
+			for _, at := range []int{starts[k] + 3, starts[k] + 20, (starts[k] + next) / 2, next - 1} {
+				cut := filepath.Join(dir, "cut.flac")
+				if err := os.WriteFile(cut, data[:at], 0o644); err != nil {
+					t.Fatal(err)
+				}
+				want := ffmpegDecodedSamples(t, cut, 2)
+				doc := mustParseFile(t, cut)
+				if got := doc.Properties().First().TotalSamples; got != uint64(want) || countWarnings(doc, wl.WarnTruncatedAudio) != 1 {
+					t.Errorf("%s cut at %d, in frame %d: TotalSamples %d, warnings %v; want the %d ffmpeg decodes from the cut copy, one truncated-audio",
+						filepath.Base(src), at, k, got, doc.Warnings(), want)
+				}
+			}
+		}
+	}
+}
+
+// A WMA cut at a packet boundary reads the span of its whole packets, which agrees with what ffmpeg
+// decodes from the cut copy to 2 ms: each packet's send time and duration are whole milliseconds
+// (lossless24.wma's fifth packet ends at 370 ms, ffmpeg decodes 371.5), WMA v2 and WMA Lossless alike.
+func TestDifferentialWMACut(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	for _, c := range []struct {
+		path                 string
+		packets, size, count int
+	}{
+		{sampleWMA, sampleWMAPackets, sampleWMAPacketLen, 9},
+		{lossless24WMA, 5039, 13406, 6},
+	} {
+		data := readFixture(t, c.path)
+		for k := 1; k < c.count; k++ {
+			cut := filepath.Join(dir, "cut.wma")
+			if err := os.WriteFile(cut, data[:c.packets+k*c.size], 0o644); err != nil {
+				t.Fatal(err)
+			}
+			decoded := time.Duration(ffmpegDecodedSamples(t, cut, 2)) * time.Second / 44100
+			doc := mustParseFile(t, cut)
+			if got := doc.Properties().First().Duration; got <= 0 || (got-decoded).Abs() > 2*time.Millisecond || countWarnings(doc, wl.WarnTruncatedAudio) != 1 {
+				t.Errorf("%s cut after %d packets: Duration %v, warnings %v; want within 2 ms of the %v ffmpeg decodes, one truncated-audio",
+					filepath.Base(c.path), k, got, doc.Warnings(), decoded)
+			}
+		}
 	}
 }
 

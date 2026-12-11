@@ -7,7 +7,6 @@ import (
 	"math"
 	"slices"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	"github.com/colespringer/waxlabel/internal/bits"
@@ -21,7 +20,8 @@ import (
 
 // parse reads a Matroska/WebM file into a neutral Media: the scoped tag tree from
 // Segment.Tags, the segment title from Segment.Info, cover art from
-// Segment.Attachments, and the audio geometry from Segment.Tracks.
+// Segment.Attachments, the audio geometry from Segment.Tracks, and each track's length from
+// the blocks of the Clusters ([lengthWalk]).
 func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -35,8 +35,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 	// The depth guard also carries the per-parse breadth budget: eachChild counts every
 	// metadata element against MaxElements, so a flat run of empty EBML elements cannot
-	// amplify into descriptors and OOM. Clusters, walked by walkSegment, are exempt; see
-	// eachChild and TestMatroska*Clusters.
+	// amplify into descriptors and OOM. Clusters, walked by walkSegment, and their blocks are
+	// exempt; see eachChild and TestMatroska*Clusters.
 	depth := bits.NewDepth(opts.Limits.MaxDepth).WithElementCap(opts.Limits.MaxElements, "Matroska metadata elements")
 
 	d := &doc{}
@@ -74,6 +74,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 
 	var audioStart int64 = -1
 	var audioEnd, durationNs int64
+	var scale uint64 = 1000000 // no Info: the spec's default
+	lengths := newLengthWalk(src, limit)
 	var chapters []core.Chapter
 	var tagsSeen bool // capture the Tags CRC framing from the first master only (later masters merge)
 	var last element
@@ -101,7 +103,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 			if el.dataEnd > audioEnd {
 				audioEnd = el.dataEnd
 			}
-			return nil
+			return lengths.cluster(ctx, el)
 		}
 		// Charge every non-cluster level-1 child against the element budget.
 		if err := depth.Count(); err != nil {
@@ -124,10 +126,10 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 			wb.cues, err = captureCues(src, el, depth, limit)
 		case idInfo:
 			if wb.info, err = captureInfo(src, el, depth, limit); err == nil {
-				durationNs, err = parseInfo(src, el, depth, limit, d)
+				durationNs, scale, err = parseInfo(src, el, depth, limit, d)
 			}
 		case idTracks:
-			err = parseTracks(src, el, depth, limit, d)
+			err = parseTracks(src, el, depth, limit, d, lengths)
 		case idTags:
 			// The layout keeps the first Tags master and absorbs the rest, so capture the CRC
 			// flag from the first only. Every master is still parsed so its groups merge.
@@ -182,12 +184,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d.wb = wb
 	d.markOffAudio() // once the Tracks are read, wherever they stand
 
-	// Matroska has no per-track duration element; the segment Duration is the
-	// container's playable length, so it is the best value for every audio track.
-	if durationNs > 0 {
-		for i := range d.tracks {
-			d.tracks[i].Duration = time.Duration(durationNs)
-		}
+	if err := lengths.finish(ctx, d.tracks, durationNs, scale, wb.segClamped); err != nil {
+		return nil, err
 	}
 
 	// Matroska carries no average-bitrate element. Skip multi-track or video-bearing
@@ -199,11 +197,11 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 
 	media := &core.Media{Format: core.FormatMatroska, Native: d}
-	tags, families := project(d, media)
+	families, warnings := project(d, media)
 	media.Pictures = pics
 	media.Chapters = chapters
 	media.Families = families
-	media.Warnings = mediaWarnings(tags, families)
+	media.Warnings = warnings
 	media.Warnings = append(media.Warnings, invalidKeyWarnings(d)...)
 	media.Warnings = append(media.Warnings, invalidTextWarnings(media.Substituted)...)
 	media.Warnings = d.tagsDamage.warn(media.Warnings, "Tags")
@@ -219,6 +217,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		media.Warnings = core.Warn(media.Warnings, core.WarnTruncatedAudio, fmt.Sprintf(
 			"the Segment declares %d more byte(s) than the file holds; file may be truncated", segStart+int64(wb.segDeclared)-segEnd))
 		junk -= tailJunk // the head of an element the file ends in
+	} else {
+		media.Warnings = lengths.truncated(media.Warnings)
 	}
 	media.Warnings = core.WarnTrailing(media.Warnings, junk, "inside the Segment", "are no element")
 	if wb.unreadFrom > 0 {
@@ -259,9 +259,9 @@ func readDocType(src core.ReaderAtSized, ebml element, depth *bits.Depth, limit 
 }
 
 // parseInfo reads the timestamp scale, duration, and segment title. It returns
-// the duration in nanoseconds (Duration is in TimestampScale units). What of the Info is no
-// whole element counts toward its damage: a title edit renders it again.
-func parseInfo(src core.ReaderAtSized, info element, depth *bits.Depth, limit int64, d *doc) (int64, error) {
+// the duration in nanoseconds (Duration is in TimestampScale units) and the scale. What of the Info
+// is no whole element counts toward its damage: a title edit renders it again.
+func parseInfo(src core.ReaderAtSized, info element, depth *bits.Depth, limit int64, d *doc) (int64, uint64, error) {
 	var scale uint64 = 1000000 // spec default: 1 ms
 	var duration float64
 	stop, err := eachChildReport(src, info.dataStart, info.dataEnd, depth, limit, func(el element) error {
@@ -297,40 +297,42 @@ func parseInfo(src core.ReaderAtSized, info element, depth *bits.Depth, limit in
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, scale, err
 	}
 	d.infoDamage.unread += info.dataEnd - stop
 	// Check NaN explicitly: comparisons against NaN are all false, and converting an
 	// out-of-range or NaN float to int64 is implementation-defined in Go.
 	ns := duration * float64(scale)
 	if math.IsNaN(ns) || ns <= 0 || ns >= float64(1<<62) {
-		return 0, nil
+		return 0, scale, nil
 	}
-	return int64(ns), nil
+	return int64(ns), scale, nil
 }
 
-// parseTracks reads each TrackEntry, keeping the audio tracks. Only a fatal error ([bits.Fatal])
-// fails the parse.
-func parseTracks(src core.ReaderAtSized, tracks element, depth *bits.Depth, limit int64, d *doc) error {
+// parseTracks reads each TrackEntry, keeping the audio tracks, and hands each to the length walk.
+// Only a fatal error ([bits.Fatal]) fails the parse.
+func parseTracks(src core.ReaderAtSized, tracks element, depth *bits.Depth, limit int64, d *doc, lengths *lengthWalk) error {
 	err := eachChild(src, tracks.dataStart, tracks.dataEnd, depth, limit, func(el element) error {
 		if el.id == idTrackEntry {
-			return parseTrackEntry(src, el, depth, limit, d)
+			return parseTrackEntry(src, el, depth, limit, d, lengths)
 		}
 		return nil
 	})
+	lengths.tracksRead()
 	return bits.Fatal(err)
 }
 
 // parseTrackEntry reads one track; non-audio tracks (video, subtitles) are
 // skipped for the properties view. The first audio track also supplies the
 // essence-digest config. Only a fatal error ([bits.Fatal]) fails the parse.
-func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, limit int64, d *doc) error {
-	var tt, uid uint64
+func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, limit int64, d *doc, lengths *lengthWalk) error {
+	var tt, uid, number, delay, perFrame uint64
 	var codecID string
 	var outputRate int
 	var private element
 	var t core.AudioTrack
 	var stated audioFields
+	var enc encodings
 	err := eachChild(src, entry.dataStart, entry.dataEnd, depth, limit, func(el element) error {
 		var err error
 		switch el.id {
@@ -341,9 +343,14 @@ func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, l
 		case idCodecID:
 			codecID, err = readLabel(src, el, limit) // technical/display string
 		case idTrackNumber:
-			var v uint64
-			v, err = readUint(src, el, limit)
-			t.Index = intVal(v)
+			number, err = readUint(src, el, limit)
+			t.Index = intVal(number)
+		case idCodecDelay:
+			delay, err = readUint(src, el, limit)
+		case idDefaultDuration:
+			perFrame, err = readUint(src, el, limit)
+		case idContentEncs:
+			enc, err = parseEncodings(src, el, depth, limit)
 		case idAudio:
 			// Only overwrite when this Audio child declared one, so a malformed second,
 			// empty Audio child does not erase the first.
@@ -367,6 +374,9 @@ func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, l
 	}
 	if tt != trackTypeAudio {
 		d.sawNonAudio = true
+		if tt == trackTypeVideo {
+			lengths.addVideo(number)
+		}
 		return nil
 	}
 	t.Codec = codecName(codecID)
@@ -380,15 +390,33 @@ func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, l
 	}
 	// OutputSamplingFrequency is what a player produces; SamplingFrequency is the core
 	// coder's, half of it for an SBR stream.
+	coreRate := t.SampleRate
 	if outputRate > 0 {
 		t.SampleRate = outputRate
 	}
-	if codecID == "A_FLAC" {
+	var head []byte // the CodecPrivate's first bytes, where the length walk reads them
+	switch codecID {
+	case "A_FLAC":
 		b, err := readBytesPrefix(src, private, flacPrivateLen, limit)
 		if err := bits.Fatal(err); err != nil {
 			return err
 		}
 		applyFLACCodecPrivate(&t, b)
+	case "A_OPUS":
+		b, err := readBytesPrefix(src, private, 12, limit) // OpusHead up to its pre-skip
+		if err := bits.Fatal(err); err != nil {
+			return err
+		}
+		head = b
+	case "A_VORBIS":
+		// The mode table closes the setup header, the last of the three the CodecPrivate holds.
+		if n := private.dataLen(); n <= maxVorbisPrivate && n <= limit {
+			b, err := readBytesPrefix(src, private, n, limit)
+			if err := bits.Fatal(err); err != nil {
+				return err
+			}
+			head = b
+		}
 	}
 	// An element a muxer leaves out holds the format's default.
 	if !stated.rate && t.SampleRate == 0 {
@@ -397,16 +425,22 @@ func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, l
 	if !stated.channels && t.Channels == 0 {
 		t.Channels = 1
 	}
+	var asc *mpeg4audio.Config
 	if strings.HasPrefix(codecID, "A_AAC") {
 		b, err := readBytesPrefix(src, private, maxAudioSpecificConfig, limit)
 		if err := bits.Fatal(err); err != nil {
 			return err
 		}
-		applyAACCodecPrivate(&t, codecID, b, outputRate > 0)
+		asc = applyAACCodecPrivate(&t, codecID, b, outputRate > 0)
 	}
+	lengths.addTrack(t, number, codecID, head, asc, coreRate, int64(min(delay, maxTicks)), int64(min(perFrame, maxTicks)), enc)
 	d.tracks = append(d.tracks, t)
 	return nil
 }
+
+// maxVorbisPrivate bounds the Vorbis CodecPrivate read for its setup header's mode table; libvorbis
+// writes a few KiB.
+const maxVorbisPrivate = 1 << 20
 
 // flacPrivateLen is the head of a FLAC CodecPrivate: the "fLaC" marker, a metadata block header
 // and the STREAMINFO block that comes first.
@@ -439,15 +473,16 @@ func applyFLACCodecPrivate(t *core.AudioTrack, private []byte) {
 	t.MD5 = si.MD5
 }
 
-// applyAACCodecPrivate names an AAC track's profile and, when the container did not
-// declare an output rate, takes the played rate from the AudioSpecificConfig the
-// CodecPrivate holds.
-func applyAACCodecPrivate(t *core.AudioTrack, codecID string, private []byte, haveOutputRate bool) {
+// applyAACCodecPrivate names an AAC track's profile and takes the played rate and channels from
+// the AudioSpecificConfig the CodecPrivate holds where it declares or denies SBR; where it is
+// silent, the Audio element's stand until the frames say otherwise ([sbrProbe.played]). It
+// returns that config, nil where none parses.
+func applyAACCodecPrivate(t *core.AudioTrack, codecID string, private []byte, haveOutputRate bool) *mpeg4audio.Config {
 	fromID := aacCodecIDProfile(codecID)
 	asc, ok := mpeg4audio.ParseConfig(private)
 	if !ok {
 		t.Codec = fromID
-		return
+		return nil
 	}
 	switch {
 	case asc.SBRSignalled || asc.SBR:
@@ -462,17 +497,24 @@ func applyAACCodecPrivate(t *core.AudioTrack, codecID string, private []byte, ha
 	default:
 		t.Codec = asc.ProfileName()
 	}
-	if haveOutputRate || !asc.SBR {
-		return
+	if asc.SBRSignalled && !asc.SBR && asc.SampleRate > 0 {
+		// A decoder plays a config that denies SBR at its core rate, whatever output rate the
+		// container states: mkvmerge states twice it for an ffmpeg LC track at 22.05 kHz.
+		t.SampleRate = asc.SampleRate
+		return &asc
 	}
-	// The container under-declared, so the config supplies the played rate and channel
-	// count; a parametric-stereo track would otherwise read as one channel.
-	if r := asc.OutputSampleRate(); r > 0 {
+	if !asc.SBR {
+		return &asc
+	}
+	// A config that declares SBR is what a decoder plays, as MP4 reads it: mkvmerge states twice
+	// the rate of a downsampled stream, and no channel count for parametric stereo.
+	if r := asc.OutputSampleRate(); r > 0 && (asc.ExtensionRate > 0 || !haveOutputRate) {
 		t.SampleRate = r
 	}
 	if ch := asc.OutputChannels(); ch > 0 && t.Channels == asc.Channels {
 		t.Channels = ch
 	}
+	return &asc
 }
 
 // aacCodecIDProfile names an AAC profile from the CodecID suffix: A_AAC/MPEG4/LC/SBR and
@@ -1027,11 +1069,11 @@ func tagLanguage(lang string) string {
 // infoTitleKey is the key the Info.Title reads as.
 var infoTitleKey, _ = mapping.MatroskaInfoKey("Title")
 
-// project fills m's tags and its comment and lyrics items, and returns the tags with the
-// scope-aware family view, from the parsed groups and the segment title. Only top-level
-// SimpleTags of file-level groups project to the canonical set; nested sub-tags and unmapped
-// names stay in the native tree, and a targeted group's values in the family view.
-func project(d *doc, m *core.Media) (tag.TagSet, []core.FamilyValue) {
+// project fills m's tags and its comment and lyrics items, and returns the scope-aware family
+// view and the warnings about them, from the parsed groups and the segment title. Only
+// top-level SimpleTags of file-level groups project to the canonical set; nested sub-tags and
+// unmapped names stay in the native tree, and a targeted group's values in the family view.
+func project(d *doc, m *core.Media) ([]core.FamilyValue, []core.Warning) {
 	// Matroska text is stored as raw bytes; a non-conformant file can hold invalid UTF-8
 	// in a TagString or the Info.Title.
 	var contribs []scopedContribution
@@ -1055,7 +1097,8 @@ func project(d *doc, m *core.Media) (tag.TagSet, []core.FamilyValue) {
 		m.Substituted = core.NewSubstitutedText(substitutedValues(d, convention), nil, nil)
 	}
 	core.SyncTextItems(m)
-	return m.Tags, buildFamilies(contribs)
+	fams := buildFamilies(contribs)
+	return fams, mediaWarnings(contribs, fams)
 }
 
 // substitutedValues is the stored text of every value of each key one value of which is not
@@ -1159,18 +1202,7 @@ func projectionOrder(key tag.Key, contribs []scopedContribution) []contributionE
 	if len(contribs) == 0 {
 		return nil
 	}
-	var scopes []core.Scope
-	seen := map[core.Scope]bool{}
-	for _, c := range contribs {
-		if !seen[c.scope] {
-			seen[c.scope] = true
-			scopes = append(scopes, c.scope)
-		}
-	}
-	primary := scopes[0]
-	if slices.Contains(scopes, core.ScopeAlbum) {
-		primary = core.ScopeAlbum // album is the canonical scope when present
-	}
+	scopes, primary, primaryVals := scopesOf(contribs)
 	present := map[string]bool{}
 	out := make([]contributionEmit, 0, len(contribs))
 	visit := func(scope core.Scope, dedup bool) {
@@ -1179,7 +1211,7 @@ func projectionOrder(key tag.Key, contribs []scopedContribution) []contributionE
 				continue
 			}
 			f := core.Fold(c.value)
-			if dedup && present[f] {
+			if dedup && (present[f] || scope != primary && stampEcho(key, c.value, primaryVals)) {
 				out = append(out, contributionEmit{index: i})
 				continue
 			}
@@ -1194,6 +1226,36 @@ func projectionOrder(key tag.Key, contribs []scopedContribution) []contributionE
 		}
 	}
 	return out
+}
+
+// scopesOf returns the scopes one key's contributions stand at, in first-seen order, the
+// primary one (album when present, else the first) and the values at the primary scope.
+func scopesOf(contribs []scopedContribution) (scopes []core.Scope, primary core.Scope, primaryVals []string) {
+	for _, c := range contribs {
+		if !slices.Contains(scopes, c.scope) {
+			scopes = append(scopes, c.scope)
+		}
+	}
+	primary = scopes[0]
+	if slices.Contains(scopes, core.ScopeAlbum) {
+		primary = core.ScopeAlbum
+	}
+	for _, c := range contribs {
+		if c.scope == primary {
+			primaryVals = append(primaryVals, c.value)
+		}
+	}
+	return scopes, primary, primaryVals
+}
+
+// stampEcho reports whether value, a contribution of key at a scope other than the key's
+// primary, echoes primary, the values there: an ENCODER transcoder stamp beside a primary scope
+// whose values are all stamps, as ffmpeg writes its muxer at album scope and its encoder at
+// track scope. Such a value reads as a fold-equal echo does: kept in the file and in the family
+// view, neither projected nor counted toward a conflict.
+func stampEcho(key tag.Key, value string, primary []string) bool {
+	return key == tag.Encoder && len(primary) > 0 && core.IsTranscoderStamp(value) &&
+		!slices.ContainsFunc(primary, func(v string) bool { return !core.IsTranscoderStamp(v) })
 }
 
 func btoi(b bool) int {
@@ -1308,8 +1370,8 @@ func projectTag(st simpleTag, g tagGroup, convention bool) []scopedContribution 
 
 // buildFamilies groups contributions into one entry per (key, scope), preserving
 // first-seen order, the file's own apart from a targeted group's. An entry is unselected when
-// the same key carries conflicting values across more than one scope of the file's own; a
-// targeted value is its target's and conflicts with nothing.
+// the same key carries conflicting values across more than one scope of the file's own, a
+// [stampEcho] counting toward none; a targeted value is its target's and conflicts with nothing.
 func buildFamilies(contribs []scopedContribution) []core.FamilyValue {
 	type fkey struct {
 		key      tag.Key
@@ -1318,54 +1380,69 @@ func buildFamilies(contribs []scopedContribution) []core.FamilyValue {
 	}
 	var order []fkey
 	vals := map[fkey][]string{}
-	scopesByKey := map[tag.Key]map[core.Scope]bool{}
-	valsByKey := map[tag.Key]map[string]bool{}
+	own := map[tag.Key][]scopedContribution{}
 	for _, c := range contribs {
 		fk := fkey{c.key, c.scope, c.targeted}
 		if _, ok := vals[fk]; !ok {
 			order = append(order, fk)
 		}
 		vals[fk] = append(vals[fk], c.value)
-		if c.targeted {
-			continue
+		if !c.targeted {
+			own[c.key] = append(own[c.key], c)
 		}
-		if scopesByKey[c.key] == nil {
-			scopesByKey[c.key] = map[core.Scope]bool{}
-			valsByKey[c.key] = map[string]bool{}
+	}
+	conflict := map[tag.Key]bool{}
+	for key, cs := range own {
+		_, primary, primaryVals := scopesOf(cs)
+		scopes, folds := map[core.Scope]bool{}, map[string]bool{}
+		for _, c := range cs {
+			if c.scope != primary && stampEcho(key, c.value, primaryVals) {
+				continue
+			}
+			scopes[c.scope] = true
+			folds[core.Fold(c.value)] = true
 		}
-		scopesByKey[c.key][c.scope] = true
-		valsByKey[c.key][core.Fold(c.value)] = true
+		conflict[key] = len(scopes) > 1 && len(folds) > 1
 	}
 	var fams []core.FamilyValue
 	for _, fk := range order {
-		conflict := !fk.targeted && len(scopesByKey[fk.key]) > 1 && len(valsByKey[fk.key]) > 1
 		fams = append(fams, core.FamilyValue{
 			Key: fk.key, Family: core.FamilyMatroska, Scope: fk.scope,
-			Values: vals[fk], Selected: !conflict, Targeted: fk.targeted,
+			Values: vals[fk], Selected: fk.targeted || !conflict[fk.key], Targeted: fk.targeted,
 		})
 	}
 	return fams
 }
 
-// mediaWarnings reports the inherited transcoder stamp (ffmpeg writes "Lavf..."
-// into the ENCODER tag of an acquired file) and any cross-scope conflict.
-func mediaWarnings(ts tag.TagSet, fams []core.FamilyValue) []core.Warning {
+// mediaWarnings reports each inherited transcoder stamp among the file's own ENCODER values
+// (ffmpeg writes "Lavf..." at album scope and "Lavc... <codec>" at track scope), naming the
+// scope of one the projection leaves out, and any cross-scope conflict.
+func mediaWarnings(contribs []scopedContribution, fams []core.FamilyValue) []core.Warning {
 	var ws []core.Warning
-	if vs, ok := ts.Get(tag.Encoder); ok {
-		for _, v := range vs {
-			if core.IsTranscoderStamp(v) {
-				ws = core.Warn(ws, core.WarnInheritedEncoder, "inherited encoder stamp: "+core.WarnSnippet(v))
-			}
+	var encoder []scopedContribution
+	for _, c := range contribs {
+		if c.key == tag.Encoder && !c.targeted {
+			encoder = append(encoder, c)
 		}
+	}
+	for _, e := range projectionOrder(tag.Encoder, encoder) {
+		c := encoder[e.index]
+		if !core.IsTranscoderStamp(c.value) {
+			continue
+		}
+		msg := "inherited encoder stamp: "
+		if !e.emitted {
+			msg = "inherited encoder stamp in the " + c.scope.String() + " tag: "
+		}
+		ws = core.WarnKeyed(ws, core.WarnInheritedEncoder, msg+core.WarnSnippet(c.value), tag.Encoder)
 	}
 	seen := map[tag.Key]bool{}
 	for _, f := range fams {
 		if !f.Selected && !seen[f.Key] {
 			seen[f.Key] = true
-			// A warning has no key field, so the key is appended as " (KEY)", the suffix
-			// Finding.String renders from lintFamilies' Key field; dump and lint then read
-			// identically.
-			ws = core.Warn(ws, core.WarnConflictingFamilies, core.ConflictingFamiliesMessage()+" ("+string(f.Key)+")")
+			// The message names the key as Finding.String renders lintFamilies' finding, so
+			// dump and lint read identically.
+			ws = core.WarnKeyed(ws, core.WarnConflictingFamilies, core.ConflictingFamiliesMessage()+" ("+string(f.Key)+")", f.Key)
 		}
 	}
 	return ws

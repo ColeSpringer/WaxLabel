@@ -34,7 +34,7 @@ func sv7Countless(frames, n, last int) []byte {
 		frame()
 	}
 	put(uint32(last), 11)
-	if last == 0 || last+sv7SynthDelay > sv7FrameSamples {
+	if last == 0 || last+synthDelay > frameSamples {
 		frame()
 	}
 	if used > 0 {
@@ -76,7 +76,7 @@ func TestSV7FramesStopsAtTheLastFrameCount(t *testing.T) {
 	for _, n := range []int{400, 2047, 2048, 3000, 6143, 6144} {
 		for _, last := range []int{0, 600, 700} {
 			b := sv7Countless(40, n, last)
-			got, err := sv7Frames(context.Background(), bytes.NewReader(b), 0, int64(len(b)), 1<<20)
+			got, err := sv7Frames(context.Background(), bytes.NewReader(b), 0, int64(len(b)), 0, 1<<20)
 			if err != nil || got != 40 {
 				t.Errorf("frames of %d bits, a last of %d samples: walked %d frames, error %v; want 40", n, last, got, err)
 			}

@@ -114,7 +114,7 @@ func TestWavPackNonStandardSampleRate(t *testing.T) {
 	const magShift = 18
 	flags := uint32(1) | // 2 bytes per sample
 		uint32(15)<<magShift | // magnitude, not the bit depth
-		wvRateUnknown
+		wvRateUnknown | wvInitial | wvFinal
 	sub := wvSubBlock(0x27, []byte{0x40, 0x1F, 0x00}) // ID_SAMPLE_RATE: 8000 Hz, 24-bit LE
 	data := wvBlock(flags, 8000, sub)
 

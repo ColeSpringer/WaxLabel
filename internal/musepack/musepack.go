@@ -9,7 +9,8 @@
 // SV8 CT chapter packets are read where the reference decoder looks and preserved
 // by the verbatim stream copy; not written (chapters are read-only).
 //
-// Reimplemented from published SV7/SV8 docs; reference code informed design only.
+// Reimplemented from published SV7/SV8 docs, and the SV8 frame syntax from the reference decoder's,
+// libmpcdec r475's, definition of it; reference code informed design only.
 package musepack
 
 import (
@@ -33,10 +34,6 @@ func (Codec) Format() core.Format { return core.FormatMusepack }
 
 // Extensions: ".mpc" and historical ".mp+". Not ".mpp" (often MS Project).
 func (Codec) Extensions() []string { return []string{".mpc", ".mp+"} }
-
-// SkipsLeadingID3 is true: some SV7 encoders wrote a front ID3v2.
-// core.DetectLeading peeks past it for "MP+" (same as FLAC/raw AAC).
-func (Codec) SkipsLeadingID3() bool { return true }
 
 // Sniff matches "MPCK" (SV8) or "MP+"+version (SV7) at offset 0.
 // Leading-ID3v2 files are recognized via DetectLeading instead.

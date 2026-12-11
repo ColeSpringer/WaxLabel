@@ -327,7 +327,8 @@ func MP4QTFileTS(timescale int, startsMS []int, titles []string, udtaKids ...[]b
 }
 
 // MP4SampleTables is a track's stts, stsc, stsz and stco: chunk i lies at offs[i] and holds
-// samples of the sizes in sizes[i].
+// samples of the sizes in sizes[i]. The samples span the second at 44100 Hz that MP4Trak's media
+// header states.
 func MP4SampleTables(offs []uint32, sizes [][]int) []byte {
 	var stsc, stsz, stco []byte
 	n := 0
@@ -339,8 +340,15 @@ func MP4SampleTables(offs []uint32, sizes [][]int) []byte {
 		stco = append(stco, BE32(int(offs[i]))...)
 		n += len(chunk)
 	}
+	var stts [][2]int
+	if n > 1 {
+		stts = append(stts, [2]int{n - 1, 44100 / n})
+	}
+	if n > 0 {
+		stts = append(stts, [2]int{1, 44100 - (n-1)*(44100/n)})
+	}
 	return slices.Concat(
-		MP4Atom("stts", slices.Concat([]byte{0, 0, 0, 0}, BE32(1), BE32(n), BE32(1024))),
+		MP4Stts(stts...),
 		MP4Atom("stsc", slices.Concat([]byte{0, 0, 0, 0}, BE32(len(sizes)), stsc)),
 		MP4Atom("stsz", slices.Concat([]byte{0, 0, 0, 0}, BE32(0), BE32(n), stsz)),
 		MP4Atom("stco", slices.Concat([]byte{0, 0, 0, 0}, BE32(len(offs)), stco)))
@@ -349,8 +357,13 @@ func MP4SampleTables(offs []uint32, sizes [][]int) []byte {
 // MP4Trak is a trak of the given handler and track id whose stbl holds stbl, with a one-second
 // media header; extra goes between its tkhd and mdia.
 func MP4Trak(handler string, trackID int, stbl []byte, extra ...[]byte) []byte {
+	return mp4TrakAt(handler, trackID, 44100, stbl, extra...)
+}
+
+// mp4TrakAt is MP4Trak with a media header of one second at the timescale.
+func mp4TrakAt(handler string, trackID, timescale int, stbl []byte, extra ...[]byte) []byte {
 	hdlr := MP4Atom("hdlr", slices.Concat(make([]byte, 8), []byte(handler), make([]byte, 12)))
-	mdia := MP4Atom("mdia", slices.Concat(hdlr, MP4Mdhd(44100), MP4Atom("minf", MP4Atom("stbl", stbl))))
+	mdia := MP4Atom("mdia", slices.Concat(hdlr, MP4Mdhd(timescale), MP4Atom("minf", MP4Atom("stbl", stbl))))
 	return MP4Atom("trak", slices.Concat(mp4Tkhd(trackID), slices.Concat(extra...), mdia))
 }
 
@@ -383,9 +396,9 @@ func MP4AVFile(audio, video [][]byte, moovKids ...[]byte) []byte {
 
 // MP4FrameCountedFile is a file whose sound track counts audio frames, as QuickTime writes
 // uncompressed and fixed-ratio audio: one stts entry of duration 1, and an stsz that gives one
-// size for all. Its two chunks of frames samples each lie around 300 bytes that are no audio;
-// chunkBytes is what each chunk really holds. It returns where the first chunk starts, where the
-// bytes between start, and where the second chunk starts.
+// size for all. Its two chunks of frames samples each, one second at its media timescale, lie
+// around 300 bytes that are no audio; chunkBytes is what each chunk really holds. It returns where
+// the first chunk starts, where the bytes between start, and where the second chunk starts.
 func MP4FrameCountedFile(entry []byte, frames, stszSize, chunkBytes int) (data []byte, first, between, second int) {
 	build := func(at uint32) []byte {
 		stbl := slices.Concat(MP4Stsd(entry),
@@ -394,7 +407,7 @@ func MP4FrameCountedFile(entry []byte, frames, stszSize, chunkBytes int) (data [
 			MP4Atom("stsz", slices.Concat([]byte{0, 0, 0, 0}, BE32(stszSize), BE32(2*frames))),
 			MP4Atom("stco", slices.Concat([]byte{0, 0, 0, 0}, BE32(2), BE32(int(at)), BE32(int(at)+chunkBytes+300))))
 		mdat := slices.Concat(bytes.Repeat([]byte{0xA1}, chunkBytes), bytes.Repeat([]byte{0xEE}, 300), bytes.Repeat([]byte{0xA2}, chunkBytes))
-		return slices.Concat(MP4Ftyp(), MP4Atom("moov", MP4Trak("soun", 1, stbl)), MP4Atom("mdat", mdat))
+		return slices.Concat(MP4Ftyp(), MP4Atom("moov", mp4TrakAt("soun", 1, 2*frames, stbl)), MP4Atom("mdat", mdat))
 	}
 	at := bytes.Index(build(0), []byte("mdat")) + 4
 	return build(uint32(at)), at, at + chunkBytes, at + chunkBytes + 300

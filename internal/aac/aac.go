@@ -34,9 +34,6 @@ func (Codec) Format() core.Format { return core.FormatAAC }
 // Extensions claims ".adts" alongside ".aac" so recursive walks do not skip ADTS files.
 func (Codec) Extensions() []string { return []string{".aac", ".adts"} }
 
-// SkipsLeadingID3 reports true: raw AAC often has a leading ID3v2 tag.
-func (Codec) SkipsLeadingID3() bool { return true }
-
 // Sniff matches a valid ADTS frame header at offset 0. Leading ID3 is not sniffed
 // here (MP3 claims that header); [core.DetectLeading] sniffs past it, where this
 // recognizer wins for ID3-prefixed .aac, and resyncs past a gap with [Codec.Resync].

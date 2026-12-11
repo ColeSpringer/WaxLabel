@@ -101,6 +101,9 @@ type doc struct {
 	comm  commChunk
 	track core.AudioTrack
 	size  int64
+
+	// ahead is the stray leading ID3v2 tag ahead of the FORM, which every offset above counts from.
+	ahead id3.StrayAhead
 }
 
 func (d *doc) Format() core.Format { return core.FormatAIFF }
@@ -126,12 +129,19 @@ func (d *doc) Clone() core.NativeDoc {
 	if d.id3 != nil {
 		c.id3 = d.id3.Clone()
 	}
+	c.ahead = d.ahead.Clone()
 	return &c
 }
 
-// Describe summarizes native chunks for dump/native views.
+// StrayAhead is the stray leading tag ahead of the FORM ([id3.FrontedDoc]).
+func (d *doc) StrayAhead() *id3.StrayAhead { return &d.ahead }
+
+// CopyRefusal is nil: the FORM is always written as the file holds it ([id3.FrontedDoc]).
+func (d *doc) CopyRefusal() error { return nil }
+
+// Describe summarizes native chunks for dump/native views, a stray leading tag first.
 func (d *doc) Describe() []core.NativeEntry {
-	out := make([]core.NativeEntry, 0, len(d.chunks))
+	out := d.ahead.Entries()
 	for i, ch := range d.chunks {
 		switch {
 		case i == d.id3Idx:

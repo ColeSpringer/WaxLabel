@@ -86,6 +86,23 @@ const (
 	idChapLangIETF    = 0x437D
 	idVoid            = 0xEC
 	idCRC32           = 0xBF
+
+	idCodecDelay      = 0x56AA
+	idDefaultDuration = 0x23E383
+	idContentEncs     = 0x6D80
+	idContentEnc      = 0x6240
+	idContentEncScope = 0x5032
+	idContentEncType  = 0x5033
+	idContentComp     = 0x5034
+	idContentCompAlgo = 0x4254
+	idContentCompSet  = 0x4255
+	idContentEncrypt  = 0x5035
+	idTimestamp       = 0xE7
+	idSimpleBlock     = 0xA3
+	idBlockGroup      = 0xA0
+	idBlock           = 0xA1
+	idBlockDuration   = 0x9B
+	idDiscardPadding  = 0x75A2
 )
 
 // level1IDs are the Segment's direct children: the elements an unknown-size element
@@ -99,8 +116,11 @@ var level1IDs = map[uint64]bool{
 // maxIDLen is the longest element ID, in bytes (EBMLMaxIDLength).
 const maxIDLen = 4
 
-// trackTypeAudio is the TrackType value for an audio stream.
-const trackTypeAudio = 2
+// TrackType values for video and audio streams.
+const (
+	trackTypeVideo = 1
+	trackTypeAudio = 2
+)
 
 // maxElement caps how many bytes of a single leaf element this codec reads into memory
 // (tag strings, attachment metadata, cover art).

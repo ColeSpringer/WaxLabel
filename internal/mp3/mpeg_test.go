@@ -91,16 +91,51 @@ func TestReadVBRReadsEncoderDelays(t *testing.T) {
 		if !c.trusted {
 			wantDelay, wantPadding = 0, 0
 		}
-		if info.encDelay != wantDelay || info.encPadding != wantPadding {
-			t.Errorf("%s: delay %d, padding %d; want %d, %d", c.name, info.encDelay, info.encPadding, wantDelay, wantPadding)
+		if int(info.encDelay) != wantDelay || int(info.encPadding) != wantPadding || info.extension != c.trusted {
+			t.Errorf("%s: delay %d, padding %d, extension %v; want %d, %d, %v", c.name, info.encDelay, info.encPadding, info.extension,
+				wantDelay, wantPadding, c.trusted)
 		}
 	}
 	// A frame the extension does not fit in states nothing.
 	short := lameFrame(0x0F, 100, "LAME3.100", 576, 1080)[:160]
 	info, _ := decodeHeader(short)
 	readVBR(short, &info)
-	if info.encDelay != 0 || info.encPadding != 0 || info.vbrFrames != 100 {
-		t.Errorf("cut frame: delay %d, padding %d, frames %d; want the frame count alone", info.encDelay, info.encPadding, info.vbrFrames)
+	if info.encDelay != 0 || info.encPadding != 0 || info.extension || info.vbrFrames != 100 {
+		t.Errorf("cut frame: delay %d, padding %d, extension %v, frames %d; want the frame count alone", info.encDelay, info.encPadding,
+			info.extension, info.vbrFrames)
+	}
+}
+
+// A stream whose header carries the extension loses what ffmpeg and mpg123 skip: the delay and the
+// decoder's 529 samples at the head, and the padding past those 529 at the tail. One holding fewer
+// frames than its header counts, cut short, loses the head's and what it still holds of that tail.
+// Without the extension nothing comes off, and a trim that would leave nothing is not believed.
+func TestStreamsAddTrimsAsDecodersDo(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		s    stream
+		trim uint64
+	}{
+		{"no padding", stream{frames: 100, counted: 100, delay: 576, extension: true}, 576 + 529},
+		{"padding of 528", stream{frames: 100, counted: 100, delay: 576, padding: 528, extension: true}, 576 + 529},
+		{"padding of 529", stream{frames: 100, counted: 100, delay: 576, padding: 529, extension: true}, 576 + 529},
+		{"padding of 530", stream{frames: 100, counted: 100, delay: 576, padding: 530, extension: true}, 576 + 530},
+		{"padding of 1260", stream{frames: 100, counted: 100, delay: 576, padding: 1260, extension: true}, 576 + 1260},
+		{"no delay or padding", stream{frames: 100, counted: 100, extension: true}, 529},
+		{"no count", stream{frames: 100, delay: 576, padding: 1260, extension: true}, 576 + 1260},
+		{"no extension", stream{frames: 100, counted: 100}, 0},
+		{"cut short", stream{frames: 50, counted: 100, delay: 576, padding: 1260, extension: true}, 576 + 529},
+		{"cut short, no extension", stream{frames: 50, counted: 100}, 0},
+		{"cut inside the padding", stream{frames: 99, counted: 100, delay: 576, padding: 2604, extension: true}, 576 + 529 + 2604 - 529 - 1152},
+		{"cut short of the padding", stream{frames: 98, counted: 100, delay: 576, padding: 2604, extension: true}, 576 + 529},
+		{"a trim past the frames", stream{frames: 1, counted: 1, delay: 576, padding: 1260, extension: true}, 0},
+		{"a head trim past the frames", stream{frames: 1, counted: 100, delay: 700, extension: true}, 0},
+		{"a trim that leaves one sample", stream{frames: 1, counted: 1, padding: 1151, extension: true}, 1151},
+	} {
+		var sum streams
+		if sum.add(c.s, 1152); sum.trim != c.trim || sum.frames != c.s.frames {
+			t.Errorf("%s: %d frames, trim %d; want %d, %d", c.name, sum.frames, sum.trim, c.s.frames, c.trim)
+		}
 	}
 }
 
@@ -173,7 +208,7 @@ func TestBuildTrackTrimsEncoderDelays(t *testing.T) {
 	var plain, trimmed, short streams
 	plain.add(info.stated(100*417), 1152)
 	untrimmed := buildTrack(info, plain)
-	info.encDelay, info.encPadding = 576, 1080
+	info.encDelay, info.encPadding, info.extension = 576, 1080, true
 	trimmed.add(info.stated(100*417), 1152)
 	tr := buildTrack(info, trimmed)
 	if tr.TotalSamples != 100*1152-576-1080 || tr.Duration != core.SamplesToDuration(tr.TotalSamples, 44100) {
@@ -239,7 +274,7 @@ func TestStreamsPlus(t *testing.T) {
 		{stream{}, 0},
 		{stream{frames: 3, bytes: 3 * 417, rate: 128000}, 128000},
 		{stream{delay: 576}, 128000}, // a header no frame follows
-		{stream{frames: 2, bytes: 2 * 417, rate: 128000, delay: 576, padding: 1080}, 128000},
+		{stream{frames: 2, bytes: 2 * 417, rate: 128000, delay: 576, padding: 1080, extension: true}, 128000},
 		{stream{frames: 4, bytes: 4 * 626, rate: 192000}, 0},
 		{stream{frames: 1, bytes: 417, rate: 128000}, 0},
 	} {
@@ -570,7 +605,8 @@ func TestWalkMPEGFramesByStream(t *testing.T) {
 			streams{8, 4000, 0, rate500, 0}},
 		{"free-format frames that pad behind a header", slices.Concat(freeHead, free500(), freePadded(), freePadded(), free500()), streams{4, 2002, 1656, rate500, 0}},
 		{"a header's frame is no audio", slices.Concat(head, frames(frame44(), 3)), streams{3, 3 * 417, 1656, 128000, 0}},
-		{"a headed stream after a headerless one", slices.Concat(frames(frame44(), 3), head, frames(frame192(), 2)), streams{5, 3*417 + 2*626, 1656, 0, 0}},
+		{"a headed stream after a headerless one", slices.Concat(frames(frame44(), 3), head, frames(frame192(), 3)), streams{6, 3*417 + 3*626, 1656, 0, 0}},
+		{"a headed stream cut short", slices.Concat(head, frames(frame44(), 2)), streams{2, 2 * 417, 576 + 529, 128000, 0}},
 		{"two headed streams", slices.Concat(head, frames(frame44(), 3), other, frames(frame44(), 2)), streams{5, 5 * 417, 1656 + 1805, 128000, 0}},
 		{"a header past junk", slices.Concat(frames(frame44(), 3), junkOf(50), head, frames(frame44(), 3)), streams{6, 6 * 417, 1656, 128000, 0}},
 		// The first read ends 67 bytes into the header's frame, short of the delays.
@@ -969,7 +1005,7 @@ func walkInMemory(data []byte, f mpegInfo, ranges [][2]int64) (sum streams) {
 				pos = r[1]
 			case h.vbrHeader:
 				sum.add(cur, f.samplesPerFrame)
-				cur = stream{delay: h.encDelay, padding: h.encPadding}
+				cur = h.opening()
 				sum.tags, passed = sum.tags+passed, 0
 				pos, confirmed, last = pos+n, true, h
 			default:
@@ -1091,7 +1127,7 @@ func TestWalkMPEGFramesMatchesAnInMemoryWalk(t *testing.T) {
 func TestHopStreams(t *testing.T) {
 	a, b, c := headed(300, frame44(), 576, 1080), headed(200, frame192(), 1105, 700), headed(250, frame44(), 576, 0)
 	sa, sb, sc := streams{frames: 300, bytes: 300 * 417, trim: 1656, rate: 128000}, streams{frames: 200, bytes: 200 * 626, trim: 1805, rate: 192000},
-		streams{frames: 250, bytes: 250 * 417, trim: 576, rate: 128000}
+		streams{frames: 250, bytes: 250 * 417, trim: 576 + 529, rate: 128000} // a padding under the decoder's 529 samples
 	// Streams of frames that state no bitrate, behind Info frames of their own length.
 	fa, fb := freeHeaded(300, free500(), 576, 1080), freeHeaded(200, free600(), 1105, 700)
 	sfa, sfb := streams{frames: 300, bytes: 300 * 500, trim: 1656, rate: rate500}, streams{frames: 200, bytes: 200 * 600, trim: 1805, rate: 8 * 600 * 44100 / 1152}
@@ -1127,7 +1163,8 @@ func TestHopStreams(t *testing.T) {
 		{"a headerless stream between", slices.Concat(a, frames(frame44(), 50), b), 0, sa, 0, int64(len(a))},
 		{"a header without a frame count", slices.Concat(a, b, noCount, c), 0, sa.plus(sb), 0, int64(len(a) + len(b))},
 		{"a header without a byte count", slices.Concat(a, noBytes), 0, sa, 0, int64(len(a))},
-		{"a byte count past the end", slices.Concat(a, b[:len(b)-100]), 0, sa, 0, int64(len(a))},
+		{"a byte count past the end by less than a frame", slices.Concat(a, b[:len(b)-100]), 0, sa, 0, int64(len(a))},
+		{"a byte count past the end", slices.Concat(a, b[:len(b)-1000]), 0, sa, 0, int64(len(a))},
 		{"a byte count that ends inside a frame", slices.Concat(a, short, c), 0, sa, 0, int64(len(a))},
 		// The tag's frames and padding end where a header frame opens, whatever its size lands on.
 		{"a tag whose size overstates", slices.Concat(a, wrongTag(make([]byte, 90), 1000), b), 0, sa.plus(sb), 1, -1},
@@ -1137,7 +1174,8 @@ func TestHopStreams(t *testing.T) {
 		{"a tag of bytes no frame holds whose size overstates, between later streams", slices.Concat(a, id3v2Tag(10), b, wrongTag(junkOf(90), 1000), c), 0,
 			sa, 1, int64(len(a) + 20)},
 		{"a tag no stream follows", slices.Concat(a, id3v2Tag(40), junkOf(500)), 0, streams{}, 0, 0},
-		{"more streams than are hopped", bytes.Repeat(tiny, maxHops+5), 0, streams{frames: 2 * maxHops, bytes: 2 * maxHops * 417, rate: 128000}, 0, int64(maxHops * len(tiny))},
+		{"more streams than are hopped", bytes.Repeat(tiny, maxHops+5), 0, streams{frames: 2 * maxHops, bytes: 2 * maxHops * 417, trim: maxHops * 529, rate: 128000}, 0,
+			int64(maxHops * len(tiny))},
 		{"a byte count too small for its frames", slices.Concat(small, b), 0, streams{}, 0, 0},
 		{"a byte count too small for its frames, in a later stream", slices.Concat(a, small, b), 0, sa, 0, int64(len(a))},
 		{"a tag that declares more than the audio holds", slices.Concat(a, wrongTag(make([]byte, 90), 10<<20), b), 0, sa.plus(sb), 1, -1},
@@ -1163,6 +1201,9 @@ func TestHopStreams(t *testing.T) {
 		"a tag that declares more than the audio holds":                              68549,
 		"a tag of bytes no frame holds that declares more than the audio holds":      68549,
 	}
+	// Where the stream left is for a count that runs past the end by its shortest frame or more, as a
+	// cut leaves it, that is how far.
+	pasts := map[string]int64{"a byte count past the end": 1000}
 	for n, c := range slices.Concat(rows, freeRows) {
 		f, ok := headOf(c.data)
 		if !ok {
@@ -1175,9 +1216,10 @@ func TestHopStreams(t *testing.T) {
 		src := &span{ReaderAtSized: core.BytesSource(c.data)}
 		want := c.want
 		want.tags = c.tags
-		got, from, err := hopStreams(context.Background(), src, f, 0, end, testLimits)
-		if err != nil || got != want || from != c.from {
-			t.Errorf("%s: %+v, frames left from %d (err %v); want %+v, from %d", c.name, got, from, err, want, c.from)
+		got, from, past, err := hopStreams(context.Background(), src, f, 0, end, testLimits)
+		if err != nil || got != want || from != c.from || past != pasts[c.name] {
+			t.Errorf("%s: %+v, frames left from %d, %d bytes past the end (err %v); want %+v, from %d, %d past", c.name, got, from, past, err, want,
+				c.from, pasts[c.name])
 		}
 		// A stream that opens with a free-format frame costs one more read, of the bytes that show its
 		// length, where the first shows too few.
@@ -1197,7 +1239,7 @@ func TestHopStreams(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	src := &span{ReaderAtSized: core.BytesSource(joined)}
-	if _, _, err := hopStreams(ctx, src, f, 0, int64(len(joined)), testLimits); !errors.Is(err, context.Canceled) || src.n != 0 {
+	if _, _, _, err := hopStreams(ctx, src, f, 0, int64(len(joined)), testLimits); !errors.Is(err, context.Canceled) || src.n != 0 {
 		t.Errorf("cancelled: err %v after %d bytes read; want the context's error before any read", err, src.n)
 	}
 	for name, fails := range map[string]func(off, n int64) bool{
@@ -1205,7 +1247,7 @@ func TestHopStreams(t *testing.T) {
 		"the frame a byte count leads to":    testfile.Covering(int64(len(a) + 50 + 1000)),
 	} {
 		faulty := &testfile.Faulty{Src: core.BytesSource(joined), Fails: fails}
-		if _, _, err := hopStreams(context.Background(), faulty, f, 0, int64(len(joined)), testLimits); !errors.Is(err, syscall.EIO) {
+		if _, _, _, err := hopStreams(context.Background(), faulty, f, 0, int64(len(joined)), testLimits); !errors.Is(err, syscall.EIO) {
 			t.Errorf("%s failing: err = %v, want the read's own failure", name, err)
 		}
 	}
@@ -1797,5 +1839,29 @@ func TestRangesFrom(t *testing.T) {
 	}
 	if !slices.Equal(ranges, [][2]int64{{10, 20}, {30, 30}, {40, 60}}) {
 		t.Errorf("the ranges given were changed: %v", ranges)
+	}
+}
+
+// TestFrameSamples: an MPEG audio frame decodes to the samples its version and layer give; bytes
+// that open with no valid header give none.
+func TestFrameSamples(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		head []byte
+		want int
+		ok   bool
+	}{
+		{"MPEG-1 Layer III", []byte{0xFF, 0xFB, 0x90, 0x64}, 1152, true},
+		{"MPEG-2 Layer III", []byte{0xFF, 0xF3, 0x90, 0x64}, 576, true},
+		{"MPEG-2.5 Layer III", []byte{0xFF, 0xE3, 0x90, 0x64}, 576, true},
+		{"MPEG-1 Layer II", []byte{0xFF, 0xFD, 0x90, 0x64}, 1152, true},
+		{"MPEG-1 Layer I", []byte{0xFF, 0xFF, 0x90, 0x64}, 384, true},
+		{"no sync", []byte{0x00, 0xFB, 0x90, 0x64}, 0, false},
+		{"a reserved rate", []byte{0xFF, 0xFB, 0x9C, 0x64}, 0, false},
+		{"short", []byte{0xFF, 0xFB, 0x90}, 0, false},
+	} {
+		if got, ok := FrameSamples(c.head); got != c.want || ok != c.ok {
+			t.Errorf("%s: FrameSamples = %d, %v, want %d, %v", c.name, got, ok, c.want, c.ok)
+		}
 	}
 }

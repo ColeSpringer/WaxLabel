@@ -523,10 +523,29 @@ func mp3MixedStream(n int) []byte {
 	return out
 }
 
-// An MP3 plays its frames' samples less the delay and padding the encoder states behind the Xing
-// header, which is the length a decoder plays, and a trailing chapter ends there.
+// An MP3 plays what ffmpeg and mpg123 decode: where the Xing or Info header carries the extension
+// LAME and libav write, its frames' samples less the encoder's delay and the decoder's 529 samples
+// at the head, and the padding past those 529 at the tail. ffmpeg's muxer states no delay or padding
+// for a stream it copies, so such a stream loses the 529 alone. A trailing chapter ends there.
 func TestMP3DurationTrimsEncoderDelayAndPadding(t *testing.T) {
 	const frames = 100
+	for _, c := range []struct {
+		name string
+		data []byte
+		want int
+	}{
+		{"LAME, padding over 529", mp3InfoStream(frames, 128, 576, 1080), frames*1152 - 576 - 1080},
+		{"ffmpeg's copy, no delay or padding", mp3InfoStream(frames, 128, 0, 0), frames*1152 - 529},
+		{"padding of 528", mp3InfoStream(frames, 128, 576, 528), frames*1152 - 576 - 529},
+		{"padding of 529", mp3InfoStream(frames, 128, 576, 529), frames*1152 - 576 - 529},
+		{"padding of 530", mp3InfoStream(frames, 128, 576, 530), frames*1152 - 576 - 530},
+		{"a delay and no padding", mp3InfoStream(frames, 128, 576, 0), frames*1152 - 576 - 529},
+		{"a Xing header without the extension", mp3VBRStream(frames+1, frames), frames * 1152},
+	} {
+		if tr := mustParseBytes(t, c.data).Properties().First(); tr.TotalSamples != uint64(c.want) {
+			t.Errorf("%s: TotalSamples %d, want %d", c.name, tr.TotalSamples, c.want)
+		}
+	}
 	src := mp3LAMEStream(frames, 576, 1080)
 	doc := mustParseBytes(t, src)
 	want := uint64(frames*1152 - 576 - 1080)
@@ -534,9 +553,6 @@ func TestMP3DurationTrimsEncoderDelayAndPadding(t *testing.T) {
 		t.Errorf("TotalSamples %d, duration %v; want %d samples", tr.TotalSamples, tr.Duration, want)
 	}
 	plain := mustParseBytes(t, mp3VBRStream(frames, frames)).Properties().First()
-	if plain.TotalSamples != frames*1152 {
-		t.Errorf("without the extension: TotalSamples %d, want the untrimmed %d", plain.TotalSamples, frames*1152)
-	}
 	if got := doc.Properties().First().Bitrate; got != plain.Bitrate {
 		t.Errorf("bitrate %d, want the %d the frames average as encoded", got, plain.Bitrate)
 	}
@@ -1589,14 +1605,17 @@ func TestMP3HeadedStreamReportsItsFramesBitrate(t *testing.T) {
 // its frames, counted because bytes among its last ones are no frame. Only frames of more than one
 // bitrate report their bytes over their length.
 func TestMP3CountedFramesOfOneBitrateReportIt(t *testing.T) {
-	for name, data := range map[string][]byte{
-		"frames alone":                     mp3Frames(400),
-		"bytes that are no frame":          slices.Concat(mp3Frames(300), trailerJunk(2000), mp3Frames(100)),
-		"a tag among the frames":           slices.Concat(mp3Frames(300), ffmpegTag(), mp3Frames(100)),
-		"behind a header that counts none": slices.Concat(mp3InfoStream(0, 192, 0, 0), mp3Frames(400)),
+	for name, c := range map[string]struct {
+		data []byte
+		trim int // the decoder's 529 samples behind a header that carries the encoder's extension
+	}{
+		"frames alone":                     {mp3Frames(400), 0},
+		"bytes that are no frame":          {slices.Concat(mp3Frames(300), trailerJunk(2000), mp3Frames(100)), 0},
+		"a tag among the frames":           {slices.Concat(mp3Frames(300), ffmpegTag(), mp3Frames(100)), 0},
+		"behind a header that counts none": {slices.Concat(mp3InfoStream(0, 192, 0, 0), mp3Frames(400)), 529},
 	} {
-		if tr := mustParseBytes(t, data).Properties().First(); tr.TotalSamples != 400*1152 || tr.Bitrate != 128000 {
-			t.Errorf("%s: %d samples at %d bps; want %d at the frames' 128000", name, tr.TotalSamples, tr.Bitrate, 400*1152)
+		if tr := mustParseBytes(t, c.data).Properties().First(); tr.TotalSamples != uint64(400*1152-c.trim) || tr.Bitrate != 128000 {
+			t.Errorf("%s: %d samples at %d bps; want %d at the frames' 128000", name, tr.TotalSamples, tr.Bitrate, 400*1152-c.trim)
 		}
 	}
 	mixed := slices.Concat(mp3Frames(300), trailerJunk(2000), mp3MixedStream(100))
@@ -1872,13 +1891,15 @@ func TestMP3ChaptersAgainstAJoinedLength(t *testing.T) {
 	}
 }
 
-// A VBR byte count that runs past the tags by a frame or more is a truncation: the header still gives
-// the duration it declares, and the file is reported truncated by the audio bytes the header declares
-// past the audio it holds. The cut frame, however few of its bytes are left, stays audio; junk after
-// the last whole frame does not, and counts toward the cut.
+// A VBR byte count that runs past the tags by a frame or more is a truncation: the stream reads as the
+// whole frames it holds less the head's trim, the encoder's delay and the decoder's 529 samples, and
+// the file is reported truncated by the audio bytes the header declares past the audio it holds. The
+// cut frame, however few of its bytes are left, stays audio but adds no length; junk after the last
+// whole frame does not, and counts toward the cut.
 func TestMP3ByteCountPastTheTagsIsTruncation(t *testing.T) {
 	audio := mp3Audio(t)
-	full := mustParseBytes(t, audio).Properties().First()
+	// played is what n bytes of the stream play: their whole frames, the header's not one of them.
+	played := func(n int) uint64 { return uint64(wholeMPEGFrames(audio, n)-1)*1152 - 576 - 529 }
 	v1 := testfile.ID3v1("V1", "", "", "", "", 255)
 	starts := mpegFrameStarts(audio)
 	cut := audio[:starts[len(starts)-5]] // five frames cut off, at a frame boundary
@@ -1896,9 +1917,8 @@ func TestMP3ByteCountPastTheTagsIsTruncation(t *testing.T) {
 		{"cut on a frame, a tag and junk after", slices.Concat(cut, headedAPETag(t, "Title", "Coda"), trailerJunk(10)), len(cut), 10},
 	} {
 		doc := mustParseBytes(t, c.data)
-		got := doc.Properties().First()
-		if got.Duration != full.Duration || got.TotalSamples != full.TotalSamples {
-			t.Errorf("%s: %v, %d samples; want the declared %v, %d samples", c.name, got.Duration, got.TotalSamples, full.Duration, full.TotalSamples)
+		if got, want := doc.Properties().First().TotalSamples, played(c.audio); got != want {
+			t.Errorf("%s: %d samples; want the %d of its whole frames", c.name, got, want)
 		}
 		w, ok := docWarning(doc, wl.WarnTruncatedAudio)
 		if want := fmt.Sprintf("by %d byte(s), declares more audio than the file holds", len(audio)-c.audio); !ok || !strings.Contains(w.Message, want) {
@@ -1927,6 +1947,96 @@ func TestMP3ByteCountPastTheTagsIsTruncation(t *testing.T) {
 	binary.BigEndian.PutUint32(short[48:52], 100)
 	if doc := mustParseBytes(t, short); !hasWarning(doc, wl.WarnTruncatedAudio) {
 		t.Errorf("a byte count shorter than a frame hid the truncation: %v", doc.Warnings())
+	}
+}
+
+// A stream cut short, by a download that stopped, plays the whole frames it holds less the head's trim,
+// the encoder's delay and the decoder's 529 samples, and less what those frames hold of the padding
+// a decoder drops past those 529, none where the cut lies before it. The header's byte count runs past
+// the file, at a frame or inside one, at one bitrate or several, so it is what reads truncated, once.
+// A stream with no header warns of its last frame instead, once the cut leaves that frame's header;
+// fewer bytes than a header say nothing.
+func TestMP3CutStreamReadsItsWholeFrames(t *testing.T) {
+	lame, copied := mp3InfoStream(300, 128, 576, 1080), mp3InfoStream(300, 128, 0, 0) // 301 frames of 417 bytes
+	// The lame command line pads up to 2802 samples.
+	cli := mp3InfoStream(300, 128, 576, 2604)
+	xing := slices.Concat(mp3InfoStream(0, 128, 576, 1080), mp3MixedStream(300))
+	copy(xing[36:], "Xing")
+	binary.BigEndian.PutUint32(xing[44:], 300)
+	binary.BigEndian.PutUint32(xing[48:], uint32(len(xing)))
+	bare := slices.Clone(xing)
+	copy(bare[52:], "Gogo3.13 ") // an encoder whose delays no decoder trims by
+	mixedAt := func(frames int) int { return 417 + len(mp3MixedStream(frames)) }
+	for _, c := range []struct {
+		name     string
+		stream   []byte
+		keep     int // the bytes left
+		frames   int // the whole frames among them, the header's not one of them
+		trim     int
+		declared int
+	}{
+		{"LAME, cut at a frame", lame, 201 * 417, 200, 576 + 529, len(lame)},
+		{"LAME, cut inside a frame", lame, 201*417 + 100, 200, 576 + 529, len(lame)},
+		{"ffmpeg's copy, cut inside a frame", copied, 101*417 + 50, 100, 529, len(copied)},
+		{"VBR, cut at a frame", xing, mixedAt(150), 150, 576 + 529, len(xing)},
+		{"VBR, cut inside a frame", xing, mixedAt(150) + 300, 150, 576 + 529, len(xing)},
+		{"no extension, cut at a frame", bare, mixedAt(150), 150, 0, len(bare)},
+		// Padding over the last frame and the decoder's 529 samples: what the frames held of it comes off.
+		{"lame CLI, cut at its last frame", cli, 300 * 417, 299, 576 + 529 + 2604 - 529 - 1152, len(cli)},
+		{"lame CLI, cut inside its last frame", cli, 300*417 + 100, 299, 576 + 529 + 2604 - 529 - 1152, len(cli)},
+		{"lame CLI, cut a frame earlier", cli, 299 * 417, 298, 576 + 529, len(cli)},
+	} {
+		doc := mustParseBytes(t, c.stream[:c.keep])
+		if got, want := doc.Properties().First().TotalSamples, uint64(c.frames*1152-c.trim); got != want {
+			t.Errorf("%s: %d samples, want the %d of its whole frames", c.name, got, want)
+		}
+		w, _ := docWarning(doc, wl.WarnTruncatedAudio)
+		if want := fmt.Sprintf("the VBR header, by %d byte(s), declares more audio", c.declared-c.keep); countWarnings(doc, wl.WarnTruncatedAudio) != 1 ||
+			!strings.Contains(w.Message, want) {
+			t.Errorf("%s: warnings %v, want one truncated-audio warning that %s", c.name, doc.Warnings(), want)
+		}
+	}
+	for _, keep := range []int{1, 3, 4, 100, 416} {
+		doc := mustParseBytes(t, slices.Concat(mp3Frames(300), mp3Frames(1)[:keep]))
+		if got := doc.Properties().First().TotalSamples; got != 300*1152 {
+			t.Errorf("no header, %d bytes of the last frame left: %d samples, want the 300 whole frames' %d", keep, got, 300*1152)
+		}
+		w, _ := docWarning(doc, wl.WarnTruncatedAudio)
+		want := fmt.Sprintf("the last MPEG frame, by %d byte(s), declares more audio", 417-keep)
+		if n := countWarnings(doc, wl.WarnTruncatedAudio); keep < 4 && n != 0 || keep >= 4 && (n != 1 || !strings.Contains(w.Message, want)) {
+			t.Errorf("no header, %d bytes of the last frame left: warnings %v, want %d truncated-audio warnings that %s", keep, doc.Warnings(),
+				min(keep/4, 1), want)
+		}
+	}
+}
+
+// Streams joined end to end each lose what a decoder skips of them alone, the 529 samples of one
+// ffmpeg copied among them, and a last stream cut short its head's trim, its padding gone with its
+// last frames, its header reading truncated once.
+func TestMP3JoinedStreamsTrimEachAsDecoders(t *testing.T) {
+	lame, copied := mp3InfoStream(300, 128, 576, 1080), mp3InfoStream(300, 128, 0, 0)
+	lameLen, copyLen := 300*1152-576-1080, 300*1152-529
+	for _, c := range []struct {
+		name    string
+		data    []byte
+		want    int
+		warning string // what the one truncated-audio warning says; none where empty
+	}{
+		{"three copies", slices.Concat(copied, copied, copied), 3 * copyLen, ""},
+		{"a copy behind a LAME stream", slices.Concat(lame, copied), lameLen + copyLen, ""},
+		{"a copy cut inside a frame behind a LAME stream", slices.Concat(lame, copied[:201*417+100]), lameLen + 200*1152 - 529,
+			fmt.Sprintf("the VBR header, by %d byte(s),", 100*417-100)},
+		{"a LAME stream cut at a frame behind another", slices.Concat(lame, lame[:201*417]), lameLen + 200*1152 - 576 - 529,
+			fmt.Sprintf("the VBR header, by %d byte(s),", 100*417)},
+	} {
+		doc := mustParseBytes(t, c.data)
+		if got := doc.Properties().First().TotalSamples; got != uint64(c.want) {
+			t.Errorf("%s: %d samples, want %d", c.name, got, c.want)
+		}
+		w, _ := docWarning(doc, wl.WarnTruncatedAudio)
+		if n := countWarnings(doc, wl.WarnTruncatedAudio); c.warning == "" && n != 0 || c.warning != "" && (n != 1 || !strings.Contains(w.Message, c.warning)) {
+			t.Errorf("%s: warnings %v, want truncated-audio %q alone", c.name, doc.Warnings(), c.warning)
+		}
 	}
 }
 
@@ -2241,6 +2351,18 @@ func mpegFrameStarts(b []byte) []int {
 		p += n
 	}
 	return starts
+}
+
+// wholeMPEGFrames counts the frames of the stream b opens with that end within its first n bytes.
+func wholeMPEGFrames(b []byte, n int) int {
+	starts := append(mpegFrameStarts(b), len(b))
+	whole := 0
+	for _, end := range starts[1:] {
+		if end <= n {
+			whole++
+		}
+	}
+	return whole
 }
 
 // nativeSize is the size of the first native-view entry of the given kind, or -1.

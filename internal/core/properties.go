@@ -36,8 +36,8 @@ type AudioTrack struct {
 	MD5          [16]byte // decoded-audio MD5 from STREAMINFO
 
 	// OutputGain is Opus output_gain as signed Q7.8 dB (256 = +1 dB). Read from Ogg Opus only;
-	// Matroska A_OPUS CodecPrivate and MP4 dOps are not decoded, so those report 0 and
-	// [Capabilities.OutputGain] is AccessNone.
+	// the gain of a Matroska A_OPUS CodecPrivate or an MP4 dOps is not read, so those report 0
+	// and [Capabilities.OutputGain] is AccessNone.
 	OutputGain int
 }
 
@@ -175,19 +175,35 @@ func (p Properties) First() AudioTrack {
 }
 
 // Duration returns the longest track duration: the length of the audio the file holds. An MP3's
-// is its frames less the delay and padding its Xing, Info or VBRI header states, that header's
-// frame no audio. A file of MP3 streams joined end to end holds each stream's, measured alone, so
-// its length is their sum; a decoder that trims by the first header alone also plays each later
-// header's frame and the delay and padding between the streams, 0.05 to 0.1 s a joint, so a time
-// taken from its playback can lie past this length. Where no header counts the frames (a stream
-// with no header, first or behind headed ones, or a header without a frame count), the parse counts
-// them, reading them, a header among them opening a stream of its own. A Musepack SV7 stream's is
-// its frames less what the reference decoder takes off: what the last frame lacks where the header
-// marks the stream true-gapless, else the 481 samples of its synthesis delay.
+// is its frames, its Xing, Info or VBRI header's frame no audio, less what ffmpeg and mpg123 skip
+// where that header carries the extension LAME and libav write: the encoder's delay and the
+// decoder's 529 samples at the head, and the padding past those 529 at the tail. A stream cut short,
+// holding fewer frames than its header counts, is the frames it holds less the head's trim and what
+// they hold of that padding.
+// A file of MP3 streams joined end to end holds each stream's, measured alone, so its length is
+// their sum; a decoder that trims by the first header alone also plays each later header's frame
+// and the delay and padding between the streams, 0.05 to 0.1 s a joint, so a time taken from its
+// playback can lie past this length. Where no header counts the frames (a stream with no header,
+// first or behind headed ones, or a header without a frame count), or the file is cut short of
+// what one counts, the parse counts them, reading them, a header among them opening a stream of its
+// own. A Musepack SV7 stream's is its frames less what the reference decoder takes off: what the
+// last frame lacks where the header marks the stream true-gapless, else the 481 samples of its
+// synthesis delay, which alone it takes off a stream holding fewer frames than its header counts,
+// cut short or counted by the placeholder mppenc writes to a pipe. An SV8 stream's is the frames its
+// audio packets hold less those 481 samples, up to its header's count, less the beginning silence
+// it states. A FLAC stream's is STREAMINFO's total, or its whole frames' samples where that states
+// none or more than they hold. An MP4's is the samples its sound track holds, in its sample table
+// and fragments, less the first edit's media time (with no edit list, an Opus track's pre-skip),
+// capped at the edit list's segments where they trim it. A Matroska track's, in a file with no
+// video track of more than one frame, is its frames' samples less CodecDelay and every
+// DiscardPadding; beside such a track, or of a codec whose frames are not counted, it ends where
+// its last block does. A chained Ogg file's is its links' added up. A WavPack, Monkey's Audio or
+// ASF file cut short of what its header states is its whole blocks, frames or packets.
 //
 // Headed MP3 streams are measured from header to header, a few reads each, so a join is seen where
 // a header's byte count ends at another stream. So:
-//   - A first header that counts frames but no bytes is taken to count the file's.
+//   - A first header that counts frames but no bytes is taken to count the file's, where its
+//     bytes give those frames an average of 8 kbps or more.
 //   - A byte count that stops inside its own stream reads as a join of the stream with its own
 //     rest, whose frames then count twice, where it can still hold the frames stated with it:
 //     short of a stream of one bitrate (an Info header) by no more than a frame and the header's

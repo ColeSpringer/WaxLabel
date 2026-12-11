@@ -19,9 +19,6 @@ func init() { core.Register(New()) }
 
 func (Codec) Format() core.Format { return core.FormatMP3 }
 
-// SkipsLeadingID3 is true: leading ID3v2 is the native tag container.
-func (Codec) SkipsLeadingID3() bool { return true }
-
 // Extensions includes ".mpga" (same MPEG audio under another name).
 func (Codec) Extensions() []string { return []string{".mp3", ".mpga"} }
 

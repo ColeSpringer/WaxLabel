@@ -14,7 +14,8 @@ type WarningCode uint8
 
 const (
 	WarnUnknown WarningCode = iota
-	// WarnStrayLeadingID3: ID3v2 before a FLAC, Ogg, WavPack, Monkey's Audio or Musepack stream.
+	// WarnStrayLeadingID3: ID3v2 before a stream or container that owns none there (FLAC, Ogg,
+	// WavPack, Monkey's Audio, Musepack, WAV, AIFF, Matroska, MP4, ASF).
 	// Preserved by default. Read path.
 	WarnStrayLeadingID3
 	// WarnTrailingID3v1: trailing 128-byte ID3v1. Preserved. Read path.
@@ -130,7 +131,7 @@ const (
 	WarnSyncedLyricsLineDropped
 	// WarnPictureSelectorMiss: remove-by-role matched nothing. Plan discard; keyless; --strict.
 	WarnPictureSelectorMiss
-	// WarnFragmented: MP4 moof; unwritable, duration/digest degraded. Read; keyless.
+	// WarnFragmented: MP4 moof; unwritable, digest degraded. Read; keyless.
 	WarnFragmented
 	// WarnInvalidText: text that is not valid in its encoding, decoded via a legacy code page
 	// or shown with U+FFFD in place of the invalid bytes (Warning.Keys where a key reads it).

@@ -3,8 +3,6 @@ package vorbis
 import (
 	"encoding/binary"
 	"fmt"
-	"math"
-	"time"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
@@ -38,11 +36,7 @@ func ParseStreamInfo(body []byte) (core.AudioTrack, error) {
 	if t.SampleRate == 0 {
 		return t, fmt.Errorf("%w: STREAMINFO sample rate is zero", waxerr.ErrInvalidData)
 	}
-	// Guard against pathological inputs (e.g. SampleRate 1 with TotalSamples
-	// near 2^36) overflowing the int64 nanoseconds of time.Duration into garbage.
-	if ns := float64(t.TotalSamples) / float64(t.SampleRate) * float64(time.Second); ns >= 0 && ns < math.MaxInt64 {
-		t.Duration = time.Duration(ns)
-	}
+	t.Duration = core.SamplesToDuration(t.TotalSamples, t.SampleRate)
 	return t, nil
 }
 

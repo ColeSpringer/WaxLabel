@@ -119,7 +119,7 @@ type doc struct {
 
 	clean bool // header and audio are cleanly page-aligned
 	// Streams one after another (chained) or beginning together (multiplexed): the first audio
-	// stream is read, and a write is refused.
+	// stream is read, a chain's length aside, and a write is refused.
 	chained     bool
 	multiplexed bool
 }
@@ -152,12 +152,12 @@ func (d *doc) Clone() core.NativeDoc {
 	return &c
 }
 
-// RefuseEssence: a chained file's later links and the pages behind a read that gave up are not
-// read, so the essence stands for part of the audio.
+// RefuseEssence: a chained file's later links are measured but not kept, and the pages behind a
+// read that gave up are not read, so the essence stands for part of the audio.
 func (d *doc) RefuseEssence() error {
 	switch {
 	case d.chained:
-		return fmt.Errorf("%w: only the first link of a chained Ogg file is read, so it has no audio essence digest", waxerr.ErrChainedStream)
+		return fmt.Errorf("%w: a chained Ogg file's later links count toward its length and bitrate but not its essence, so it has no audio essence digest", waxerr.ErrChainedStream)
 	case d.gaveUp:
 		return fmt.Errorf("%w: too much junk between Ogg pages: the read stops at offset %d, so the file has no audio essence digest", waxerr.ErrInvalidData, d.pagesEnd)
 	}

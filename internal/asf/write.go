@@ -5,11 +5,18 @@ import (
 	"fmt"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 )
 
 // Plan refuses ASF rewrites after the no-op fast path (unchanged copy is always
-// safe). Any byte change returns the refusal.
-func (Codec) Plan(ctx context.Context, base, edited *core.Media, _ core.WriteOptions) (*core.WritePlan, error) {
+// safe). Any byte change returns the refusal, a strip of a stray leading tag included
+// ([id3.PlanFronted]).
+func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions) (*core.WritePlan, error) {
+	return id3.PlanFronted(ctx, base, edited, opts, plan)
+}
+
+// plan is [Codec.Plan] of the ASF objects alone.
+func plan(ctx context.Context, base, edited *core.Media, _ core.WriteOptions) (*core.WritePlan, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

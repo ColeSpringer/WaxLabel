@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"time"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
@@ -63,12 +64,12 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 		return nil, fmt.Errorf("%w: not an Ogg stream", waxerr.ErrInvalidData)
 	case !r.chosen:
 		return nil, fmt.Errorf("%w: an Ogg Skeleton with no Vorbis, Opus or FLAC stream beside it", waxerr.ErrUnsupportedFormat)
-	case !r.hdr.done:
+	case !r.first.hdr.done:
 		return nil, fmt.Errorf("%w: incomplete Ogg header packets", waxerr.ErrInvalidData)
 	}
-	hp := r.hdr.hp
+	hp := r.first.hdr.hp
 	d.pagesEnd, d.gaveUp = end, at == stopBound
-	d.startGranule = r.start
+	d.startGranule = r.first.start
 	if d.passedGap, err = d.pagesPassedOver(src, limit); err != nil {
 		return nil, err
 	}
@@ -86,7 +87,8 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 	}
 	d.truncatedTail = partial && d.layout.Start > end
 
-	// Streams that begin together, or one after another: read the first audio stream; refuse write.
+	// Streams that begin together: read the first audio stream. One after another: the first's tags
+	// and properties, all of their lengths. Refuse write.
 	d.multiplexed = len(r.serials) > 1
 	if d.multiplexed {
 		warnings = core.Warn(warnings, core.WarnMultiplexedStream, fmt.Sprintf(
@@ -94,7 +96,7 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 	}
 	if d.chained = r.chained; d.chained {
 		warnings = core.Warn(warnings, core.WarnChainedStream,
-			"chained Ogg stream; only its first link is read and writing is refused")
+			"chained Ogg stream: its length and bitrate are its links' added up, its tags and other properties its first link's, and writing is refused")
 	}
 
 	d.flacBlocks = hp.flacBlocks
@@ -178,12 +180,7 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 		media.AudioEnd = media.AudioStart
 	}
 
-	// Positions that go down add nothing.
-	lastPage := uint64(0)
-	if r.lastGranule > r.prevGranule {
-		lastPage = r.lastGranule - r.prevGranule
-	}
-	media.Properties = d.properties(r.lastGranule, lastPage, &warnings)
+	media.Properties = d.properties(r, &warnings)
 	if w, ok := d.stray.Warning(cmp.Or(d.streamRefusal(), d.layout.StripRefusal())); ok {
 		warnings = slices.Insert(warnings, 0, w)
 	}
@@ -263,15 +260,115 @@ type pageReader struct {
 	chained  bool
 	over     bool
 
-	hdr      headerAssembler
+	first    link
 	ranges   [][2]int64
 	maxPages int // audio pages the limit covers, retainedPerPage each
+
+	// A chained file's later links: the one being read, those read before it added up, and what
+	// measuring the first of them to warn warned about.
+	later    *link
+	sum      chainLength
+	measured []core.Warning
+}
+
+// link is a stream of the file as it plays alone: its header packets, then the granule positions
+// and audio bytes it is measured from ([link.track]).
+type link struct {
+	serial uint32
+	hdr    headerAssembler
+	dead   bool // its headers do not read: it adds nothing
 
 	// The last granule position and the one before it: the samples of the last page.
 	lastGranule, prevGranule uint64
 
-	scan  *startScan // reads the first audio pages for the start; nil when it cannot
-	start uint64
+	scan       *startScan // reads the first audio pages for the start; nil when it cannot
+	start      uint64
+	audioBytes int64 // audio page bodies
+}
+
+// headers takes the link's next page while its header packets are incomplete and reports whether
+// the page completed them. Audio that page holds too (a stream that is not clean) is not measured
+// for the start.
+func (l *link) headers(src core.ReaderAtSized, p rawPage, limit int64, maxElements int) (bool, error) {
+	if err := l.hdr.add(src, p, limit, maxElements); err != nil || !l.hdr.done {
+		return false, err
+	}
+	hp := l.hdr.hp
+	if samples := packetSamples(hp.kind, hp.id, hp.setup); samples != nil && hp.clean {
+		l.scan = &startScan{src: src, samples: samples}
+	}
+	l.granule(p)
+	return true, nil
+}
+
+// audio takes an audio page of the link.
+func (l *link) audio(p rawPage) error {
+	if l.scan != nil && !l.scan.done {
+		var err error
+		if l.start, err = l.scan.add(p); err != nil {
+			return err
+		}
+	}
+	l.granule(p)
+	l.audioBytes += p.bodyLen
+	return nil
+}
+
+// granule records p's granule position (-1 says no packet ends on the page).
+func (l *link) granule(p rawPage) {
+	if p.granule != math.MaxUint64 && p.granule != l.lastGranule {
+		l.prevGranule, l.lastGranule = l.lastGranule, p.granule
+	}
+}
+
+// chainLength adds up the later links of a chained file: the samples of those at the first link's
+// rate, the duration of those at another, and their audio bytes.
+type chainLength struct {
+	links      int
+	samples    uint64
+	other      time.Duration
+	audioBytes int64
+}
+
+// endLater adds the later link being read to the chain's length, unless its headers did not read.
+// The file ends inside one of its pages with cut, and the read gave up in it with gaveUp.
+func (r *pageReader) endLater(cut, gaveUp bool) {
+	l := r.later
+	if l == nil || !l.hdr.done {
+		return
+	}
+	r.later = nil
+	var warnings []core.Warning
+	t, _ := l.track(cut, gaveUp, &warnings)
+	if r.measured == nil {
+		r.measured = warnings
+	}
+	r.sum.links++
+	r.sum.audioBytes += l.audioBytes
+	if t.SampleRate == r.first.rate() {
+		r.sum.samples += t.TotalSamples
+	} else {
+		r.sum.other += t.Duration
+	}
+}
+
+// laterPage takes a page once a later link has begun: the link's own pages are measured, and those
+// of other streams passed over.
+func (r *pageReader) laterPage(p rawPage) error {
+	l := r.later
+	switch {
+	case l.dead || p.serial != l.serial:
+		return nil
+	case l.hdr.done:
+		return l.audio(p)
+	}
+	if _, err := l.headers(r.src, p, r.limit, r.maxElements); err != nil {
+		if bits.IsFault(err) {
+			return err
+		}
+		*l = link{dead: true}
+	}
+	return nil
 }
 
 // suspect is what the walk holds against p. The first page has to begin a stream detection
@@ -318,7 +415,7 @@ func (r *pageReader) page(p rawPage) error {
 	default:
 		d.gapCount++
 		d.gapBytes += p.gap
-		if !r.hdr.done {
+		if !r.first.hdr.done {
 			d.headerGaps = append(d.headerGaps, span{p.off - p.gap, p.gap})
 		}
 	}
@@ -340,6 +437,8 @@ func (r *pageReader) page(p rawPage) error {
 		}
 	case bos:
 		r.chained, r.over = true, true
+		r.endLater(false, false)
+		r.later = &link{serial: p.serial}
 	default:
 		r.grouping = false
 		// A page of a stream that never began: what is left of an earlier link.
@@ -347,34 +446,30 @@ func (r *pageReader) page(p rawPage) error {
 			r.chained = true
 		}
 	}
-	if r.over || !r.chosen || p.serial != d.serial {
+	if r.over {
+		return r.laterPage(p)
+	}
+	if !r.chosen || p.serial != d.serial {
 		return nil
 	}
-	if !r.hdr.done {
-		if err := r.hdr.add(r.src, p, r.limit, r.maxElements); err != nil || !r.hdr.done {
+	if !r.first.hdr.done {
+		if done, err := r.first.headers(r.src, p, r.limit, r.maxElements); err != nil || !done {
 			return err
 		}
-		// The header region ends with this page. Audio it holds too (a stream that is not
-		// clean) is essence, but not measured for the start.
-		hp := r.hdr.hp
+		// The header region ends with this page. Audio it holds too is essence.
+		hp := r.first.hdr.hp
 		d.kind, d.idPacket, d.setupPacket = hp.kind, hp.id, hp.setup
 		d.audioStart = p.off + p.total()
 		d.audioEnd = d.audioStart
 		r.essence(max(p.bodyOff(), hp.audioByteStart), p)
-		if samples := d.packetSamples(); samples != nil && hp.clean {
-			r.scan = &startScan{src: r.src, samples: samples}
-		}
 		return nil
 	}
 	if len(d.audioPages) == r.maxPages {
 		return fmt.Errorf("%w: the Ogg stream has more audio pages than Limits.MaxAllocBytes (%d bytes) holds descriptors for",
 			waxerr.ErrSizeTooLarge, r.limit)
 	}
-	if r.scan != nil && !r.scan.done {
-		var err error
-		if r.start, err = r.scan.add(p); err != nil {
-			return err
-		}
+	if err := r.first.audio(p); err != nil {
+		return err
 	}
 	r.essence(p.bodyOff(), p)
 	d.audioPages = append(grown(d.audioPages, r.maxPages), apage{off: p.off, total: p.total(), bodyLen: p.bodyLen, seq: p.seq, crc: p.crc})
@@ -408,14 +503,10 @@ func grown[T any](s []T, most int) []T {
 	return out
 }
 
-// essence records the audio p holds from offset lo to the end of its body, and its granule
-// position (-1 says no packet ends on the page).
+// essence records the audio p holds from offset lo to the end of its body.
 func (r *pageReader) essence(lo int64, p rawPage) {
 	if hi := p.bodyOff() + p.bodyLen; lo < hi {
 		r.ranges = append(grown(r.ranges, r.maxPages), [2]int64{lo, hi})
-	}
-	if p.granule != math.MaxUint64 && p.granule != r.lastGranule {
-		r.prevGranule, r.lastGranule = r.lastGranule, p.granule
 	}
 }
 
@@ -636,28 +727,75 @@ func (d *doc) decodeComments(pkt []byte, limit int64, maxElements int, warnings 
 	return nil
 }
 
-// properties derives the audio properties from the identification header and the granule
-// positions: the last, and lastPage, the samples the last page added. A stream lasts from the
-// position it starts at to the last.
-func (d *doc) properties(lastGranule, lastPage uint64, warnings *[]core.Warning) core.Properties {
-	t := core.AudioTrack{Codec: d.kind.String()}
-	// nominalBitrate is the Vorbis identification header's encoder target, the
-	// fallback applied at the end when nothing can be measured.
-	var nominalBitrate int
-	span := uint64(0)
-	if lastGranule > d.startGranule {
-		span = lastGranule - d.startGranule
+// properties derives the audio properties: the first link's ([link.track]), but for a chained
+// file's length, its links' added up, the samples where every link shares the first's rate and the
+// duration at that rate where one does not, and its bitrate, over every link's audio pages.
+func (d *doc) properties(r *pageReader, warnings *[]core.Warning) core.Properties {
+	last := r.later == nil
+	t, nominalBitrate := r.first.track(last && d.truncatedTail, last && d.gaveUp, warnings)
+	r.endLater(d.truncatedTail, d.gaveUp)
+	*warnings = append(*warnings, r.measured...)
+	if r.sum.links > 0 {
+		t.TotalSamples += r.sum.samples
+		t.Duration = core.SamplesToDuration(t.TotalSamples, t.SampleRate) + r.sum.other
+		if r.sum.other > 0 {
+			t.TotalSamples = uint64(math.Round(t.Duration.Seconds() * float64(t.SampleRate)))
+		}
 	}
-	switch d.kind {
+	// Derive the average from the audio page bodies, the same measured figure every
+	// other container reports. bitrate_nominal is used only when nothing can be
+	// measured (zero duration: an unseekable stream).
+	if t.Bitrate == 0 {
+		t.Bitrate = core.AverageBitrate(r.first.audioBytes+r.sum.audioBytes, t.Duration.Seconds())
+	}
+	if t.Bitrate == 0 && nominalBitrate > 0 {
+		t.Bitrate = nominalBitrate
+	}
+	return core.Properties{Container: "Ogg", Tracks: []core.AudioTrack{t}}
+}
+
+// rate is the sample rate the link plays at, from its identification header.
+func (l *link) rate() int {
+	switch id := l.hdr.hp.id; l.hdr.hp.kind {
+	case kindFLAC:
+		si, _ := vorbis.ParseStreamInfo(streamInfo(kindFLAC, id))
+		return si.SampleRate
+	case kindVorbis:
+		// \x01vorbis(7) | version(4) | channels(1) | sample_rate(4) | ...
+		if len(id) >= 16 {
+			return int(binary.LittleEndian.Uint32(id[12:16]))
+		}
+		return 0
+	}
+	return 48000 // Opus always decodes at 48 kHz; the input rate is informational
+}
+
+// track measures the link as it plays alone, from its identification header and its granule
+// positions: it lasts from the position it starts at to the last. The file ends inside one of its
+// pages with cut, and the read gave up in it with gaveUp. nominalBitrate is the Vorbis
+// identification header's encoder target, the fallback when nothing can be measured.
+func (l *link) track(cut, gaveUp bool, warnings *[]core.Warning) (t core.AudioTrack, nominalBitrate int) {
+	hp := l.hdr.hp
+	t = core.AudioTrack{Codec: hp.kind.String(), SampleRate: l.rate()}
+	span := uint64(0)
+	if l.lastGranule > l.start {
+		span = l.lastGranule - l.start
+	}
+	// The samples the last page added; positions that go down add nothing.
+	lastPage := uint64(0)
+	if l.lastGranule > l.prevGranule {
+		lastPage = l.lastGranule - l.prevGranule
+	}
+	switch hp.kind {
 	case kindFLAC:
 		// STREAMINFO describes the track; its sample count, when nonzero, beats what the
 		// pages hold unless that is less: by more than a page, or the stream ends inside one.
-		// Pages the read did not reach, or a later link's cut page, say nothing of it.
-		if si, err := vorbis.ParseStreamInfo(d.streamInfo()); err == nil {
+		// Pages the read did not reach say nothing of it.
+		if si, err := vorbis.ParseStreamInfo(streamInfo(kindFLAC, hp.id)); err == nil {
 			t = si
 		}
-		short := !d.gaveUp && span > 0 && span < t.TotalSamples && (d.truncatedTail && !d.chained || t.TotalSamples-span > lastPage)
-		if short && !d.truncatedTail {
+		short := !gaveUp && span > 0 && span < t.TotalSamples && (cut || t.TotalSamples-span > lastPage)
+		if short && !cut {
 			*warnings = core.Warn(*warnings, core.WarnTruncatedAudio, fmt.Sprintf(
 				"STREAMINFO declares %d samples, but the pages hold %d; file may be truncated, or cut from a longer stream", t.TotalSamples, span))
 		}
@@ -668,46 +806,29 @@ func (d *doc) properties(lastGranule, lastPage uint64, warnings *[]core.Warning)
 	case kindVorbis:
 		// \x01vorbis(7) | version(4) | channels(1) | sample_rate(4) |
 		// bitrate_max(4) | bitrate_nominal(4) |...
-		if len(d.idPacket) >= 16 {
-			t.Channels = int(d.idPacket[11])
-			t.SampleRate = int(binary.LittleEndian.Uint32(d.idPacket[12:16]))
+		if len(hp.id) >= 16 {
+			t.Channels = int(hp.id[11])
 		}
 		// bitrate_nominal is the encoder's target, not the delivered rate (on a VBR file
-		// it can read several times higher). It is the last resort below, for a chained
-		// or unseekable stream with no known duration.
-		if len(d.idPacket) >= 24 {
-			nominalBitrate = int(int32(binary.LittleEndian.Uint32(d.idPacket[20:24])))
+		// it can read several times higher).
+		if len(hp.id) >= 24 {
+			nominalBitrate = int(int32(binary.LittleEndian.Uint32(hp.id[20:24])))
 		}
 		t.TotalSamples = span
 		t.Duration = core.SamplesToDuration(span, t.SampleRate)
 	default: // Opus
 		// OpusHead(8) | version(1) | channels(1) | pre_skip(2) | input_rate(4) |
-		// output_gain(2) | mapping_family(1). Opus always decodes at 48 kHz; the
-		// input rate is informational.
+		// output_gain(2) | mapping_family(1).
 		var preSkip uint64
-		if len(d.idPacket) >= 12 {
-			t.Channels = int(d.idPacket[9])
-			preSkip = uint64(binary.LittleEndian.Uint16(d.idPacket[10:12]))
+		if len(hp.id) >= 12 {
+			t.Channels = int(hp.id[9])
+			preSkip = uint64(binary.LittleEndian.Uint16(hp.id[10:12]))
 		}
-		t.OutputGain = opusOutputGain(d.idPacket)
-		t.SampleRate = 48000
+		t.OutputGain = opusOutputGain(hp.id)
 		if span > preSkip {
 			t.TotalSamples = span - preSkip
-			t.Duration = core.SamplesToDuration(t.TotalSamples, 48000)
+			t.Duration = core.SamplesToDuration(t.TotalSamples, t.SampleRate)
 		}
 	}
-	// Derive the average from the audio page bodies, the same measured figure every
-	// other container reports. bitrate_nominal is used only when nothing can be
-	// measured (zero duration: a chained or unseekable stream).
-	if t.Bitrate == 0 {
-		var audioBytes int64
-		for _, ap := range d.audioPages {
-			audioBytes += ap.bodyLen
-		}
-		t.Bitrate = core.AverageBitrate(audioBytes, t.Duration.Seconds())
-	}
-	if t.Bitrate == 0 && nominalBitrate > 0 {
-		t.Bitrate = nominalBitrate
-	}
-	return core.Properties{Container: "Ogg", Tracks: []core.AudioTrack{t}}
+	return t, nominalBitrate
 }

@@ -28,8 +28,9 @@ func chainedOgg(t *testing.T) string {
 	return path
 }
 
-// TestVerifyRefusesChainedOgg: only a chained file's first link is read, so verify gives it no
-// essence digest: exit 3 with the read warning that says why, and the other files still verified.
+// TestVerifyRefusesChainedOgg: a chained file's later links count toward its length and bitrate
+// but are kept as no essence, so verify gives it no essence digest: exit 3 with the read warning
+// that says why, and the other files still verified.
 func TestVerifyRefusesChainedOgg(t *testing.T) {
 	chained := chainedOgg(t)
 	for _, order := range [][]string{{chained, td("sample.ogg")}, {td("sample.ogg"), chained}} {
@@ -37,7 +38,8 @@ func TestVerifyRefusesChainedOgg(t *testing.T) {
 		if code != 3 {
 			t.Errorf("exit = %d, want 3\n%s\n%s", code, out, errOut)
 		}
-		if !strings.Contains(errOut, "[chained-stream]") || !strings.Contains(errOut, "chained.ogg") {
+		if !strings.Contains(errOut, "[chained-stream]") || !strings.Contains(errOut, "chained.ogg") ||
+			!strings.Contains(errOut, "later links count toward its length and bitrate") || strings.Contains(errOut, "only its first link is read") {
 			t.Errorf("stderr does not name the chained file with its read warning:\n%s", errOut)
 		}
 		// Only the warning that explains the refusal, not everything the read warned about.

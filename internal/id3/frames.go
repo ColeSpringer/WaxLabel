@@ -271,8 +271,8 @@ const contentWindow = 64 << 10
 // and the footer of a v2.4 tag that flags one, each reading of their sizes ending where they do
 // ([core.ContentReading]). The frames are stepped header to header through a sliding window, so
 // no body is read and a cover of any size is passed, but where two readings tie. No frame is taken
-// past bound. The walk stops at the header of another tag and where a codec that skips leading ID3
-// sniffs its stream, "MPCK" and the like being valid frame IDs.
+// past bound. The walk stops at the header of another tag and where a codec sniffs its stream,
+// "MPCK", "RIFF" and the like being valid frame IDs.
 //
 // A v2.4 tag is walked with its frame sizes read sync-safe and, where one that a reading steps over
 // reads differently so, plain: two readings. [v24FrameSizesArePlain] and [landsOnHeader] cannot
@@ -324,11 +324,6 @@ func ContentEnd(src core.ReaderAtSized, off, bound int64, limits bits.Limits) ([
 			return nil, err
 		}
 		start += extHeaderLen(ext, major, w.frames-start)
-	}
-	for _, c := range core.Codecs() {
-		if c.SkipsLeadingID3() {
-			w.skippers = append(w.skippers, c)
-		}
 	}
 	footer := major == 4 && flags&hdrFooter != 0
 	safe, err := w.walk(start, major, false, footer, limits.MaxElements)
@@ -389,13 +384,12 @@ func ContentEnd(src core.ReaderAtSized, off, bound int64, limits bits.Limits) ([
 
 // headWindow is the sliding window [ContentEnd] steps frame headers through.
 type headWindow struct {
-	src      core.ReaderAtSized
-	bound    int64 // where the tag ends at the latest
-	frames   int64 // no frame runs past it
-	limit    int64
-	skippers []core.Codec // the codecs that skip leading ID3
-	base     int64        // where buf sits in src
-	buf      []byte
+	src    core.ReaderAtSized
+	bound  int64 // where the tag ends at the latest
+	frames int64 // no frame runs past it
+	limit  int64
+	base   int64 // where buf sits in src
+	buf    []byte
 }
 
 // at returns the bytes of src from pos on that the window holds: as many as a sniff takes
@@ -460,7 +454,7 @@ func (w *headWindow) walk(pos int64, major byte, plain, footer bool, maxElements
 		if err != nil {
 			return stepped{}, err
 		}
-		if b[0] == 0 || w.opensStream(b[:min(len(b), core.SniffWindow)]) {
+		if b[0] == 0 || opensStream(b[:min(len(b), core.SniffWindow)]) {
 			break
 		}
 		if err := bits.CheckElementCap(n, maxElements, "ID3 frames"); err != nil {
@@ -521,17 +515,17 @@ func (w *headWindow) walk(pos int64, major byte, plain, footer bool, maxElements
 		if err != nil {
 			return stepped{}, err
 		}
-		r.landed = w.opensStream(b[:min(len(b), core.SniffWindow)])
+		r.landed = opensStream(b[:min(len(b), core.SniffWindow)])
 	}
 	return r, nil
 }
 
-// opensStream reports whether b opens another ID3v2 tag or a stream one of the codecs sniffs.
-func (w *headWindow) opensStream(b []byte) bool {
+// opensStream reports whether b opens another ID3v2 tag or a stream a codec sniffs.
+func opensStream(b []byte) bool {
 	if _, ok := TagSize(b); ok {
 		return true
 	}
-	for _, c := range w.skippers {
+	for _, c := range core.Codecs() {
 		if c.Sniff(b) {
 			return true
 		}

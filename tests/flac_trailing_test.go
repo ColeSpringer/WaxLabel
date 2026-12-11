@@ -407,7 +407,7 @@ func TestFLACWalkWarningsComeFromTheLastAsking(t *testing.T) {
 		want  []string // how the walk's warnings begin, in order
 	}{
 		{"a cut stream behind zeros and a tag", slices.Concat(clean[:last], zeros, split, after), 0,
-			[]string{"STREAMINFO declares more audio than the file holds"}},
+			[]string{"STREAMINFO declares 44100 samples, but the frames hold 41472"}},
 		{"zeros past the scan bound behind a tag", slices.Concat(clean, zeros, split, after), 4 << 20,
 			[]string{"4194304 byte(s) at the end of the FLAC stream are zeros in a run at least as long as the 4194304-byte scan bound"}},
 		{"a tag inside the last frame", slices.Concat(clean[:last+300], split, clean[last+300:]), 0, nil},

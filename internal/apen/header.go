@@ -163,29 +163,88 @@ func parseDescriptorHeader(hd []byte, h header) header {
 // stream's start, as its seek table places it. ok is false where b holds no entry for it, or the
 // stream states no frames.
 func legacyLastFrame(b []byte) (int64, bool) {
-	if len(b) < legacyLen {
+	at, entries, ok := seekTable(b, 0)
+	if !ok {
 		return 0, false
 	}
-	flags := binary.LittleEndian.Uint16(b[8:10])
 	frames := int64(binary.LittleEndian.Uint32(b[24:28]))
-	entries, pos := frames, int64(legacyLen)
-	if flags&flagPeakLevel != 0 {
-		pos += 4
-	}
-	if flags&flagSeekElements != 0 {
-		if pos+4 > int64(len(b)) {
-			return 0, false
-		}
-		entries, pos = int64(binary.LittleEndian.Uint32(b[pos:])), pos+4
-	}
-	if flags&flagCreatesWAV == 0 {
-		pos += int64(binary.LittleEndian.Uint32(b[16:20]))
-	}
-	at := pos + 4*(frames-1)
+	at += 4 * (frames - 1)
 	if frames == 0 || frames > entries || at+4 > int64(len(b)) {
 		return 0, false
 	}
 	return int64(binary.LittleEndian.Uint32(b[at:])), true
+}
+
+// seekTable places the seek table of the stream head opens with, from the stream's start, and counts
+// its entries, each where a frame starts, from the stream's start. From 3.98 it follows the
+// descriptor and the header, its byte count the descriptor's; before then the header, a peak level
+// and a count of the entries where the flags say so, and the WAV header unless the decoder creates
+// one, the entries one a frame unless counted. ok is false where head is too short to place it.
+func seekTable(head []byte, version uint16) (at, entries int64, ok bool) {
+	if version >= descriptorVersion {
+		if len(head) < 20 {
+			return 0, 0, false
+		}
+		return descriptorBytes(head) + int64(binary.LittleEndian.Uint32(head[12:16])), int64(binary.LittleEndian.Uint32(head[16:20])) / 4, true
+	}
+	if len(head) < legacyLen {
+		return 0, 0, false
+	}
+	flags := binary.LittleEndian.Uint16(head[8:10])
+	entries, at = int64(binary.LittleEndian.Uint32(head[24:28])), legacyLen
+	if flags&flagPeakLevel != 0 {
+		at += 4
+	}
+	if flags&flagSeekElements != 0 {
+		if at+4 > int64(len(head)) {
+			return 0, 0, false
+		}
+		entries, at = int64(binary.LittleEndian.Uint32(head[at:])), at+4
+	}
+	if flags&flagCreatesWAV == 0 {
+		at += int64(binary.LittleEndian.Uint32(head[16:20]))
+	}
+	return at, entries, true
+}
+
+// heldFrames counts the frames of h's stream, at streamAt, that src holds whole where the stream
+// runs past end, where its tags begin: from 3.98 where the end its descriptor states does, before
+// then where a seek table with an entry for each frame places the last at end or past it, or is
+// itself cut there. A frame is whole where the seek entry of the one behind it lies at or before
+// end, the last where the end of the frames the descriptor states does; a legacy last frame is
+// never whole in a stream so cut. cut is false where the stream does not run past end or every
+// frame is whole. The entries are read from src up to end, within limit.
+func heldFrames(src io.ReaderAt, head []byte, h header, streamAt, end, limit int64) (frames uint32, cut bool, err error) {
+	framesEnd := int64(-1)
+	if h.version >= descriptorVersion {
+		stated := descriptorEnd(head, h.version, streamAt)
+		if stated < 0 || stated <= end {
+			return 0, false, nil
+		}
+		framesEnd = stated - int64(binary.LittleEndian.Uint32(head[32:36]))
+	}
+	at, entries, ok := seekTable(head, h.version)
+	if !ok || h.totalFrames == 0 || framesEnd < 0 && entries < int64(h.totalFrames) {
+		return 0, false, nil
+	}
+	n := min(entries, int64(h.totalFrames), max(0, (end-streamAt-at)/4))
+	var table []byte
+	if n > 0 {
+		if table, err = bits.ReadSlice(src, streamAt+at, 4*n, limit); err != nil {
+			return 0, false, err
+		}
+	}
+	entry := func(i int64) int64 { return streamAt + int64(binary.LittleEndian.Uint32(table[4*i:])) }
+	if framesEnd < 0 && n == int64(h.totalFrames) && entry(n-1) < end {
+		return 0, false, nil
+	}
+	for frames < h.totalFrames-1 && int64(frames)+1 < n && entry(int64(frames)+1) <= end {
+		frames++
+	}
+	if frames == h.totalFrames-1 && framesEnd >= 0 && framesEnd <= end {
+		return h.totalFrames, false, nil
+	}
+	return frames, true, nil
 }
 
 // parseLegacyHeader: pre-3.98 32-byte geometry; frame size is derived.

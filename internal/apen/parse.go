@@ -18,7 +18,7 @@ const headerWindow = 4096
 
 // parse reads geometry from the header, tags from the APE tag that is the store, and legacy
 // containers (leading ID3v2, trailing ID3v1) into the family view. A 3.98+ descriptor says where the
-// audio ends.
+// audio ends. A stream cut short is as long as the frames it holds whole ([heldFrames]).
 func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -66,9 +66,19 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d.strayRead = read
 	warnings = append(warnings, projected...)
 
-	d.track = buildTrack(h, audioLen)
+	total := h.totalSamples()
+	held, cut, err := heldFrames(src, head, h, d.streamAt, d.trailer.Start, limit)
+	if err != nil {
+		return nil, err
+	}
+	if cut {
+		total = uint64(held) * uint64(h.blocksPerFrame)
+		warnings = core.Warn(warnings, core.WarnTruncatedAudio, fmt.Sprintf(
+			"the Monkey's Audio header declares %d frames, but the file holds %d whole; file may be truncated", h.totalFrames, held))
+	}
+	d.track = buildTrack(h, total, audioLen)
 	media.Properties = core.Properties{Container: "Monkey's Audio", Tracks: []core.AudioTrack{d.track}}
-	if d.track.TotalSamples == 0 && d.trailer.Start > d.streamAt {
+	if h.totalSamples() == 0 && d.trailer.Start > d.streamAt {
 		warnings = core.Warn(warnings, core.WarnNoAudioFrames,
 			"the Monkey's Audio header declares no frames; the file may not be audio")
 	}
@@ -84,15 +94,15 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	return media, nil
 }
 
-// buildTrack takes geometry from the header (all fields are stated there) and the bitrate from the
-// audioLen essence bytes.
-func buildTrack(h header, audioLen int64) core.AudioTrack {
+// buildTrack takes geometry from the header (all fields are stated there), total samples long, and
+// the bitrate from the audioLen essence bytes.
+func buildTrack(h header, total uint64, audioLen int64) core.AudioTrack {
 	t := core.AudioTrack{
 		Codec:         "Monkey's Audio",
 		SampleRate:    int(h.sampleRate),
 		Channels:      int(h.channels),
 		BitsPerSample: int(h.bitsPerSample),
-		TotalSamples:  h.totalSamples(),
+		TotalSamples:  total,
 	}
 	t.Duration = core.SamplesToDuration(t.TotalSamples, t.SampleRate)
 	t.Bitrate = core.AverageBitrate(audioLen, t.Duration.Seconds())

@@ -1718,8 +1718,6 @@ func init() { core.Register(markerCodec{}) }
 
 func (markerCodec) Sniff(b []byte) bool { return bytes.HasPrefix(b, []byte("MARK")) }
 
-func (markerCodec) SkipsLeadingID3() bool { return true }
-
 func (markerCodec) Format() core.Format { return core.FormatUnknown }
 
 func (markerCodec) Resync(window []byte) (int, bool) {

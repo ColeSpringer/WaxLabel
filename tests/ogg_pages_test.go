@@ -606,8 +606,9 @@ func TestOggBehindPagesOfAnotherStream(t *testing.T) {
 	}
 }
 
-// A chained file's later links are not read: junk among their pages and a cut last page are
-// theirs, and leave what the first link reads as alone.
+// Junk among a later link's pages and a cut last page are that link's, and leave what the first
+// link reads as alone: the first link's STREAMINFO is still read, and the later link adds what it
+// reads alone.
 func TestOggChainedLaterLinksLeaveTheFirstAlone(t *testing.T) {
 	// The first link's STREAMINFO declares a little more than its pages hold, within a page.
 	first := readFixture(t, sampleOggFLAC)
@@ -618,13 +619,14 @@ func TestOggChainedLaterLinksLeaveTheFirstAlone(t *testing.T) {
 		t.Fatalf("setup: the first link alone reads %d samples", got)
 	}
 	later := insertAfterPage(t, readFixture(t, sampleOgg), 1, []byte("0123456789"))
-	data := slices.Concat(first, later[:len(later)-100])
-	doc := mustParseBytes(t, data)
+	later = later[:len(later)-100]
+	laterAlone := mustParseBytes(t, later).Properties().First().TotalSamples
+	doc := mustParseBytes(t, slices.Concat(first, later))
 	if !hasWarning(doc, wl.WarnChainedStream) || hasWarning(doc, wl.WarnPageGap) {
 		t.Errorf("warnings = %v, want chained-stream and no page-gap for the later link's junk", doc.Warnings())
 	}
-	if got := doc.Properties().First().TotalSamples; got != declared {
-		t.Errorf("the first link reads %d samples, want STREAMINFO's %d", got, declared)
+	if got := doc.Properties().First().TotalSamples; got != declared+laterAlone {
+		t.Errorf("the chain reads %d samples, want STREAMINFO's %d and the later link's %d", got, declared, laterAlone)
 	}
 }
 
@@ -1105,12 +1107,14 @@ func TestOggFirstPageWhoseChecksumFails(t *testing.T) {
 			}
 		})
 		// The page behind it continues its stream, so it is the first link's, though the second
-		// link's first page follows within reach.
+		// link's first page follows within reach: the chain reads as two links.
 		t.Run(c.name+", the stream's own first page, chained", func(t *testing.T) {
 			src := slices.Concat(broken(first), clean[len(first):], clean)
 			doc := mustParseBytes(t, src)
-			if doc.Properties().First() != want.Properties().First() || hasWarning(doc, wl.WarnLeadingBytes) || !hasWarning(doc, wl.WarnChainedStream) {
-				t.Errorf("read %+v, warnings %v; want the first link, chained", doc.Properties().First(), doc.Warnings())
+			twice := want.Properties().First()
+			twice.TotalSamples, twice.Duration = 2*twice.TotalSamples, 2*twice.Duration
+			if doc.Properties().First() != twice || hasWarning(doc, wl.WarnLeadingBytes) || !hasWarning(doc, wl.WarnChainedStream) {
+				t.Errorf("read %+v, warnings %v; want the first link twice over, chained", doc.Properties().First(), doc.Warnings())
 			}
 			if caps := doc.Capabilities(); !caps.ReadOnly {
 				t.Error("writable, want read-only for the chained streams")

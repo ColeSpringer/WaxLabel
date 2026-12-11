@@ -46,31 +46,72 @@ type packet struct {
 
 // parsePacket at the front of b; must fit in room. Invalid key/size is not a packet.
 func parsePacket(b []byte, room int64) (packet, bool) {
+	p, ok := headerOf(b)
+	return p, ok && p.size <= room
+}
+
+// headerOf decodes the packet header at the front of b, wherever the packet ends.
+func headerOf(b []byte) (packet, bool) {
 	if len(b) < 3 || !isKeyByte(b[0]) || !isKeyByte(b[1]) {
 		return packet{}, false
 	}
 	size, n, ok := readSize(b[2:])
-	if !ok || size < uint64(2+n) || size > uint64(room) {
+	if !ok || size < uint64(2+n) {
 		return packet{}, false
 	}
 	return packet{key: string(b[:2]), hdrLen: 2 + n, size: int64(size)}, true
 }
 
+// opensHeader reports whether b, shorter than the longest packet header, could open one cut short:
+// key letters, then size bytes each flagging one more.
+func opensHeader(b []byte) bool {
+	for i, c := range b {
+		if i < 2 && !isKeyByte(c) || i >= 2 && c&0x80 == 0 {
+			return false
+		}
+	}
+	return len(b) < 2+maxSizeBytes
+}
+
 func isKeyByte(c byte) bool { return c >= 'A' && c <= 'Z' }
 
-// readPacket reads the packet header at off in a stream ending at end, as [bits.ReadWithin] reads:
-// one past the end of the file is no packet, and a failed read or one over limit is an error.
+// fit is how a packet stands against the end of the stream around it.
+type fit uint8
+
+const (
+	fitNone  fit = iota // no packet header there
+	fitWhole            // the packet ends at or before the end
+	fitPast             // its header does, the packet runs past it
+	fitCut              // the end cuts its header: the bytes before it open one
+)
+
+// scanPacket reads the packet header at off in a stream ending at end, as [bits.ReadWithin] reads,
+// and says how the packet fits: one past the end of the file is none, and a failed read or one over
+// limit is an error.
+func scanPacket(src core.ReaderAtSized, off, end, limit int64) (packet, fit, error) {
+	b, err := bits.ReadWithin(src, off, min(int64(2+maxSizeBytes), end-off), limit)
+	if err != nil || b == nil {
+		return packet{}, fitNone, err
+	}
+	p, ok := headerOf(b)
+	switch {
+	case ok && p.size <= end-off:
+		return p, fitWhole, nil
+	case ok:
+		return p, fitPast, nil
+	case opensHeader(b):
+		return packet{}, fitCut, nil
+	}
+	return packet{}, fitNone, nil
+}
+
+// readPacket reads the whole packet header at off in a stream ending at end ([scanPacket]).
 func readPacket(src core.ReaderAtSized, off, end, limit int64) (packet, bool, error) {
-	n := min(int64(2+maxSizeBytes), end-off)
-	if n < 3 {
+	if end-off < 3 {
 		return packet{}, false, nil
 	}
-	b, err := bits.ReadWithin(src, off, n, limit)
-	if err != nil || b == nil {
-		return packet{}, false, err
-	}
-	p, ok := parsePacket(b, end-off)
-	return p, ok, nil
+	p, f, err := scanPacket(src, off, end, limit)
+	return p, f == fitWhole, err
 }
 
 // walk is what [walkPackets] finds.
@@ -78,21 +119,38 @@ type walk struct {
 	end      int64 // past the SE packet, -1 when unknown
 	chapters int64 // where the CT run the reference decoder reads starts, -1 for none
 	capAt    int64 // where the walk stopped at the packet cap with the chapters unplaced, -1 for none
+	capped   bool  // the walk stopped at the packet cap
+	// audio counts the audio packets met, the last at last, -1 for none, its header lastP.
+	audio int64
+	last  int64
+	lastP packet
+	// whole: the walk skipped from the stream headers to a seek table, behind every audio packet.
+	whole bool
+	// cut: the stream runs on to held without its SE packet, its last packet or header past it.
+	cut bool
+	// held is where the walk's stream ends: the boundary, or the end of the file short of it.
+	held int64
 }
 
-// walkPackets walks the packet headers of the SV8 stream at start once, for where it ends and where
-// the chapters the reference decoder reads start. An SO packet among the stream headers that points at
-// a seek table places them right after it and skips the audio; without one, they are the last run of
-// consecutive CT packets that ends at the SE packet. The stream ends past its SE packet. A malformed
-// packet, boundary (where the tags begin), or more than maxPackets headers before SE leave the end
-// unknown, and the chapters unplaced unless the seek table placed them; a read that fails is an error.
+// walkPackets walks the packet headers of the SV8 stream at start once, for where it ends, where the
+// chapters the reference decoder reads start, and its audio packets. An SO packet among the stream
+// headers that points at a seek table places the chapters right after it and skips the audio; without
+// one, they are the last run of consecutive CT packets that ends at the SE packet. The stream ends
+// past its SE packet. A malformed packet, boundary (where the tags begin), or more than maxPackets
+// headers before SE leave the end unknown, and the chapters unplaced unless the seek table placed
+// them; a stream running on to boundary, or to the end of the file short of it, is cut there. A read
+// that fails is an error.
 func walkPackets(ctx context.Context, src core.ReaderAtSized, start, boundary, limit int64, maxPackets int) (walk, error) {
-	w := walk{end: -1, chapters: -1, capAt: -1}
+	w := walk{end: -1, chapters: -1, capAt: -1, last: -1, held: min(boundary, src.Size())}
 	pos := start + int64(len(sv8Magic))
 	run := int64(-1) // the CT run in progress
 	// audio: past the stream headers, where no SO counts; placed: a seek table placed the chapters.
 	audio, placed := false, false
-	for n := 0; pos < boundary; n++ {
+	for n := 0; ; n++ {
+		if pos >= w.held {
+			w.cut = true
+			return w, nil
+		}
 		if err := ctx.Err(); err != nil {
 			return walk{}, err
 		}
@@ -100,13 +158,18 @@ func walkPackets(ctx context.Context, src core.ReaderAtSized, start, boundary, l
 			if !placed {
 				w.capAt = pos
 			}
+			w.capped = true
 			return w, nil
 		}
-		p, ok, err := readPacket(src, pos, boundary, limit)
+		p, f, err := scanPacket(src, pos, w.held, limit)
 		if err != nil {
 			return walk{}, err
 		}
-		if !ok {
+		if f == fitPast && p.key == keyAudio {
+			w.audio, w.last, w.lastP = w.audio+1, pos, p
+		}
+		if f != fitWhole {
+			w.cut = f != fitNone
 			return w, nil
 		}
 		switch p.key {
@@ -128,17 +191,18 @@ func walkPackets(ctx context.Context, src core.ReaderAtSized, start, boundary, l
 					return walk{}, err
 				}
 				if ok {
-					pos, audio, placed, w.chapters = at, true, true, at
+					pos, audio, placed, w.chapters, w.whole = at, true, true, at, true
 					continue
 				}
 			}
+		case keyAudio:
+			run, audio = -1, true
+			w.audio, w.last, w.lastP = w.audio+1, pos, p
 		default:
 			run = -1
-			audio = audio || p.key == keyAudio
 		}
 		pos += p.size
 	}
-	return w, nil
 }
 
 // afterSeekTable: SO payload is a varlen offset (from packet start) to the seek

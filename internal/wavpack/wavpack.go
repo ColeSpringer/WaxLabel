@@ -20,10 +20,6 @@ func init() { core.Register(New()) }
 func (Codec) Format() core.Format  { return core.FormatWavPack }
 func (Codec) Extensions() []string { return []string{".wv"} }
 
-// SkipsLeadingID3 is true: some taggers write a front ID3v2, preserved as legacy.
-// core.DetectLeading peeks past it for "wvpk".
-func (Codec) SkipsLeadingID3() bool { return true }
-
 // Sniff matches "wvpk" at offset 0. Leading-ID3v2 files are recognized via DetectLeading instead.
 func (Codec) Sniff(header []byte) bool {
 	return len(header) >= 4 && string(header[:4]) == blockMagic

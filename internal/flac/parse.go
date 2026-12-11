@@ -84,12 +84,14 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 	// The tail after the frames: legacy tags in any order, and junk, copied on write; none starts
 	// inside the metadata. The frames end where the walk of their tail places the last one. When a tag
 	// sits before the tags at the end of the file, the end is asked again over the file as a strip
-	// leaves it, and the walk's warnings come from the last asking.
+	// leaves it, and the walk's length and warnings come from the last asking.
 	var walkWarnings []core.Warning
+	samples := streamInfo.TotalSamples
+	unfinished := unfinishedStreamInfo(d.blocks[0].body)
 	d.layout, err = tail.ScanLegacy(src, size, d.audioStart, d.audioStart, limit, maxElements, func(in core.ReaderAtSized, boundary int64) (int64, error) {
-		end, ws, err := audioEnd(ctx, in, d.audioStart, boundary, streamInfo, limit)
-		walkWarnings = ws
-		return end, err
+		w, err := audioEnd(ctx, in, d.audioStart, boundary, streamInfo, unfinished, limit)
+		walkWarnings, samples = w.warnings, w.samples
+		return w.end, err
 	})
 	if err != nil {
 		return nil, err
@@ -182,6 +184,7 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 	}
 
 	track := streamInfo
+	track.TotalSamples, track.Duration = samples, core.SamplesToDuration(samples, track.SampleRate)
 	track.Bitrate = core.AverageBitrate(audioLen, track.Duration.Seconds())
 	media.Properties = core.Properties{Container: "FLAC", Tracks: []core.AudioTrack{track}}
 

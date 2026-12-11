@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -391,17 +392,26 @@ func TestAACWalkPropagatesIOError(t *testing.T) {
 // --- lint conflicting-families deduped per key ---
 
 // key whose sources disagree is reported once even when several of its family entries are
-// unselected (sample.webm carries two unselected ENCODER entries that must collapse to a single
-// finding).
+// unselected (an album and a track ARTIST that differ collapse to a single finding), and the
+// warning carries the key.
 func TestLintConflictingFamiliesDedup(t *testing.T) {
+	doc := mustParseBytes(t, testfile.Matroska("matroska", "T", testfile.El(testfile.IDTags, concat(
+		testfile.TagGroup(0, testfile.SimpleTag("ARTIST", "AA")),
+		testfile.TagGroup(1, testfile.SimpleTag("ARTIST", "BB"))))))
 	n := 0
-	for _, f := range mustParseFile(t, sampleWebM).Lint() {
+	for _, f := range doc.Lint() {
 		if f.Code == "conflicting-families" {
 			n++
+			if f.Key != tag.Artist {
+				t.Errorf("conflicting-families key = %q, want ARTIST", f.Key)
+			}
 		}
 	}
 	if n != 1 {
 		t.Errorf("conflicting-families findings = %d, want exactly 1 (deduped per key)", n)
+	}
+	if w, ok := docWarning(doc, wl.WarnConflictingFamilies); !ok || !slices.Equal(w.Keys, []tag.Key{tag.Artist}) {
+		t.Errorf("conflicting-families warning %+v (present %v), want keyed ARTIST", w, ok)
 	}
 }
 

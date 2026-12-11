@@ -4,17 +4,6 @@ import (
 	"testing"
 )
 
-// doubledRateIndex is SBR rate index (2x core); false above 48 kHz core.
-func doubledRateIndex(i int) (int, bool) {
-	want := SampleRate(i) * 2
-	for j := range 13 {
-		if SampleRate(j) == want {
-			return j, true
-		}
-	}
-	return 0, false
-}
-
 // sbrFramesOf returns SCE SBR payloads and SBR rate index from a fixture.
 func sbrFramesOf(t *testing.T, file string) ([]FrameInfo, int) {
 	t.Helper()
@@ -22,7 +11,7 @@ func sbrFramesOf(t *testing.T, file string) ([]FrameInfo, int) {
 	if len(frames) == 0 {
 		t.Fatalf("%s: no AAC LC frames", file)
 	}
-	sbrIdx, ok := doubledRateIndex(frames[0].cfg.SampleRateIdx)
+	sbrIdx, ok := RateIndex(2 * SampleRate(frames[0].cfg.SampleRateIdx))
 	if !ok {
 		t.Fatalf("%s: core rate %d Hz has no SBR rate", file, SampleRate(frames[0].cfg.SampleRateIdx))
 	}

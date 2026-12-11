@@ -30,9 +30,6 @@ func init() {
 
 func (c Codec) Format() core.Format { return c.format }
 
-// SkipsLeadingID3 is true: an Ogg stream is read behind a stray leading ID3v2 tag.
-func (Codec) SkipsLeadingID3() bool { return true }
-
 // Extensions: .ogg and .oga for Vorbis/FLAC. RFC 5334 prefers .oga for non-Vorbis,
 // but flac long wrote Ogg FLAC as .ogg; claiming only .oga would false-flag those.
 // Format ambiguity is resolved by name.

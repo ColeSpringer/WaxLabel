@@ -10,13 +10,21 @@ import (
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 	"github.com/colespringer/waxlabel/tag"
 	"github.com/colespringer/waxlabel/waxerr"
 )
 
 // Plan builds a preservation-first rewrite: re-render ilst (and QT stores as needed),
-// reuse free padding when possible, shift stco/co64 on growth; mdat copied verbatim.
+// reuse free padding when possible, shift stco/co64 on growth; mdat copied verbatim. A stray
+// leading tag is kept ahead of the first box, or stripped ([id3.PlanFronted]); the offsets count
+// from the first box either way.
 func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions) (*core.WritePlan, error) {
+	return id3.PlanFronted(ctx, base, edited, opts, plan)
+}
+
+// plan is [Codec.Plan] of the boxes alone.
+func plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions) (*core.WritePlan, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

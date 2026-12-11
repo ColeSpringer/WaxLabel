@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
@@ -35,36 +36,73 @@ type tailCandidate struct {
 	hdr        frameHeader
 }
 
-// audioEnd returns where the frames that start at start end in src, given boundary, where the tags
-// peeled from the end of the file begin, and the warnings the walk makes. FLAC has no encoded byte
-// length, so the end comes from frames (sync + header CRC-8, coded number, frame CRC-16): the end of
-// the last frame, or boundary when the samples fall short of STREAMINFO's total, so a cut stream
-// stays audio. It is -1 when the walk cannot tell: no total, a tail no window up to the cap places,
-// or a zero run at least as long as the scan bound, which it warns. A read over limit is refused, and
-// one that fails inside the file is an error; ctx is checked before each.
-func audioEnd(ctx context.Context, src core.ReaderAtSized, start, boundary int64, si core.AudioTrack, limit int64) (int64, []core.Warning, error) {
-	if si.TotalSamples == 0 || boundary <= start {
-		return -1, nil, nil
+// tailWalk is what the walk of the frames' tail finds: where the audio ends, -1 when the walk cannot
+// tell, the length in samples, and the warnings it makes.
+type tailWalk struct {
+	end      int64
+	samples  uint64
+	warnings []core.Warning
+}
+
+// audioEnd walks the frames that start at start in src, given boundary, where the tags peeled from
+// the end of the file begin. FLAC has no encoded byte length, so the end comes from frames (sync +
+// header CRC-8, coded number, frame CRC-16): the end of the last frame, or boundary when the samples
+// fall short of STREAMINFO's total, so a cut stream stays audio. It is -1 when the walk cannot tell:
+// a total of 0, frames past it, a tail no window up to the cap places, or a zero run at least as long as
+// the scan bound, which it warns.
+//
+// The length is STREAMINFO's total unless that states none (0, or unfinished, as an encoder writing
+// to a pipe leaves it) or more than the frames hold: then it is what they hold, the last frame's end
+// where its CRC-16 places that end at the end of the audio, else its first sample, the frame cut. A
+// short total warns; with none, only a cut last frame does. A read over limit is refused, and one
+// that fails inside the file is an error; ctx is checked before each.
+func audioEnd(ctx context.Context, src core.ReaderAtSized, start, boundary int64, si core.AudioTrack, unfinished bool, limit int64) (tailWalk, error) {
+	w := tailWalk{end: -1, samples: si.TotalSamples}
+	if boundary <= start {
+		return w, nil
+	}
+	claim := si.TotalSamples
+	if unfinished {
+		claim = 0
 	}
 	bound := max(limit/zeroStep, 1) * zeroStep // whole zeroStep reads within limit
 	run, measured, err := zeroRun(ctx, src, start, boundary, bound, limit)
 	if err == nil && !measured {
-		return -1, core.WarnTrailing(nil, run, "at the end of the FLAC stream", fmt.Sprintf(
-			"are zeros in a run at least as long as the %d-byte scan bound, the whole 64 KiB reads within the allocation limit, so they stay in the audio essence", bound)), nil
+		w.warnings = core.WarnTrailing(nil, run, "at the end of the FLAC stream", fmt.Sprintf(
+			"are zeros in a run at least as long as the %d-byte scan bound, the whole 64 KiB reads within the allocation limit, so they stay in the audio essence", bound))
+		return w, nil
 	}
-	end, truncated := int64(-1), false
+	var v frameVerdict
 	if err == nil {
-		end, truncated, err = lastFrame(ctx, src, start, boundary-run+min(run, maxFrameHeader), si, limit)
+		v, err = lastFrame(ctx, src, start, boundary-run+min(run, maxFrameHeader), si, claim, limit)
 	}
 	switch {
 	case errors.Is(err, errPastEnd):
-		return -1, nil, nil
+		return w, nil
 	case err != nil:
-		return -1, nil, err
-	case truncated:
-		return boundary, core.WarnTruncated(nil, "STREAMINFO"), nil
+		return w, err
+	case !v.placed:
+		return w, nil
 	}
-	return end, nil, nil
+	switch {
+	case si.TotalSamples == 0 || v.lastEnd > si.TotalSamples:
+	case v.at >= 0:
+		w.end = v.at
+	default:
+		w.end = boundary
+	}
+	if v.followed {
+		return w, nil
+	}
+	w.samples = v.samples
+	switch {
+	case claim > 0 && v.samples < claim:
+		w.warnings = core.Warn(nil, core.WarnTruncatedAudio, fmt.Sprintf(
+			"STREAMINFO declares %d samples, but the frames hold %d; file may be truncated", claim, v.samples))
+	case claim == 0 && v.cut:
+		w.warnings = core.WarnTruncated(nil, "the last FLAC frame")
+	}
+	return w, nil
 }
 
 // zeroRun measures the run of zero bytes that ends at boundary, reading back from it in zeroStep
@@ -89,10 +127,24 @@ func zeroRun(ctx context.Context, src core.ReaderAtSized, start, boundary, bound
 	return boundary - pos, pos == start, nil
 }
 
+// frameVerdict is what the tail walk makes of the last frame: whether one was placed, the samples
+// the frames hold, whether the audio ends inside a frame, the last frame's end sample, and where it
+// ends in bytes when it completes STREAMINFO's total whole, else -1. followed is a frame header behind
+// it that STREAMINFO does not describe (its rate, channels or depth change), so the frames' count is
+// unknown.
+type frameVerdict struct {
+	placed   bool
+	samples  uint64
+	cut      bool
+	lastEnd  uint64
+	at       int64
+	followed bool
+}
+
 // lastFrame walks the frames in [start, end) back from end, in windows growing from tailWindowStart
-// to tailWindowCap, and returns where the last one ends, -1 when no window places it, and whether
-// the stream is truncated.
-func lastFrame(ctx context.Context, src core.ReaderAtSized, start, end int64, si core.AudioTrack, limit int64) (int64, bool, error) {
+// to tailWindowCap, and returns the verdict on the last one, unplaced when no window places it. A
+// frame past claim, when it is not 0, leaves the stream unplaced.
+func lastFrame(ctx context.Context, src core.ReaderAtSized, start, end int64, si core.AudioTrack, claim uint64, limit int64) (frameVerdict, error) {
 	// Fixed strategy: frame number maps to samples only with constant block size.
 	fixedUnit := 0
 	if si.MinBlockSize == si.MaxBlockSize {
@@ -103,21 +155,21 @@ func lastFrame(ctx context.Context, src core.ReaderAtSized, start, end int64, si
 		w = min(w, region, tailWindowCap)
 		win, err := window(ctx, src, end, w, limit)
 		if err != nil {
-			return -1, false, err
+			return frameVerdict{}, err
 		}
-		st := scanTailWindow(win, si, fixedUnit)
-		if at, truncated, conclusive := tailVerdict(win, st, w == region, si); conclusive {
-			if at < 0 {
-				return -1, truncated, nil
+		st := scanTailWindow(win, si, fixedUnit, claim)
+		if v, conclusive := tailVerdict(win, st, w == region, si); conclusive {
+			if v.at >= 0 {
+				v.at += end - w
 			}
-			return end - w + int64(at), false, nil
+			return v, nil
 		}
 		// Fixed strategy without constant block size cannot be placed.
-		if !st.have && st.fixedUnplaceable {
-			return -1, false, nil
+		if !st.haveFirst && st.fixedUnplaceable {
+			return frameVerdict{}, nil
 		}
 		if w == region || w >= tailWindowCap {
-			return -1, false, nil
+			return frameVerdict{}, nil
 		}
 	}
 }
@@ -135,24 +187,28 @@ func window(ctx context.Context, src core.ReaderAtSized, end, n, limit int64) ([
 	return b, err
 }
 
-// tailScan is O(1) scan state: best candidate, whether an earlier same-strategy
-// candidate chains below it, first candidate (anchor), poison flags.
+// chainDepth is how many candidates back, per strategy, a header may chain into: a header spelled
+// by chance in a frame body between two real ones does not break their chain.
+const chainDepth = 4
+
+// tailScan is O(1) scan state: the last candidate an earlier one chains into exactly, the first
+// candidate (anchor), poison flags, and the ends of the last chainDepth candidates per strategy.
 type tailScan struct {
-	f         tailCandidate
+	last      tailCandidate
 	have      bool
-	fChained  bool
 	first     tailCandidate
 	haveFirst bool
-	// overrun: header implies samples past STREAMINFO total.
+	// overrun: header implies samples past the claimed total.
 	overrun bool
 	// fixedUnplaceable: fixed-strategy header but STREAMINFO block-size bounds differ.
 	fixedUnplaceable bool
-	minStart         [2]uint64
-	seen             [2]bool
+	ends             [2][chainDepth]uint64
+	seen             [2]int
 }
 
-// scanTailWindow folds frame headers of this stream in win into a tailScan.
-func scanTailWindow(win []byte, si core.AudioTrack, fixedUnit int) tailScan {
+// scanTailWindow folds frame headers of this stream in win into a tailScan. A header past claim,
+// when it is not 0, is an overrun.
+func scanTailWindow(win []byte, si core.AudioTrack, fixedUnit int, claim uint64) tailScan {
 	var st tailScan
 	for i := 0; i+6 <= len(win); i++ {
 		if win[i] != 0xFF || win[i+1]&0xFE != 0xF8 {
@@ -171,7 +227,7 @@ func scanTailWindow(win []byte, si core.AudioTrack, fixedUnit int) tailScan {
 			start = h.num * uint64(fixedUnit)
 		}
 		end := start + uint64(h.block)
-		if end > si.TotalSamples {
+		if claim > 0 && end > claim {
 			st.overrun = true
 			continue
 		}
@@ -183,48 +239,43 @@ func scanTailWindow(win []byte, si core.AudioTrack, fixedUnit int) tailScan {
 		if !st.haveFirst {
 			st.first, st.haveFirst = c, true
 		}
-		chained := st.seen[strat] && st.minStart[strat] < c.start
-		if !st.have || c.end > st.f.end {
-			st.f, st.have, st.fChained = c, true, chained
+		ends := st.ends[strat][:min(st.seen[strat], chainDepth)]
+		if slices.Contains(ends, c.start) {
+			st.last, st.have = c, true
 		}
-		if !st.seen[strat] || c.start < st.minStart[strat] {
-			st.minStart[strat], st.seen[strat] = c.start, true
-		}
+		st.ends[strat][st.seen[strat]%chainDepth] = c.end
+		st.seen[strat]++
 	}
 	return st
 }
 
-// tailVerdict reads one window scan: where in win the last frame ends, -1 when it
-// cannot be placed, and whether the stream is truncated. conclusive is false when a
-// wider window might change the answer (no candidate, or one uncorroborated
-// checksum). Needs a second chaining header or whole-region frame-zero anchor.
-// Overrun streams are left unplaced.
-func tailVerdict(win []byte, st tailScan, wholeRegion bool, si core.AudioTrack) (end int, truncated, conclusive bool) {
-	if !st.have {
-		return -1, false, false
+// tailVerdict reads one window scan. conclusive is false when a wider window might change the answer:
+// no candidate, or none an earlier one chains into and no whole-region frame-zero anchor. Overrun
+// streams are left unplaced. at is relative to win.
+func tailVerdict(win []byte, st tailScan, wholeRegion bool, si core.AudioTrack) (v frameVerdict, conclusive bool) {
+	v.at = -1
+	if !st.haveFirst {
+		return v, false
 	}
 	if st.overrun {
-		return -1, false, true
+		return v, true
 	}
-	anchored := wholeRegion && st.first.off == 0 && st.first.start == 0
-	if !st.fChained && !anchored {
-		return -1, false, false
+	f, ok := st.last, st.have
+	if !ok && wholeRegion && st.first.off == 0 && st.first.start == 0 {
+		f, ok = st.first, true
 	}
-	f := st.f
+	if !ok {
+		return v, false
+	}
+	v.placed, v.lastEnd = true, f.end
 
-	if f.end < si.TotalSamples {
-		return -1, true, true
-	}
-
-	// Timeline complete; last frame starts at f. End via CRC-16 residue (frame
-	// incl. trailer checksums to 0). Zero padding keeps residue 0, so ends form
-	// a run; use the run with the latest hit. Runs of 1-2 trust the end (trailer
-	// low zeros extend the run backward; real zero junk is longer). Bound by
-	// worst-case frame size; incidental hits in non-zero junk can only shrink.
+	// End via CRC-16 residue (frame incl. trailer checksums to 0). Zero padding keeps residue 0, so
+	// ends form a run. Bound by worst-case frame size.
 	raw := f.hdr.block * si.Channels * ((si.BitsPerSample + 7) / 8)
 	scanEnd := min(f.off+raw+raw/4+4096, len(win))
 	minEnd := f.off + f.hdr.size + 2 // a trailer cannot sit inside the header
 	latest, runStart, prev := -1, -1, -1
+	headerCut, followed := false, false
 	c := uint16(0)
 	for p := f.off; p <= scanEnd; p++ {
 		if c == 0 && p >= minEnd {
@@ -232,20 +283,48 @@ func tailVerdict(win []byte, st tailScan, wholeRegion bool, si core.AudioTrack) 
 				runStart = p
 			}
 			prev, latest = p, p
+			if p < len(win) && win[p] == 0xFF && (p+1 == len(win) || win[p+1]&0xFE == 0xF8) {
+				// A frame header after: cut inside it, or whole and one this stream cannot read.
+				if len(win)-p < maxFrameHeader {
+					headerCut = true
+				} else {
+					followed = true
+				}
+			}
 		}
 		if p < scanEnd {
 			c = crc16(c, win[p:p+1])
 		}
 	}
-	if latest < 0 {
-		// Samples accounted for but final trailer missing.
-		return -1, true, true
+
+	if si.TotalSamples > 0 && f.end == si.TotalSamples {
+		// The last frame completes the total: bytes after its end are junk, so use the run with the
+		// latest hit. Runs of 1-2 trust the end (trailer low zeros extend the run backward; real zero
+		// junk is longer); incidental hits in non-zero junk can only shrink.
+		if latest < 0 {
+			v.samples, v.cut = f.start, true
+			return v, true
+		}
+		v.at = int64(runStart)
+		if latest-runStart <= 2 {
+			v.at = int64(latest)
+		}
+		v.samples = f.end
+		return v, true
 	}
-	end = runStart
-	if latest-runStart <= 2 {
-		end = latest
+	// Short of a total, or with none, only the true end sits at the end of the audio: a cut frame
+	// passes a zero residue about once in 65536 bytes.
+	switch {
+	case followed:
+		v.followed = true
+	case latest == len(win):
+		v.samples = f.end
+	case headerCut:
+		v.samples, v.cut = f.end, true
+	default:
+		v.samples, v.cut = f.start, true
 	}
-	return end, false, true
+	return v, true
 }
 
 // Frame CRC-8 (poly 0x07) and CRC-16 (poly 0x8005), MSB-first, init 0, no final XOR.

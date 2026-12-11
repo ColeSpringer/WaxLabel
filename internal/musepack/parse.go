@@ -19,8 +19,12 @@ const headerWindow = 8192
 
 // parse reads geometry from the stream header, tags from the APE tag that is the store, and
 // legacy containers (leading ID3v2, trailing ID3v1) into the family view. An SV8 stream ends with
-// its SE packet; an SV7 stream says nowhere where its audio ends, and one whose header counts no
-// frames states no length: its frames are walked up to its tags ([sv7Frames]) and taken as counted.
+// its SE packet and plays the frames its audio packets hold up to its header's count
+// ([sv8Played]), but where its seek offset points at its seek table: an encoder able to seek back
+// to write that offset wrote the true count and every frame of it. An SV7 stream says nowhere where
+// its audio ends: its frames are walked up to its tags ([sv7Frames]), the length of one whose header
+// counts none, and, less the synthesis delay alone, of one holding fewer than it counts: cut short,
+// or counted by mppenc's placeholder. Either cut short warns.
 func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -52,9 +56,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	// The tags start past the stream header. An SV8 stream's packet walk places its end and its
 	// chapters: the walk over the file, which is asked first, not over a layout a rewrite leaves.
 	var end tail.AudioEnd
-	packets := walk{end: -1, chapters: -1, capAt: -1}
+	packets, walked := walk{end: -1, chapters: -1, capAt: -1, last: -1}, false
 	if h.streamVersion == 8 {
-		walked := false
 		end = func(src core.ReaderAtSized, boundary int64) (int64, error) {
 			w, err := walkPackets(ctx, src, d.streamAt, boundary, limit, opts.Limits.MaxElements)
 			if !walked {
@@ -91,19 +94,46 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d.strayRead = read
 	warnings = append(warnings, projected...)
 
-	total := h.totalSamples
-	if h.streamVersion == 7 && total == 0 {
-		frames, err := sv7Frames(ctx, src, d.streamAt, d.trailer.Start, limit)
+	total, trim, cut := h.totalSamples, h.trim, false
+	switch {
+	case h.streamVersion == 7:
+		counted := total / frameSamples
+		frames, err := sv7Frames(ctx, src, d.streamAt, d.trailer.Start, int64(counted), limit)
 		if err != nil {
 			return nil, err
 		}
-		total = uint64(frames) * sv7FrameSamples
+		if held := uint64(frames) * frameSamples; counted == 0 || held < total {
+			total = held
+			// The reference decoder stops short of the last frame the header's trim is for.
+			if counted > 0 {
+				trim = synthDelay
+			}
+			if cut = counted > 0 && !h.placeholder; cut {
+				warnings = core.Warn(warnings, core.WarnTruncatedAudio, fmt.Sprintf(
+					"the Musepack SV7 header counts %d frames, but the stream holds %d; file may be truncated", counted, frames))
+			}
+		}
+	case walked && !packets.whole && !packets.capped:
+		if total, err = sv8Played(ctx, src, h, packets, limit); err != nil {
+			return nil, err
+		}
 	}
-	d.track = buildTrack(h, total-min(total, h.trim), audioLen)
+	if packets.cut {
+		cut = true
+		msg := "the Musepack SV8 stream ends without its stream-end packet; file may be truncated"
+		if total < h.totalSamples {
+			msg = fmt.Sprintf("the Musepack SV8 header counts %d samples, but the stream holds %d; file may be truncated", h.totalSamples, total)
+		}
+		warnings = core.Warn(warnings, core.WarnTruncatedAudio, msg)
+	}
+	d.track = buildTrack(h, total-min(total, trim), audioLen)
 	media.Properties = core.Properties{Container: "Musepack", Tracks: []core.AudioTrack{d.track}}
-	if d.track.TotalSamples == 0 && d.trailer.Start > d.streamAt {
-		warnings = core.Warn(warnings, core.WarnNoAudioFrames,
-			"the Musepack header declares no samples; the file may not be audio")
+	if d.track.TotalSamples == 0 && !cut && d.trailer.Start > d.streamAt {
+		msg := "the Musepack header declares no samples; the file may not be audio"
+		if h.totalSamples > 0 {
+			msg = "the Musepack stream holds no audio frames; the file may not be audio"
+		}
+		warnings = core.Warn(warnings, core.WarnNoAudioFrames, msg)
 	}
 
 	if w, ok := d.stray.Warning(cmp.Or(d.trailer.RewriteRefusal(), d.trailer.StripRefusal())); ok {

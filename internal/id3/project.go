@@ -550,8 +550,8 @@ func unreadOf(raw []byte, span core.LeadingSpan, maxElements int) (*Tag, int64) 
 const strayBlock = "leading ID3v2 tag"
 
 // LegacyV2Families reads s, a preserved, non-authoritative ID3v2 tag, as the chain's resolution
-// read it, into its legacy view. The stray leading tag of FLAC, Ogg, WavPack, Monkey's Audio and
-// Musepack takes this path.
+// read it, into its legacy view. The stray leading tag of FLAC, Ogg, WavPack, Monkey's Audio,
+// Musepack, WAV, AIFF, Matroska, MP4 and ASF takes this path.
 func LegacyV2Families(auth tag.TagSet, s Stray, maxElements int) LegacyV2View {
 	t, unread := unreadOf(s.Raw, s.span, maxElements)
 	switch {

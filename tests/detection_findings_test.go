@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"strings"
 	"testing"
 
 	wl "github.com/colespringer/waxlabel"
@@ -47,7 +48,9 @@ func TestWarnOversizedChunkIsPublic(t *testing.T) {
 	}
 }
 
-func TestID3PrefixedContainerIsUnsupported(t *testing.T) {
+// An ftyp box behind a leading ID3v2 tag is read as MP4, as it is with no tag ahead of it: one with
+// no moov is invalid data.
+func TestID3PrefixedFtypWithoutMoovIsInvalidMP4(t *testing.T) {
 	id3 := make([]byte, 10)
 	copy(id3, "ID3")
 	id3[3] = 4  // version 2.4
@@ -60,8 +63,8 @@ func TestID3PrefixedContainerIsUnsupported(t *testing.T) {
 	}...)
 
 	_, err := wl.Parse(context.Background(), wl.BytesSource(data))
-	if !errors.Is(err, waxerr.ErrUnsupportedFormat) {
-		t.Errorf("ID3-prefixed MP4 err = %v, want ErrUnsupportedFormat (exit 3), not a corrupt/exit-4 error", err)
+	if !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), "MP4 has no moov box") {
+		t.Errorf("ID3-prefixed ftyp err = %v, want ErrInvalidData naming the missing moov", err)
 	}
 }
 

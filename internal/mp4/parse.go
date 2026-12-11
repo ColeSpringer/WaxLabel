@@ -7,9 +7,11 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	mathbits "math/bits"
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
@@ -111,8 +113,10 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		d.appendAt = last.offset
 	}
 	// A top-level atom whose declared size ran past EOF is clamped so the complete earlier
-	// atoms still read. An mdat and the moov read get their own truncated-audio warnings below.
-	if unsized && last.truncated {
+	// atoms still read. An mdat, a moof and the moov read get their own truncated-audio warnings
+	// below.
+	cutMoof := unsized && last.truncated && last.id() == "moof"
+	if unsized && last.truncated && !cutMoof {
 		d.oversizedAtom = last.id()
 	}
 
@@ -157,12 +161,28 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 			return nil, strayChunks(last.end())
 		}
 	}
-	if err := parseProperties(src, moov, tracks, d, limit); err != nil {
-		return nil, err
-	}
-	audioBytes, counted, err := readSoundChunks(src, moov, tracks, d, limit)
+	timing, err := parseProperties(src, moov, tracks, d, limit)
 	if err != nil {
 		return nil, err
+	}
+	audio, counted, err := readSoundChunks(src, moov, tracks, d, limit)
+	if err != nil {
+		return nil, err
+	}
+	if a := tracks.audio; a >= 0 {
+		if d.fragmented && audio.timed && tracks.known[a] {
+			frags, err := readFragments(src, top, moov, tracks.ids[a], limit)
+			if err != nil {
+				return nil, err
+			}
+			counted = counted || frags.held > 0
+			audio.add(frags)
+		}
+		d.offsetsFromStart = audio.fromStart || slices.ContainsFunc(d.offTables, func(t offsetTable) bool {
+			return t.sound && !t.external && len(t.entries) > 0
+		})
+		l := soundLength(timing, audio, d.preSkip)
+		d.track.Duration, d.track.TotalSamples = l.duration(), l.samples(d.track.SampleRate)
 	}
 
 	// Tag path: moov.udta.meta.ilst, or a meta directly under moov. Each level is optional; record
@@ -277,6 +297,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if d.mdatTruncated {
 		media.Warnings = core.WarnTruncated(media.Warnings, "an mdat atom")
 	}
+	if cutMoof {
+		media.Warnings = core.WarnTruncated(media.Warnings, "a moof atom")
+	}
 	// The moov atom itself was clamped to EOF: a truncated download whose remaining bytes
 	// still tile cleanly to moov.end(), so the check above accepted it. Warn like the mdat
 	// truncation.
@@ -284,17 +307,18 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		media.Warnings = core.WarnTruncated(media.Warnings, "the moov atom")
 	}
 	// Movie fragments: the initial movie box's tags are read exactly, so the wording avoids
-	// "best-effort". What degrades is the duration (an empty_moov file reports 0) and the
-	// essence digest, which cannot reach a fragment's samples.
+	// "best-effort". What degrades is the essence digest, which cannot reach a fragment's samples.
 	if d.fragmented {
 		media.Warnings = core.Warn(media.Warnings, core.WarnFragmented,
 			"fragmented MP4 (movie fragments): tags from the initial movie box are read, writing is refused")
 	}
 	media.Properties = core.Properties{Container: "MP4", Tracks: []core.AudioTrack{d.track}}
 	setEssence(d, media)
-	// Average bitrate from the track's sample bytes and its duration. Without readable sample
-	// tables the essence is all there is to count.
+	// Average bitrate from the bytes of the track's samples the file holds and its duration.
+	// Without readable sample tables the essence is all there is to count.
+	audioBytes := audio.held
 	if !counted {
+		audioBytes = 0
 		for _, r := range media.EssenceRanges() {
 			audioBytes += r[1] - r[0]
 		}
@@ -318,7 +342,7 @@ func mediaWarnings(tags tag.TagSet, numericGenre bool) []core.Warning {
 	if vs, ok := tags.Get(tag.Encoder); ok {
 		for _, v := range vs {
 			if core.IsTranscoderStamp(v) {
-				ws = core.Warn(ws, core.WarnInheritedEncoder, "inherited encoder stamp: "+core.WarnSnippet(v))
+				ws = core.WarnKeyed(ws, core.WarnInheritedEncoder, "inherited encoder stamp: "+core.WarnSnippet(v), tag.Encoder)
 			}
 		}
 	}
@@ -720,48 +744,157 @@ func adjacentFree(meta, ilst node) *atomRef {
 	return nil
 }
 
-// parseProperties fills the audio track from the first 'soun' trak: the duration
-// from mdhd and the codec/geometry from the first stsd sample entry.
-func parseProperties(src core.ReaderAtSized, moov node, tracks movieTracks, d *doc, limit int64) error {
+// parseProperties fills the audio track from the first 'soun' trak's first stsd sample entry, and
+// returns what times it besides its samples.
+func parseProperties(src core.ReaderAtSized, moov node, tracks movieTracks, d *doc, limit int64) (trackTiming, error) {
+	var tm trackTiming
 	if tracks.audio < 0 {
-		return nil
+		return tm, nil
 	}
 	trak := tracks.traks[tracks.audio]
 	mdia, _ := trak.find("mdia")
-	var timescale uint32
 	if mdhd, ok := mdia.find("mdhd"); ok {
 		ts, dur, ok, err := mdhdFields(src, mdhd, limit)
 		if err != nil {
-			return err
+			return tm, err
 		}
 		if ok && ts > 0 {
-			timescale = ts
-			d.track.Duration = scaleToDuration(dur, ts)
+			tm.mediaScale, tm.mediaDuration = ts, dur
 		}
 	}
-	// Report the edit-list-trimmed playable duration.
-	mvTs, _, err := movieTimingOf(src, moov, limit)
-	if err != nil {
-		return err
+	var err error
+	if tm.movieScale, _, err = movieTimingOf(src, moov, limit); err != nil {
+		return tm, err
 	}
-	if mvTs > 0 {
-		edited, err := trackEditedDuration(src, trak, mvTs, limit)
-		if err != nil {
-			return err
-		}
-		if edited > 0 && edited < d.track.Duration {
-			d.track.Duration = edited
-		}
+	if tm.edits, err = elstPayload(src, trak, limit); err != nil {
+		return tm, err
 	}
 	if stbl, ok := sampleTableOf(trak); ok {
 		if stsd, ok := stbl.find("stsd"); ok {
-			if err := parseStsd(src, stsd, d, timescale, limit); err != nil {
-				return err
+			if err := parseStsd(src, stsd, d, tm.mediaScale, limit); err != nil {
+				return tm, err
 			}
-			return refineFromFirstSample(src, stbl, d, limit)
+			return tm, refineFromFirstSample(src, stbl, d, limit)
 		}
 	}
-	return nil
+	return tm, nil
+}
+
+// trackTiming is what times the sound track besides its samples: its media timescale and the
+// duration its mdhd states, the movie timescale, and its edit list's payload, nil with none.
+type trackTiming struct {
+	mediaScale, movieScale uint32
+	mediaDuration          uint64
+	edits                  []byte
+}
+
+// soundSamples is what the sound track's samples the file holds add up to.
+type soundSamples struct {
+	held  int64  // their bytes
+	ticks uint64 // their durations, in media units
+	timed bool   // the sample tables were read through, its stts with them
+	// fromStart: a fragment places them at a base data offset, counted from the start of the file.
+	fromStart bool
+}
+
+func (s *soundSamples) add(o soundSamples) {
+	s.held = int64(min(satAdd(uint64(s.held), uint64(o.held)), math.MaxInt64))
+	s.ticks = satAdd(s.ticks, o.ticks)
+	s.fromStart = s.fromStart || o.fromStart
+}
+
+// span is a length in units of a timescale.
+type span struct {
+	units uint64
+	scale uint32
+}
+
+func (s span) duration() time.Duration { return scaleToDuration(s.units, s.scale) }
+
+// samples is the span at rate, rounded; 0 where either is unknown.
+func (s span) samples(rate int) uint64 {
+	if rate <= 0 || s.scale == 0 {
+		return 0
+	}
+	return mulDivRound(s.units, uint64(rate), uint64(s.scale))
+}
+
+// soundLength is the sound track's length: the durations of its samples the file holds less the
+// head trim, the media time of its first edit that plays media or, with no such edit, an Opus
+// track's pre-skip. Where the segments of those edits state a length short of that by more than
+// one movie tick, as iTunes cuts its padding off, the segments are the length; one ffmpeg rounded
+// to the movie's milliseconds is no cut, and a segment of 0, as ffmpeg's delay_moov writes, states
+// none. Where the samples or their timescale were not read it is the mdhd's duration, capped by
+// the edit list's.
+func soundLength(tm trackTiming, s soundSamples, preSkip int) span {
+	if !s.timed || tm.mediaScale == 0 {
+		l := span{tm.mediaDuration, tm.mediaScale}
+		if tm.movieScale > 0 && tm.edits != nil {
+			if e := (span{elstSegmentDurationSum(tm.edits), tm.movieScale}); e.duration() > 0 && e.duration() < l.duration() {
+				return e
+			}
+		}
+		return l
+	}
+	trim, media, played, stated := headEdit(tm.edits)
+	if !media && preSkip > 0 {
+		trim = mulDivRound(uint64(preSkip), uint64(tm.mediaScale), 48000)
+	}
+	l := span{s.ticks - min(trim, s.ticks), tm.mediaScale}
+	if stated && played < math.MaxUint64 && tm.movieScale > 0 && productLess(played+1, uint64(tm.mediaScale), l.units, uint64(tm.movieScale)) {
+		return span{played, tm.movieScale}
+	}
+	return l
+}
+
+// headEdit reads an elst payload: the media time of its first edit that plays media, and the
+// summed segments of those edits, in movie units, stated false where one of them is 0.
+func headEdit(p []byte) (mediaTime uint64, media bool, played uint64, stated bool) {
+	if len(p) < 8 {
+		return 0, false, 0, false
+	}
+	width := 12
+	switch p[0] {
+	case 0:
+	case 1:
+		width = 20
+	default:
+		return 0, false, 0, false
+	}
+	stated = true
+	count := binary.BigEndian.Uint32(p[4:8])
+	for i, e := uint32(0), p[8:]; i < count && len(e) >= width; i, e = i+1, e[width:] {
+		seg, at := uint64(binary.BigEndian.Uint32(e)), int64(int32(binary.BigEndian.Uint32(e[4:])))
+		if width == 20 {
+			seg, at = binary.BigEndian.Uint64(e), int64(binary.BigEndian.Uint64(e[8:]))
+		}
+		if at < 0 {
+			continue // an empty edit
+		}
+		if !media {
+			mediaTime, media = uint64(at), true
+		}
+		played, stated = satAdd(played, seg), stated && seg > 0
+	}
+	return mediaTime, media, played, stated && media
+}
+
+// mulDivRound is a*b/c rounded to the nearest, saturated at MaxUint64; c is not 0.
+func mulDivRound(a, b, c uint64) uint64 {
+	hi, lo := mathbits.Mul64(a, b)
+	lo, carry := mathbits.Add64(lo, c/2, 0)
+	if hi += carry; hi >= c {
+		return math.MaxUint64
+	}
+	q, _ := mathbits.Div64(hi, lo, c)
+	return q
+}
+
+// productLess reports whether a*b < c*d.
+func productLess(a, b, c, d uint64) bool {
+	h1, l1 := mathbits.Mul64(a, b)
+	h2, l2 := mathbits.Mul64(c, d)
+	return h1 < h2 || h1 == h2 && l1 < l2
 }
 
 // refineFromFirstSample settles what the sample entry leaves open and the stream itself states:
@@ -818,16 +951,15 @@ func sampleTableOf(trak node) (node, bool) {
 }
 
 // readSoundChunks sets the audio essence from the sample tables of moov's sound tracks: the bytes
-// of each chunk, as the sizes of its samples sum. It returns the summed sample size of the first
-// sound track, which the bitrate is of, and whether it counted one: the essence's bytes count where
-// it did not. A table that cannot be read, or tables that place nothing in the file, leave the
+// of each chunk, as the sizes of its samples sum. It returns what the first sound track's samples
+// add up to, its bytes the bitrate is of, and whether it counted them: the essence's bytes count
+// where it did not. A table that cannot be read, or tables that place nothing in the file, leave the
 // essence to the mdats. A track whose samples lie in another file places none of its chunks here and
 // needs none placed; the first sound track's sizes count all the same. It keeps the chunk lengths a
 // write checks as well: past what the essence needs, the tables are read for those alone, and a read
 // that fails there fails nothing but leaves the lengths it does not reach unknown.
-func readSoundChunks(src core.ReaderAtSized, moov node, tr movieTracks, d *doc, limit int64) (int64, bool, error) {
+func readSoundChunks(src core.ReaderAtSized, moov node, tr movieTracks, d *doc, limit int64) (first soundSamples, counted bool, err error) {
 	var ranges [][2]int64
-	var first int64
 	// The first sound track's samples lie in another file, and its tables were read through.
 	audioElsewhere, read := false, false
 	placed := true
@@ -857,22 +989,20 @@ func readSoundChunks(src core.ReaderAtSized, moov node, tr movieTracks, d *doc, 
 			}
 			continue
 		}
-		chunks, total, ok, err := trackChunks(src, stbl, d, table, limit, placed)
+		chunks, samples, ok, err := trackChunks(src, stbl, d, table, limit, placed)
 		if err != nil {
-			return 0, false, err
+			return soundSamples{}, false, err
 		}
-		if placed = placed && ok; placed && i == tr.audio {
-			first = total
+		if i == tr.audio {
+			first = samples
 		}
+		placed = placed && ok
 		ranges = append(ranges, chunks...)
 	}
 	if ranges = mergeRanges(ranges); placed && len(ranges) > 0 {
 		d.soundChunks, d.sampleExtent = ranges, true
 	}
-	if audioElsewhere && read || !audioElsewhere && d.sampleExtent {
-		return first, true, nil
-	}
-	return 0, false, nil
+	return first, audioElsewhere && read || !audioElsewhere && d.sampleExtent, nil
 }
 
 // sampleSized reports whether a sample table has the stsc and stsz that give its chunks bytes.
@@ -883,12 +1013,13 @@ func sampleSized(stbl node) bool {
 }
 
 // trackChunks reads a sound track's sample tables, setting each chunk's length on table, and
-// returns the total its samples size. While placing, it returns the bytes each chunk holds in the
-// mdat it starts in as well; ok is false where the tables do not place the track's audio in the file.
-// Past that point, a chunk that starts in no mdat, or from the start when placing is false, it reads
-// for the lengths alone: a read that fails then fails nothing, and the lengths it does not reach stay
-// unknown.
-func trackChunks(src core.ReaderAtSized, stbl node, d *doc, table *offsetTable, limit int64, placing bool) (ranges [][2]int64, total int64, ok bool, err error) {
+// returns what its samples the file holds add up to: those whose bytes end inside it, or all of a
+// track whose samples lie in another file, the chunk the file cuts counted sample by sample. While
+// placing, it returns the bytes each chunk holds in the mdat it starts in as well; ok is false where
+// the tables do not place the track's audio in the file. Past that point, a chunk that starts in no
+// mdat, or from the start when placing is false, it reads for the lengths and samples alone: a read
+// that fails then fails nothing, and the lengths it does not reach stay unknown.
+func trackChunks(src core.ReaderAtSized, stbl node, d *doc, table *offsetTable, limit int64, placing bool) (ranges [][2]int64, held soundSamples, ok bool, err error) {
 	defer func() {
 		if !placing {
 			ranges, ok, err = nil, false, nil
@@ -896,27 +1027,31 @@ func trackChunks(src core.ReaderAtSized, stbl node, d *doc, table *offsetTable, 
 	}()
 	runs, ok, err := openChunkRuns(src, stbl, limit)
 	if err != nil || !ok {
-		return nil, 0, false, err
+		return nil, soundSamples{}, false, err
 	}
 	stsz, found := stbl.find("stsz")
 	if !found {
-		return nil, 0, false, nil
+		return nil, soundSamples{}, false, nil
 	}
 	head, err := readPayloadPrefix(src, stsz, 12, limit)
 	if err != nil || len(head) < 12 {
-		return nil, 0, false, bits.Fatal(err)
+		return nil, soundSamples{}, false, bits.Fatal(err)
 	}
 	shared := int64(binary.BigEndian.Uint32(head[4:8]))
 	count := int64(binary.BigEndian.Uint32(head[8:12]))
 	if shared == 0 && !boundedCount(count, 12, 4, stsz.size-stsz.headerLen) {
-		return nil, 0, false, nil
+		return nil, soundSamples{}, false, nil
 	}
 	sizes := tableReader{src: src, off: stsz.payloadOff() + 12, left: count, width: 4, limit: limit}
+	times, timed, err := openSampleDurations(src, stbl, limit)
+	if err != nil {
+		return nil, soundSamples{}, false, err
+	}
 	// One size for every sample is a byte size, or the mark of a track that counts frames.
 	ratio := frameRatio{samples: 1, bytes: shared}
 	if shared != 0 {
 		if ratio, ok, err = frameCounted(src, stbl, ratio, limit); err != nil || !ok {
-			return nil, 0, false, err
+			return nil, soundSamples{}, false, err
 		}
 	}
 	size := src.Size()
@@ -924,23 +1059,47 @@ func trackChunks(src core.ReaderAtSized, stbl node, d *doc, table *offsetTable, 
 	for c, e := range table.entries {
 		n, ok, err := runs.samples(c + 1)
 		if err != nil || !ok {
-			return nil, 0, false, err
+			return nil, soundSamples{}, false, err
 		}
 		samples := min(int64(n), count-next)
+		// The bytes from the chunk's start to the file's end, which its samples must end within.
+		room := int64(math.MaxInt64)
+		if !table.external {
+			room = -1
+			if e <= uint64(size) {
+				room = size - int64(e)
+			}
+		}
 		// Both factors are 32 bits, so their product can pass an int64.
 		length := samples / ratio.samples * ratio.bytes
 		if ratio.bytes > 0 && samples/ratio.samples > math.MaxInt64/ratio.bytes {
 			length = math.MaxInt64
 		}
-		if shared == 0 {
-			if length, ok, err = sumSizes(&sizes, samples); err != nil || !ok {
-				return nil, 0, false, err
+		kept, keptBytes := samples, length
+		switch {
+		case shared == 0:
+			if length, kept, keptBytes, ok, err = sumSizes(&sizes, samples, room); err != nil || !ok {
+				return nil, soundSamples{}, false, err
 			}
+		case room < length:
+			kept = 0
+			if room >= 0 {
+				kept = min(samples, room/ratio.bytes*ratio.samples)
+			}
+			keptBytes = kept / ratio.samples * ratio.bytes
 		}
+		if timed {
+			ticks, ok, err := times.take(kept)
+			if ok && err == nil {
+				_, ok, err = times.take(samples - kept)
+			}
+			if err != nil {
+				return nil, soundSamples{}, false, err
+			}
+			held.ticks, timed = satAdd(held.ticks, ticks), ok
+		}
+		held.add(soundSamples{held: keptBytes})
 		next += samples
-		if total += length; total < 0 {
-			total = math.MaxInt64
-		}
 		table.lengths[c] = length
 		if placing && e < uint64(size) && length > 0 {
 			// A chunk lies in an mdat and ends with it, whatever its sizes say: past it are
@@ -955,7 +1114,8 @@ func trackChunks(src core.ReaderAtSized, stbl node, d *doc, table *offsetTable, 
 			ranges = append(ranges, [2]int64{start, start + min(length, d.mdats[i][0]+d.mdats[i][1]-start)})
 		}
 	}
-	return ranges, total, true, nil
+	held.timed = timed
+	return ranges, held, true, nil
 }
 
 // tableBlock is how much of a sample table a tableReader reads at once.
@@ -992,19 +1152,68 @@ func (t *tableReader) fill() (more, ok bool, err error) {
 	return true, true, nil
 }
 
-// sumSizes adds up the next n entries of an stsz, of the count the caller holds it to.
-func sumSizes(t *tableReader, n int64) (total int64, ok bool, err error) {
+// sumSizes adds up the next n entries of an stsz, of the count the caller holds it to, and how many
+// of them, from the first, and how many of their bytes fit in room.
+func sumSizes(t *tableReader, n, room int64) (total, fit, fitBytes int64, ok bool, err error) {
 	for n > 0 {
 		if more, ok, err := t.fill(); err != nil || !ok || !more {
-			return 0, false, err
+			return 0, 0, 0, false, err
 		}
 		k := min(n, int64(len(t.buf))/4)
 		for i := range k {
-			total += int64(binary.BigEndian.Uint32(t.buf[i*4:]))
+			if total += int64(binary.BigEndian.Uint32(t.buf[i*4:])); total <= room {
+				fit, fitBytes = fit+1, total
+			}
 		}
 		t.buf, n = t.buf[k*4:], n-k
 	}
-	return total, true, nil
+	return total, fit, fitBytes, true, nil
+}
+
+// sampleDurations walks an stts: the durations of a track's samples, asked in sample order.
+type sampleDurations struct {
+	table tableReader
+	left  uint64 // samples the entry read last has not yet given
+	delta uint64
+}
+
+// openSampleDurations reads an stts's header. ok is false when the table is missing or does not hold
+// the entries it declares.
+func openSampleDurations(src core.ReaderAtSized, stbl node, limit int64) (*sampleDurations, bool, error) {
+	stts, found := stbl.find("stts")
+	if !found {
+		return nil, false, nil
+	}
+	head, err := readPayloadPrefix(src, stts, 8, limit)
+	if err != nil || len(head) < 8 {
+		return nil, false, bits.Fatal(err)
+	}
+	count := int64(binary.BigEndian.Uint32(head[4:8]))
+	if !boundedCount(count, 8, 8, stts.size-stts.headerLen) {
+		return nil, false, nil
+	}
+	return &sampleDurations{table: tableReader{src: src, off: stts.payloadOff() + 8, left: count, width: 8, limit: limit}}, true, nil
+}
+
+// take returns the summed durations of the next n samples; samples past the table's count have
+// none. ok is false when the source ends inside the table.
+func (s *sampleDurations) take(n int64) (ticks uint64, ok bool, err error) {
+	for n > 0 {
+		if s.left == 0 {
+			more, ok, err := s.table.fill()
+			if err != nil || !ok || !more {
+				return ticks, ok, err
+			}
+			b := s.table.buf
+			s.left, s.delta = uint64(binary.BigEndian.Uint32(b[0:4])), uint64(binary.BigEndian.Uint32(b[4:8]))
+			s.table.buf = b[8:]
+			continue
+		}
+		k := min(uint64(n), s.left)
+		ticks = satAdd(ticks, satMul(k, s.delta))
+		s.left, n = s.left-k, n-int64(k)
+	}
+	return ticks, true, nil
 }
 
 // chunkRuns walks an stsc: how many samples each chunk holds, asked in chunk order.
@@ -1183,7 +1392,7 @@ func parseStsd(src core.ReaderAtSized, stsd node, d *doc, timescale uint32, limi
 	}
 	var cfg entryConfig
 	switch fourcc {
-	case "alac", "fLaC", "mp4a", "ipcm", "fpcm", "mlpa":
+	case "alac", "fLaC", "mp4a", "ipcm", "fpcm", "mlpa", "Opus":
 		cfg = scanEntryConfig(b, extOff, end, fourcc)
 		applyEntryConfig(d, cfg)
 	}
@@ -1256,6 +1465,7 @@ type entryConfig struct {
 	streamInfo                     *core.AudioTrack
 	codec                          string
 	asc                            *mpeg4audio.Config
+	preSkip                        int // an Opus dOps's, at 48 kHz
 }
 
 func (c entryConfig) empty() bool { return c == entryConfig{} }
@@ -1288,6 +1498,8 @@ func scanEntryConfig(b []byte, off, end int, fourcc string) entryConfig {
 			return pcmCConfig(b, off, size, fourcc)
 		case name == "dmlp" && fourcc == "mlpa" && size >= 9:
 			return entryConfig{sampleRate: mlpSampleRate(b[off+8] >> 4)}
+		case name == "dOps" && fourcc == "Opus" && size >= 12:
+			return entryConfig{preSkip: int(binary.BigEndian.Uint16(b[off+10 : off+12]))}
 		case name == "wave":
 			if cfg := scanEntryConfig(b, off+8, off+size, fourcc); !cfg.empty() {
 				return cfg
@@ -1382,6 +1594,7 @@ func applyEntryConfig(d *doc, cfg entryConfig) {
 	if cfg.bitDepth > 0 {
 		d.track.BitsPerSample = cfg.bitDepth
 	}
+	d.preSkip = cfg.preSkip
 }
 
 // applyAACConfig reconciles an AudioSpecificConfig with the geometry the sample entry

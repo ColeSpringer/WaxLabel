@@ -1,6 +1,7 @@
 package testfile
 
 import (
+	"bytes"
 	"encoding/binary"
 	"hash/crc32"
 	"slices"
@@ -28,10 +29,11 @@ func MPCPacket(key string, payload []byte) []byte {
 	}
 }
 
-// MPCStream is an SV8 file: a stream header with the given geometry and a valid CRC, then packets.
+// MPCStream is an SV8 file: a stream header with the given geometry, 21 bands, audio packets of 2^14
+// frames and a valid CRC, then packets.
 func MPCStream(samples uint64, rateIndex, channels int, packets ...[]byte) []byte {
 	sh := slices.Concat([]byte{0, 0, 0, 0, 8}, MPCVarlen(samples), MPCVarlen(0),
-		[]byte{byte(rateIndex<<5) | 20, byte((channels - 1) << 4), 0})
+		[]byte{byte(rateIndex<<5) | 20, byte((channels-1)<<4) | 7, 0})
 	binary.BigEndian.PutUint32(sh, crc32.ChecksumIEEE(sh[4:]))
 	return slices.Concat([]byte("MPCK"), MPCPacket("SH", sh), slices.Concat(packets...))
 }
@@ -60,12 +62,21 @@ func MPCTitled(sample uint64, title string) []byte {
 	return MPCChapter(sample, MPCChapterTag([2]string{"Title", title}))
 }
 
-func MPCAudio(n int) []byte { return MPCPacket("AP", make([]byte, n)) }
+// MPCAudio is an audio packet of n bytes of silent frames, 8n - 3 of them in a stream of 21 bands
+// ([MPCStream]): a key frame coding no bands in four zero bits, then frames of one set bit, each
+// coding no change.
+func MPCAudio(n int) []byte {
+	payload := bytes.Repeat([]byte{0xFF}, n)
+	if n > 0 {
+		payload[0] = 0x0F
+	}
+	return MPCPacket("AP", payload)
+}
 
 func MPCEnd() []byte { return MPCPacket("SE", nil) }
 
 // MPCChaptered is a 120 s stereo SV8 stream with three titled chapters stored out of time order.
 func MPCChaptered() []byte {
-	return MPCStream(44100*120, 0, 2, MPCAudio(64),
+	return MPCStream(44100*120, 0, 2, MPCAudio(600),
 		MPCTitled(0, "Intro"), MPCTitled(44100*90, "Finale"), MPCTitled(44100*30, "Middle"), MPCEnd())
 }

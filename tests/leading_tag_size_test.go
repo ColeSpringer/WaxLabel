@@ -3277,7 +3277,7 @@ func TestStaleMarkerInAStrayTagIsNoStreamStart(t *testing.T) {
 // frame of it, the stream right behind it; where no tag can hold them, a tag of an undefined version
 // here, it is refused and a legacy strip is written. Either output reads back.
 func TestStaleMarkerAheadOfTheStreamIsHeldInTheTag(t *testing.T) {
-	stream := []byte("MPCKSH\x0f0000\b1000000") // an SH packet of 15 bytes and nothing behind it
+	stream := []byte("MPCKSH\x0f0000\b100\x10000") // an SH packet of 15 bytes and nothing behind it
 	ahead := []byte("0MPCK")
 	for _, c := range []struct {
 		name string

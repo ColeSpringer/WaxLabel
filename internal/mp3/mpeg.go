@@ -16,25 +16,26 @@ import (
 // from the first audio frame header and any VBR header inside it.
 type mpegInfo struct {
 	header [4]byte
-	// The flags sit behind the header to keep the struct seven 16-byte words on a 64-bit machine:
-	// with an eighth, every header decoded costs half as much again to hand on.
-	vbrHeader       bool // the frame holds a Xing/Info/VBRI header, so no audio
-	infoHeader      bool // that header is an Info one, which an encoder writes for a stream of one bitrate
-	nextFree        bool // the frame behind this one states no bitrate, where [readHead] saw it
-	pads            bool // a frame among the stream's first, as far as [readHead] looks, sets the padding bit
-	version         int  // 1, 2, or 25 (MPEG 2.5)
-	layer           int  // 1, 2, or 3
-	sampleRate      int
-	channels        int
-	frameBitrate    int // the frame's bitrate (bps); 0 for "free"
-	freeLen         int // the unpadded length its stream's free-format frames share; 0 where none is found
-	samplesPerFrame int
-	nextBitrate     int    // the bitrate of the frame behind this one, where [readHead] saw it, else 0
-	vbrFrames       uint32 // frame count from a Xing/Info/VBRI header, else 0
-	vbrBytes        uint32 // stream bytes from a Xing/Info/VBRI header, this frame included, else 0
+	// The flags and the delays sit behind the header to keep the struct within seven 16-byte words
+	// on a 64-bit machine: with an eighth, every header decoded costs half as much again to hand on.
+	vbrHeader  bool // the frame holds a Xing/Info/VBRI header, so no audio
+	infoHeader bool // that header is an Info one, which an encoder writes for a stream of one bitrate
+	nextFree   bool // the frame behind this one states no bitrate, where [readHead] saw it
+	pads       bool // a frame among the stream's first, as far as [readHead] looks, sets the padding bit
+	extension  bool // the VBR header carries the extension LAME and libav write ([readEncoderDelays])
 	// encDelay and encPadding are the samples the encoder added before and after the audio, as
-	// the extension LAME and libav write behind a Xing/Info header states them, else 0.
-	encDelay, encPadding int
+	// that extension states them, else 0.
+	encDelay, encPadding uint16
+	version              int // 1, 2, or 25 (MPEG 2.5)
+	layer                int // 1, 2, or 3
+	sampleRate           int
+	channels             int
+	frameBitrate         int // the frame's bitrate (bps); 0 for "free"
+	freeLen              int // the unpadded length its stream's free-format frames share; 0 where none is found
+	samplesPerFrame      int
+	nextBitrate          int    // the bitrate of the frame behind this one, where [readHead] saw it, else 0
+	vbrFrames            uint32 // frame count from a Xing/Info/VBRI header, else 0
+	vbrBytes             uint32 // stream bytes from a Xing/Info/VBRI header, this frame included, else 0
 	codec                string
 }
 
@@ -697,6 +698,13 @@ func decode(f *mpegInfo, b []byte) (mpegInfo, bool) {
 	return info, true
 }
 
+// FrameSamples returns the samples the MPEG audio frame that head opens with decodes to, by its
+// version and layer; ok is false where head opens with no valid header ([decodeHeader]).
+func FrameSamples(head []byte) (int, bool) {
+	h, ok := decodeHeader(head)
+	return h.samplesPerFrame, ok
+}
+
 // samplesPerFrame returns the PCM samples a single frame decodes to.
 func samplesPerFrame(version, layer int) int {
 	switch layer {
@@ -794,7 +802,7 @@ func readVBR(frame []byte, info *mpegInfo) {
 const encoderDelaysOff = 21
 
 // readEncoderDelays reads the encoder delay and padding, 12 bits each, from that extension. Only
-// LAME and libav names are believed, the ones ffmpeg trims by.
+// LAME and libav names are believed, the ones ffmpeg and mpg123 trim by.
 func readEncoderDelays(ext []byte, info *mpegInfo) {
 	if len(ext) < encoderDelaysOff+3 {
 		return
@@ -802,9 +810,13 @@ func readEncoderDelays(ext []byte, info *mpegInfo) {
 	switch string(ext[:4]) {
 	case "LAME", "Lavf", "Lavc":
 		v := int(ext[encoderDelaysOff])<<16 | int(ext[encoderDelaysOff+1])<<8 | int(ext[encoderDelaysOff+2])
-		info.encDelay, info.encPadding = v>>12, v&0xFFF
+		info.encDelay, info.encPadding, info.extension = uint16(v>>12), uint16(v&0xFFF), true
 	}
 }
+
+// decoderDelay is the samples an MP3 decoder's synthesis puts ahead of the audio. ffmpeg and mpg123
+// skip them with the encoder's delay at the head, and at the tail only the padding past them.
+const decoderDelay = 529
 
 // anyPadded reports whether a frame of f's stream among those that follow one another from the start
 // of window, where f's frame opens, sets the padding bit. ends is as [freeHeads.sized] takes it.
@@ -835,19 +847,27 @@ const walkBuffer = 64 << 10
 const probeShare = 4
 
 // stream is one MPEG stream measured alone: the audio frames it holds, its VBR header's frame not
-// one of them, their bytes, and the samples of delay and padding that header states. rate is the
-// bitrate its frames share ([mpegInfo.bitrate]): the one a walk found in every frame, or that of the
-// frame behind an Info header, which fronts a stream of one bitrate; 0 where they share none or
-// nothing says.
+// one of them, their bytes, and what that header states: the frames it counts, 0 for none, and
+// whether it carries the encoder's extension, with the samples of delay and padding that states.
+// rate is the bitrate its frames share ([mpegInfo.bitrate]): the one a walk found in every frame, or
+// that of the frame behind an Info header, which fronts a stream of one bitrate; 0 where they share
+// none or nothing says.
 type stream struct {
 	frames         uint64
 	bytes          int64
+	counted        uint64
+	extension      bool
 	delay, padding int
 	rate           int
 }
 
+// opening is the stream f's VBR header opens, before any of its frames.
+func (f mpegInfo) opening() stream {
+	return stream{counted: uint64(f.vbrFrames), extension: f.extension, delay: int(f.encDelay), padding: int(f.encPadding)}
+}
+
 // streams is the streams of a file added up: their frames, the bytes those hold, and trim, the
-// samples of delay and padding to take off them. rate is the bitrate the streams that hold frames
+// samples to take off them ([streams.add]). rate is the bitrate the streams that hold frames
 // share, else 0. tags counts the ID3 tags between the streams.
 type streams struct {
 	frames uint64
@@ -857,12 +877,22 @@ type streams struct {
 	tags   int
 }
 
-// add counts s, whose frames decode to samplesPerFrame samples each. Its delay and padding come off
-// only where they leave some of its samples: figures that would leave nothing are not believed.
+// add counts s, whose frames decode to samplesPerFrame samples each. Where its header carries the
+// encoder's extension, what ffmpeg and mpg123 skip comes off: the delay and decoderDelay at the head,
+// and the padding past decoderDelay at the tail, of which a stream holding fewer frames than its
+// header counts keeps what its frames still hold. The trim comes off only where it leaves some of
+// its samples: figures that would leave nothing are not believed.
 func (t *streams) add(s stream, samplesPerFrame int) {
 	u := streams{frames: s.frames, bytes: s.bytes, rate: s.rate}
-	if trim := uint64(s.delay + s.padding); trim < s.frames*uint64(samplesPerFrame) {
-		u.trim = trim
+	if s.extension {
+		tail := s.padding - decoderDelay
+		if s.frames < s.counted {
+			tail -= int(s.counted-s.frames) * samplesPerFrame
+		}
+		trim := uint64(s.delay + decoderDelay + max(tail, 0))
+		if trim < s.frames*uint64(samplesPerFrame) {
+			u.trim = trim
+		}
 	}
 	*t = t.plus(u)
 }
@@ -880,10 +910,10 @@ func (t streams) plus(u streams) streams {
 	return streams{t.frames + u.frames, t.bytes + u.bytes, t.trim + u.trim, rate, t.tags + u.tags}
 }
 
-// stated is the stream f's VBR header states, the frames it counts and its delay and padding, whose
-// frames hold bytes.
+// stated is the stream f's VBR header states, the frames it counts, whose frames hold bytes.
 func (f mpegInfo) stated(bytes int64) stream {
-	s := stream{frames: uint64(f.vbrFrames), bytes: bytes, delay: f.encDelay, padding: f.encPadding}
+	s := f.opening()
+	s.frames, s.bytes = s.counted, bytes
 	if f.infoHeader {
 		s.rate = f.nextBitrate
 	}
@@ -891,8 +921,8 @@ func (f mpegInfo) stated(bytes int64) stream {
 }
 
 // walkMPEGFrames counts the whole frames of f's stream in ranges, the first of which opens with a frame
-// of it, stream by stream: a frame that holds a VBR header is no audio, and opens a stream with the
-// delay and padding it states. A frame that states no bitrate is of the length the frame before it
+// of it, stream by stream: a frame that holds a VBR header is no audio, and opens a stream with what
+// it states ([mpegInfo.opening]). A frame that states no bitrate is of the length the frame before it
 // hands on, or the one found for it ([freeHeads.sized]). Past bytes that are no frame of the stream it
 // goes on at the next frame a second one confirms ([freeHeads.borne]) or that ends its range, as
 // [chainEnd] does, so a stream counts the same however it was joined. An ID3 tag that opens outside a
@@ -1058,7 +1088,7 @@ func walkMPEGFrames(ctx context.Context, src core.ReaderAtSized, f mpegInfo, ran
 				pos = end // the frame the range cuts
 			case h.vbrHeader:
 				sum.add(cur, f.samplesPerFrame)
-				cur = stream{delay: h.encDelay, padding: h.encPadding}
+				cur = h.opening()
 				sum.tags, passed = sum.tags+passed, 0
 				pos, confirmed, f.freeLen = pos+n, true, h.freeLen
 			default:

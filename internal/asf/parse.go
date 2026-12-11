@@ -21,7 +21,9 @@ const maxHeaderBytes = 64 << 20
 const hundredNS = 100 * time.Nanosecond
 
 // parse reads WMA/ASF metadata from the Header Object into a Media.
-// Read-only: document records what was found, no rewrite base.
+// Read-only: document records what was found, no rewrite base. A file cut short, its Data Object
+// running past the end, is as long as its whole packets span ([packetSpan]); a whole one plays its
+// File Properties duration, which its packets' span need not match.
 func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -56,7 +58,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 
 	d := &doc{size: size, headerEnd: headerLen}
-	if d.dataStart, d.dataEnd, err = locateData(src, headerLen, size, limit); err != nil {
+	var cut bool
+	if d.dataStart, d.dataEnd, cut, err = locateData(src, headerLen, size, limit); err != nil {
 		return nil, err
 	}
 	r := &reading{seen: map[[2]string]bool{}, maxElements: opts.Limits.MaxElements,
@@ -83,6 +86,16 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		d.objects = append(d.objects, objectSummary{id: o.id, size: len(o.body) + objectHeaderLen})
 	}
 
+	if cut {
+		span, ok, err := packetSpan(src, d.dataStart, d.dataEnd, d.packetSize(), limit)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			d.duration = span
+		}
+	}
+
 	ts := core.BuildTagSet(r.contribs)
 	// WM/TrackNumber may be "3/12" or "3 of 12"; shared split for consistent pairs.
 	tag.NormalizeNumberPairs(&ts)
@@ -99,6 +112,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		Properties: core.Properties{Container: "ASF", Tracks: d.tracks()},
 	}
 	warnings := r.warnings
+	if cut {
+		warnings = core.WarnTruncated(warnings, "the Data Object")
+	}
 	for _, k := range []tag.Key{tag.Encoder, tag.EncodedBy} {
 		if vals, ok := ts.Get(k); ok {
 			for _, v := range vals {
@@ -185,34 +201,99 @@ func (c cutCounts) warnings(ws []core.Warning) []core.Warning {
 	return ws
 }
 
+// dataHeaderLen is the Data Object's object header and the File ID (16), packet count (8) and
+// reserved bytes (2) its body opens with.
+const dataHeaderLen = objectHeaderLen + 16 + 8 + 2
+
 // locateData finds the Data Object after the Header and returns its packet extent.
-// Bound at declared end so trailing Simple Index is not folded into the digest.
+// Bound at declared end so trailing Simple Index is not folded into the digest. One that runs past
+// the end of the file is cut: its extent is the bytes the file holds.
 // Unknown header length or missing Data Object yields a zero extent; a read that fails fatally
 // ([bits.Fatal]) is the error.
-func locateData(src core.ReaderAtSized, headerEnd, size, limit int64) (start, end int64, err error) {
-	if headerEnd <= 0 || headerEnd+objectHeaderLen > size {
-		return 0, 0, nil
+func locateData(src core.ReaderAtSized, headerEnd, size, limit int64) (start, end int64, cut bool, err error) {
+	if headerEnd <= 0 || headerEnd+dataHeaderLen > size {
+		return 0, 0, false, nil
 	}
 	head, err := bits.ReadSlice(src, headerEnd, objectHeaderLen, limit)
 	if err != nil {
-		return 0, 0, bits.Fatal(err)
+		return 0, 0, false, bits.Fatal(err)
 	}
 	var id guid
 	copy(id[:], head[0:16])
 	if id != guidData {
-		return 0, 0, nil
+		return 0, 0, false, nil
 	}
 	objLen := int64(binary.LittleEndian.Uint64(head[16:24]))
-	// Body opens with File ID (16) + packet count (8) + reserved (2).
-	const dataHeaderLen = objectHeaderLen + 16 + 8 + 2
-	// Check with subtraction: headerEnd+objLen can overflow int64.
-	if objLen < dataHeaderLen || objLen > size-headerEnd {
-		return 0, 0, nil
+	if objLen < dataHeaderLen {
+		return 0, 0, false, nil
 	}
-	return headerEnd + dataHeaderLen, headerEnd + objLen, nil
+	// Checked by subtraction: headerEnd+objLen can overflow int64.
+	if objLen > size-headerEnd {
+		return headerEnd + dataHeaderLen, size, true, nil
+	}
+	return headerEnd + dataHeaderLen, headerEnd + objLen, false, nil
 }
 
-// readFileProperties: play duration, preroll, declared file size.
+// packetHeaderLen bounds a data packet's error correction data and payload parsing information,
+// through its send time and duration.
+const packetHeaderLen = 1 + 15 + 2 + 3*4 + 4 + 2
+
+// packetSpan is how long the whole packets of size bytes each in [start, end) play: from the first
+// one's send time to the last one's send time plus its duration. ok is false where the packet size
+// varies (size 0) or a packet's times cannot be read, and the span then unknown; no whole packet
+// plays 0. Reads are as [bits.ReadWithin] makes them.
+func packetSpan(src core.ReaderAtSized, start, end, size, limit int64) (time.Duration, bool, error) {
+	if size <= 0 {
+		return 0, false, nil
+	}
+	n := (end - start) / size
+	if n == 0 {
+		return 0, true, nil
+	}
+	times := func(at int64) (send, dur int64, ok bool, err error) {
+		b, err := bits.ReadWithin(src, at, min(size, packetHeaderLen), limit)
+		if err != nil || b == nil {
+			return 0, 0, false, err
+		}
+		send, dur, ok = packetTimes(b)
+		return send, dur, ok, nil
+	}
+	firstSend, _, ok, err := times(start)
+	if err != nil || !ok {
+		return 0, false, err
+	}
+	lastSend, lastDur, ok, err := times(start + (n-1)*size)
+	if err != nil || !ok || lastSend+lastDur < firstSend {
+		return 0, false, err
+	}
+	return time.Duration(lastSend+lastDur-firstSend) * time.Millisecond, true, nil
+}
+
+// packetTimes reads the send time and duration, in milliseconds, of the data packet b opens with:
+// past its error correction data, where its first byte's top bit says it has some, then the length
+// type and property flags, the packet length, sequence and padding length, each as wide as those
+// flags say.
+func packetTimes(b []byte) (send, dur int64, ok bool) {
+	pos := 0
+	if len(b) > 0 && b[0]&0x80 != 0 {
+		pos = 1 + int(b[0]&0x0F)
+	}
+	if pos+2 > len(b) {
+		return 0, 0, false
+	}
+	flags := b[pos]
+	pos += 2 // the length type flags, then the property flags
+	// The packet length, sequence and padding length.
+	for _, shift := range []uint{5, 1, 3} {
+		pos += [4]int{0, 1, 2, 4}[flags>>shift&3]
+	}
+	if pos+6 > len(b) {
+		return 0, 0, false
+	}
+	return int64(binary.LittleEndian.Uint32(b[pos:])), int64(binary.LittleEndian.Uint16(b[pos+4:])), true
+}
+
+// readFileProperties: play duration, preroll, declared file size, data packet sizes.
 // Play duration includes preroll; player length is the difference.
 func (d *doc) readFileProperties(b []byte) {
 	if len(b) < 80 {
@@ -228,7 +309,16 @@ func (d *doc) readFileProperties(b []byte) {
 	if playOK && prerollOK && play > preroll {
 		d.duration = play - preroll
 	}
+	d.minPacket, d.maxPacket = binary.LittleEndian.Uint32(b[68:72]), binary.LittleEndian.Uint32(b[72:76])
 	d.maxBitrate = binary.LittleEndian.Uint32(b[76:80])
+}
+
+// packetSize is the size of every data packet, 0 where File Properties lets it vary.
+func (d *doc) packetSize() int64 {
+	if d.minPacket != d.maxPacket {
+		return 0
+	}
+	return int64(d.minPacket)
 }
 
 // scaledDuration converts ticks; ok=false when the product does not fit int64 ns.

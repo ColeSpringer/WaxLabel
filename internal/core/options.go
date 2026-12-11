@@ -118,7 +118,12 @@ type WriteOptions struct {
 	// PaddingExplicit: user requested padding; forces write even if tags unchanged.
 	PaddingExplicit bool
 	Legacy          LegacyPolicy
-	PreserveModTime bool
+	// LeadingStripOnly narrows a LegacyStrip of a container that owns no ID3v2 tag at its start
+	// (WAV, AIFF, Matroska, MP4, ASF) to the stray tag ahead of it: the container is written as
+	// under LegacyPreserve ([WriteOptions.ContainerLegacy]). The lint fix sets it; other formats
+	// ignore it.
+	LeadingStripOnly bool
+	PreserveModTime  bool
 	// NoReplace: SaveAsFile refuses a file already at its path.
 	NoReplace bool
 	// LockWait runs once when an in-place save has waited a while on another process's lock.
@@ -157,6 +162,15 @@ type WriteOptions struct {
 	// picture comments and PICTURE blocks that did not decode, and the APE-tagged formats their
 	// cover items that did not.
 	PicturesCleared bool
+}
+
+// ContainerLegacy is the policy a container behind a stray leading ID3v2 tag is written under:
+// LegacyPreserve where LeadingStripOnly leaves its own legacy stores to it, else Legacy.
+func (o WriteOptions) ContainerLegacy() LegacyPolicy {
+	if o.LeadingStripOnly {
+		return LegacyPreserve
+	}
+	return o.Legacy
 }
 
 // DefaultWriteOptions returns the preservation-first defaults.

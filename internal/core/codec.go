@@ -21,8 +21,6 @@ type Codec interface {
 	Extensions() []string
 	// Sniff reports whether header, up to [SniffWindow] leading bytes, looks like this format.
 	Sniff(header []byte) bool
-	// SkipsLeadingID3: parser accepts leading ID3v2 ([DetectLeading]).
-	SkipsLeadingID3() bool
 	// Parse reads metadata from src into a Media.
 	Parse(ctx context.Context, src ReaderAtSized, opts ParseOptions) (*Media, error)
 	// Plan computes rewrite from parsed Media only; Execute reads source bytes.
@@ -191,7 +189,7 @@ const (
 	MaxStatedUnit = 1 << 20
 )
 
-// Resyncer is implemented by a codec that skips leading ID3v2 and can find its stream behind a gap:
+// Resyncer is implemented by a codec that can find its stream behind leading ID3v2 tags and a gap:
 // Resync returns the offset in window of the first stream unit its own structure confirms inside
 // window (chained frames, or a marker and the first check its parser makes).
 type Resyncer interface {
@@ -394,14 +392,13 @@ type LeadingChain struct {
 func (l LeadingChain) Capped() error { return l.capped }
 
 // DetectLeading picks the codec for src from its first [SniffWindow] bytes. Behind leading tags,
-// chained as [ResolveLeading] resolves them, the inner format wins when its codec skips leading ID3:
-// the stream the resolution of a tag's size found, else the one found where the tags end or behind
-// them ([LeadingChain.behind]). Another inner format is unsupported, and no inner stream keeps the
-// outer codec. When no codec knows the first bytes, a [StartResyncer] may still confirm its stream
-// within [ResyncWindow] of the start. A window over the limit is refused, and a window read that
-// fails inside src is an error, classified as [bits.FillWithin] classifies it; ok is false with no
-// error when no format matches. The chain it resolved is returned for the parse of src to take
-// ([ParseOptions.Leading]), nil where it resolved none.
+// chained as [ResolveLeading] resolves them, the inner format wins: the stream the resolution of a
+// tag's size found, else the one found where the tags end or behind them ([LeadingChain.behind]).
+// No inner stream keeps the outer codec. When no codec knows the first bytes, a [StartResyncer] may
+// still confirm its stream within [ResyncWindow] of the start. A window over the limit is refused,
+// and a window read that fails inside src is an error, classified as [bits.FillWithin] classifies
+// it; ok is false with no error when no format matches. The chain it resolved is returned for the
+// parse of src to take ([ParseOptions.Leading]), nil where it resolved none.
 func DetectLeading(src ReaderAtSized, tags LeadingTags) (Codec, *LeadingChain, bool, error) {
 	header, err := readWindow(src, 0, SniffWindow)
 	if err != nil {
@@ -422,28 +419,26 @@ func DetectLeading(src ReaderAtSized, tags LeadingTags) (Codec, *LeadingChain, b
 	if err != nil {
 		return nil, nil, false, err
 	}
-	c, ok, err := l.detect(src, outer)
-	return c, &l, ok, err
+	c, err := l.detect(src, outer)
+	return c, &l, err == nil, err
 }
 
 // detect picks the codec behind l, of src, whose first bytes outer sniffs, as [DetectLeading] does.
-func (l LeadingChain) detect(src ReaderAtSized, outer Codec) (Codec, bool, error) {
+func (l LeadingChain) detect(src ReaderAtSized, outer Codec) (Codec, error) {
 	if l.End == 0 || l.End >= src.Size() {
-		return outer, true, nil
+		return outer, nil
 	}
 	if l.codec != nil {
-		return l.codec, true, nil
+		return l.codec, nil
 	}
 	c, _, ok, err := l.behind(src, registry)
 	switch {
 	case err != nil:
-		return nil, false, err
-	case !ok, c.Format() == outer.Format():
-		return outer, true, nil
-	case c.SkipsLeadingID3():
-		return c, true, nil
+		return nil, err
+	case !ok:
+		return outer, nil
 	}
-	return nil, false, nil
+	return c, nil
 }
 
 // StreamStart returns where c's stream starts in src behind the chain l, found as [DetectLeading]
@@ -491,13 +486,13 @@ func (l LeadingChain) TrueSizeStream(src ReaderAtSized) (int64, bool, error) {
 
 // behind returns which of cs detection finds behind the chain l of src, and where, with no search
 // through a tag's size: where the chain ends when, no tag opening there, one of cs sniffs there,
-// the first in order; else at the nearest sync one of them that skips leading ID3 confirms within
-// [ResyncWindow] of where the search starts, or at the earliest of a run of units ahead of that
-// sync that lead into it damaged, or whole across damage ([streamSearch.damagedAhead]). A tag
-// opening where the chain ends, past its bound, is no stream start, though a codec may sniff it as
-// one: the search starts past the tags chained there that end where a tag or a stream opens
-// ([LeadingChain.pastBound]). ok is false where none is found. A window over the limit is refused,
-// and one that fails to read is an error as for [DetectLeading].
+// the first in order; else at the nearest sync one of them confirms within [ResyncWindow] of where
+// the search starts, or at the earliest of a run of units ahead of that sync that lead into it
+// damaged, or whole across damage ([streamSearch.damagedAhead]). A tag opening where the chain
+// ends, past its bound, is no stream start, though a codec may sniff it as one: the search starts
+// past the tags chained there that end where a tag or a stream opens ([LeadingChain.pastBound]). ok
+// is false where none is found. A window over the limit is refused, and one that fails to read is
+// an error as for [DetectLeading].
 func (l LeadingChain) behind(src ReaderAtSized, cs []Codec) (Codec, int64, bool, error) {
 	from := l.End
 	if _, _, tag := l.tags.Size(l.window); !tag {
@@ -570,12 +565,12 @@ func (l LeadingChain) pastBound(src ReaderAtSized, cs []Codec) (int64, error) {
 // rest of src, past the frames each followed by the header of a frame of a known ID
 // ([ContentReading.Last]), and past the frame behind them where its body holds units of a stream that
 // end where it ends, short of the end of src, nothing of theirs behind them: its own content. The
-// nearest sync a [Resyncer] of a codec that skips leading ID3 confirms there bounds the tag, whatever
-// stream it opens: the tag ends where its frames and padding do, by the likelier reading of their
-// sizes that does not run past that sync, and what lies between is bytes ahead of the stream. Where
-// that reading leads the next on the format's default alone and both end short of the sync, the tag is
-// [LeadingSpan.Unsure]. Where every reading runs on past the sync, the tag ends where the first frame
-// that nothing bears out begins, behind frames that every reading steps alike ([LeadingSpan.RunsOn]);
+// nearest sync a [Resyncer] confirms there bounds the tag, whatever stream it opens: the tag ends
+// where its frames and padding do, by the likelier reading of their sizes that does not run past
+// that sync, and what lies between is bytes ahead of the stream. Where that reading leads the next
+// on the format's default alone and both end short of the sync, the tag is [LeadingSpan.Unsure].
+// Where every reading runs on past the sync, the tag ends where the first frame that nothing bears
+// out begins, behind frames that every reading steps alike ([LeadingSpan.RunsOn]);
 // where no frame lies ahead of that one, the readings part ahead of it, or none can be read, it is its
 // header alone. With no sync found, a tag past the end of src is its header alone, and any other is as
 // long as it declares, read where its sizes read two ways by the likelier where its frame's bytes
@@ -844,7 +839,7 @@ func pickEnd(search *streamSearch, readings []ContentReading, head, stop int64) 
 }
 
 // streamAtEnd returns where, at end or past it behind zeros only, within [ResyncWindow], the nearest
-// stream a codec that skips leading ID3 confirms starts, and that codec, nil with none.
+// stream a [Resyncer] confirms starts, and that codec, nil with none.
 func streamAtEnd(src ReaderAtSized, end, limit int64) (int64, Codec, error) {
 	if err := bits.CheckAlloc(min(ResyncWindow, max(src.Size()-end, 0)), limit); err != nil {
 		return 0, nil, err
@@ -877,9 +872,9 @@ func sniffWindow(src ReaderAtSized, off, limit int64) ([]byte, error) {
 	return readWindow(src, off, SniffWindow)
 }
 
-// resync returns the codec among cs, of those skipping leading ID3 that implement [Resyncer], whose
-// first confirmed sync within ResyncWindow of at comes first, and that sync's offset in src, or the
-// failure of the window's read.
+// resync returns the codec among cs, of those that implement [Resyncer], whose first confirmed sync
+// within ResyncWindow of at comes first, and that sync's offset in src, or the failure of the
+// window's read.
 func resync(src ReaderAtSized, at int64, cs []Codec) (Codec, int64, bool, error) {
 	window, err := readWindow(src, at, ResyncWindow)
 	if err != nil {
@@ -889,12 +884,12 @@ func resync(src ReaderAtSized, at int64, cs []Codec) (Codec, int64, bool, error)
 	return best, at + int64(off), ok, nil
 }
 
-// nearestSync returns the codec among cs, of those skipping leading ID3 that implement [Resyncer],
-// whose first confirmed sync in window comes first, and that sync's offset.
+// nearestSync returns the codec among cs, of those that implement [Resyncer], whose first confirmed
+// sync in window comes first, and that sync's offset.
 func nearestSync(window []byte, cs []Codec) (best Codec, bestOff int, ok bool) {
 	for _, c := range cs {
 		r, ok := c.(Resyncer)
-		if !ok || !c.SkipsLeadingID3() {
+		if !ok {
 			continue
 		}
 		if off, ok := r.Resync(window); ok && (best == nil || off < bestOff) {
@@ -2125,11 +2120,11 @@ func (s *streamSearch) hold(pos, need int64) (bool, error) {
 	return s.read(pos)
 }
 
-// within returns where the nearest stream of a codec that skips leading ID3 starts in src at or
-// past off, short of stop, and that codec, nil with none. It resyncs in windows [streamStep] apart
-// and takes a sync from the first half of one: the next window finds a later one, with any sync
-// ahead of it that needs more of the stream behind it to be confirmed. So it sees every sync that
-// half a window confirms. A window over the limit is refused.
+// within returns where the nearest stream of a [Resyncer] starts in src at or past off, short of
+// stop, and that codec, nil with none. It resyncs in windows [streamStep] apart and takes a sync
+// from the first half of one: the next window finds a later one, with any sync ahead of it that
+// needs more of the stream behind it to be confirmed. So it sees every sync that half a window
+// confirms. A window over the limit is refused.
 func (s *streamSearch) within(off, stop int64) (int64, Codec, error) {
 	if f := s.found; f.ok && f.from <= off && off <= f.at {
 		if f.at >= stop {
@@ -2150,7 +2145,7 @@ func (s *streamSearch) within(off, stop int64) (int64, Codec, error) {
 		var bestAt int64
 		for i, c := range registry {
 			r, ok := c.(Resyncer)
-			if !ok || !c.SkipsLeadingID3() {
+			if !ok {
 				continue
 			}
 			if w := &s.syncs[i]; off < w.from || w.ok && w.at < off {

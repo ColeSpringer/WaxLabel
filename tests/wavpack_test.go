@@ -366,6 +366,208 @@ func TestWavPackMultichannelCutChannels(t *testing.T) {
 	}
 }
 
+// A WavPack stream whose blocks end short of the total its first block states, cut inside a block's
+// header or body, at the end of a block, or ahead of a tag a tagger then appended, reads the samples
+// of its whole sample groups, all its bytes audio, and warns once. A multichannel group the cut
+// leaves without its final block is not whole. The whole stream reads its total with no warning.
+func TestWavPackCutReadsItsWholeSampleGroups(t *testing.T) {
+	blk := func(flags, index uint32) []byte {
+		return wvGroupBlock(1|wvRate44k|flags, 13230, index, 4410, make([]byte, 40))
+	}
+	group := uint32(wvInitial | wvFinal)
+	mono := slices.Concat(blk(group, 0), blk(group, 4410), blk(group, 8820))
+	const n = 72 // each block's length
+	multi := slices.Concat(blk(wvInitial, 0), blk(wvFinal, 0), blk(wvInitial, 4410), blk(wvFinal, 4410),
+		blk(wvInitial, 8820), blk(wvFinal, 8820))
+	for _, c := range []struct {
+		name    string
+		stream  []byte
+		tagged  bool
+		samples uint64
+	}{
+		{"inside the last block's header", mono[:2*n+20], false, 8820},
+		{"inside the last block's body", mono[:2*n+40], false, 8820},
+		{"inside the second block", mono[:n+40], false, 4410},
+		{"at the end of a block", mono[:2*n], false, 8820},
+		{"inside the last block, then tagged", mono[:2*n+40], true, 8820},
+		{"at the end of a block, then tagged", mono[:2*n], true, 8820},
+		{"multichannel, inside a group's final block", multi[:3*n+40], false, 4410},
+		{"multichannel, between a group's blocks", multi[:3*n], false, 4410},
+		{"multichannel, at the end of a group", multi[:4*n], false, 8820},
+		{"whole", mono, false, 13230},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			src := c.stream
+			if c.tagged {
+				src = slices.Concat(src, headedAPETag(t, "Title", "T"))
+			}
+			doc := mustParseBytes(t, src)
+			if got := doc.Properties().First().TotalSamples; got != c.samples {
+				t.Errorf("TotalSamples %d, want %d", got, c.samples)
+			}
+			want := 1
+			if c.samples == 13230 {
+				want = 0
+			}
+			w, _ := docWarning(doc, wl.WarnTruncatedAudio)
+			if countWarnings(doc, wl.WarnTruncatedAudio) != want || want == 1 &&
+				!strings.HasPrefix(w.Message, fmt.Sprintf("the first WavPack block declares 13230 samples, but the whole blocks hold %d", c.samples)) {
+				t.Errorf("warnings %v, want %d truncated-audio naming the %d samples held", doc.Warnings(), want, c.samples)
+			}
+			audio := len(c.stream)
+			if c.name == "inside the last block's header" {
+				audio = 2 * n // the header's bytes lie after the stream
+			}
+			if hasWarning(doc, wl.WarnTrailingBytes) || nativeSize(doc, "WavPack blocks") != audio {
+				t.Errorf("native view %+v, warnings %v; want the %d bytes of whole blocks audio", doc.Native().Describe(), doc.Warnings(), audio)
+			}
+		})
+	}
+}
+
+// A WavPack stream whose first block states no total, as ffmpeg writes to a pipe or leaves when it is
+// killed, cut inside a block's header or body, reads its whole sample groups and warns once, naming
+// the block cut; cut at a block's end it reads those blocks and warns of nothing.
+func TestWavPackCutWithoutAStatedTotal(t *testing.T) {
+	for _, total := range []uint32{0, 0xFFFFFFFF} {
+		blk := func(index uint32) []byte {
+			return wvGroupBlock(1|wvRate44k|wvInitial|wvFinal, total, index, 4410, make([]byte, 40))
+		}
+		stream := slices.Concat(blk(0), blk(4410), blk(8820))
+		const n = 72
+		for _, c := range []struct {
+			at   int
+			want string // the truncated-audio warning's start, "" for none
+		}{
+			{2*n + 20, "the last WavPack block declares more audio"},
+			{2*n + 40, "the last WavPack block, by 32 byte(s), declares more audio"},
+			{2 * n, ""},
+		} {
+			doc := mustParseBytes(t, stream[:c.at])
+			w, ok := docWarning(doc, wl.WarnTruncatedAudio)
+			if got := doc.Properties().First().TotalSamples; got != 8820 || ok != (c.want != "") || ok && !strings.HasPrefix(w.Message, c.want) ||
+				hasWarning(doc, wl.WarnTrailingBytes) {
+				t.Errorf("total %#x, cut at %d: TotalSamples %d, warnings %v; want 8820 and a warning beginning %q", total, c.at, got, doc.Warnings(), c.want)
+			}
+		}
+	}
+}
+
+// A WavPack stream cut inside a block's header, the end of the file or a tag behind the header's
+// bytes, reads its whole sample groups and warns once; the header's bytes lie after the stream either
+// way, so a rewrite keeps them in place and its output reads the same. One cut inside a block's body
+// is rewritten, and its output reads the same length and warns.
+func TestWavPackCutInsideAHeaderReadsItsWholeGroups(t *testing.T) {
+	for _, total := range []uint32{13230, 0} {
+		blk := func(index uint32) []byte {
+			return wvGroupBlock(1|wvRate44k|wvInitial|wvFinal, total, index, 4410, make([]byte, 40))
+		}
+		stream := slices.Concat(blk(0), blk(4410), blk(8820))
+		const n = 72
+		reads := func(doc *wl.Document) bool {
+			return doc.Properties().First().TotalSamples == 8820 && countWarnings(doc, wl.WarnTruncatedAudio) == 1 &&
+				!hasWarning(doc, wl.WarnTrailingBytes) && nativeSize(doc, "WavPack blocks") == 2*n
+		}
+		for _, at := range []int{2*n + 1, 2*n + 20, 2*n + 31} {
+			for _, tagged := range []bool{false, true} {
+				src := stream[:at]
+				if tagged {
+					src = slices.Concat(src, headedAPETag(t, "Title", "T"))
+				}
+				doc := mustParseBytes(t, src)
+				if !reads(doc) {
+					t.Errorf("total %d, cut at %d, tagged %v: TotalSamples %d, warnings %v, native %+v; want 8820, one truncated-audio, the blocks ahead of the cut audio",
+						total, at, tagged, doc.Properties().First().TotalSamples, doc.Warnings(), doc.Native().Describe())
+				}
+				plan, err := doc.Edit().Set(tag.Album, "A").Prepare()
+				if err != nil {
+					t.Errorf("total %d, cut at %d, tagged %v: Prepare: %v", total, at, tagged, err)
+					continue
+				}
+				out := applyToBytes(t, src, plan)
+				if edited := mustParseBytes(t, out); !reads(edited) || !essenceOf(t, out).Equal(essenceOf(t, src)) {
+					t.Errorf("total %d, cut at %d, tagged %v, rewritten: TotalSamples %d, warnings %v; want the source's reading and digest",
+						total, at, tagged, edited.Properties().First().TotalSamples, edited.Warnings())
+				}
+			}
+		}
+		src := stream[:2*n+40]
+		plan, err := mustParseBytes(t, src).Edit().Set(tag.Title, "T").Prepare()
+		if err != nil {
+			t.Fatalf("total %d, cut inside a body: Prepare: %v", total, err)
+		}
+		if edited := mustParseBytes(t, applyToBytes(t, src, plan)); edited.Properties().First().TotalSamples != 8820 || countWarnings(edited, wl.WarnTruncatedAudio) != 1 {
+			t.Errorf("total %d, cut inside a body, rewritten: TotalSamples %d, warnings %v; want 8820, one truncated-audio",
+				total, edited.Properties().First().TotalSamples, edited.Warnings())
+		}
+	}
+}
+
+// A WavPack file ffmpeg wrote, cut inside a block's header or body or at its end, reads what ffmpeg
+// decodes from the cut copy, its whole blocks, and warns once. So does one ffmpeg wrote to a pipe,
+// whose blocks state no total, cut inside a block; cut at a block's end it is a whole stream of those
+// blocks to any reader, and warns of nothing. The whole pipe output reads what ffmpeg decodes.
+func TestWavPackDifferentialCut(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	args := []string{"-f", "lavfi", "-i", "sine=frequency=440:duration=3", "-ac", "2", "-ar", "44100", "-c:a", "wavpack"}
+	file := readFixture(t, ffmpegEncode(t, filepath.Join(dir, "sine.wv"), args...))
+	piped, err := exec.Command("ffmpeg", append(append([]string{"-hide_banner", "-loglevel", "error"}, args...), "-f", "wv", "pipe:1")...).Output()
+	if err != nil {
+		t.Fatalf("ffmpeg to a pipe: %v", err)
+	}
+	pipePath := filepath.Join(dir, "pipe.wv")
+	if err := os.WriteFile(pipePath, piped, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if doc, want := mustParseFile(t, pipePath), ffmpegDecodedSamples(t, pipePath, 2); doc.Properties().First().TotalSamples != uint64(want) || hasWarning(doc, wl.WarnTruncatedAudio) {
+		t.Errorf("whole pipe output: TotalSamples %d, warnings %v; want the %d ffmpeg decodes, no truncated-audio",
+			doc.Properties().First().TotalSamples, doc.Warnings(), want)
+	}
+	for _, c := range []struct {
+		name  string
+		data  []byte
+		total bool // the first block states the total
+	}{{"file", file, true}, {"pipe", piped, false}} {
+		starts := unitStarts("WavPack", c.data)
+		if len(starts) < 5 {
+			t.Fatalf("setup: %s has %d blocks", c.name, len(starts))
+		}
+		for _, k := range []int{1, 3, len(starts) - 1} {
+			next := starts[k] + int(binary.LittleEndian.Uint32(c.data[starts[k]+4:])) + 8
+			for _, at := range []int{starts[k], starts[k] + 20, (starts[k] + next) / 2, next - 1} {
+				cut := filepath.Join(dir, "cut.wv")
+				if err := os.WriteFile(cut, c.data[:at], 0o644); err != nil {
+					t.Fatal(err)
+				}
+				want, warns := ffmpegDecodedSamples(t, cut, 2), 1
+				if !c.total && at == starts[k] {
+					warns = 0
+				}
+				doc := mustParseFile(t, cut)
+				if got := doc.Properties().First().TotalSamples; got != uint64(want) || countWarnings(doc, wl.WarnTruncatedAudio) != warns ||
+					hasWarning(doc, wl.WarnTrailingBytes) {
+					t.Errorf("%s cut at %d, in block %d: TotalSamples %d, warnings %v; want the %d ffmpeg decodes, %d truncated-audio",
+						c.name, at, k, got, doc.Warnings(), want, warns)
+				}
+				if at != starts[k]+20 {
+					continue
+				}
+				// The same cut inside a header, then tagged.
+				if err := os.WriteFile(cut, slices.Concat(c.data[:at], headedAPETag(t, "Title", "T")), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				want, doc = ffmpegDecodedSamples(t, cut, 2), mustParseFile(t, cut)
+				if got := doc.Properties().First().TotalSamples; got != uint64(want) || countWarnings(doc, wl.WarnTruncatedAudio) != 1 ||
+					hasWarning(doc, wl.WarnTrailingBytes) {
+					t.Errorf("%s cut at %d, in block %d, tagged: TotalSamples %d, warnings %v; want the %d ffmpeg decodes, 1 truncated-audio",
+						c.name, at, k, got, doc.Warnings(), want)
+				}
+			}
+		}
+	}
+}
+
 // A file joined from two WavPack streams keeps its digest and bitrate across a tag edit: the first
 // stream ends where it says, so the second, junk to it, is not taken for audio once the edit moves it
 // up behind the blocks.

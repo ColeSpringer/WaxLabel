@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 	"github.com/colespringer/waxlabel/waxerr"
 )
 
@@ -23,8 +24,8 @@ type doc struct {
 	objects   []objectSummary
 	pictures  []core.Picture
 	headerEnd int64
-	// dataStart/dataEnd: Data Object media packets. Zero when not located
-	// (unknown extent; do not guess rest-of-file).
+	// dataStart/dataEnd: Data Object media packets, those the file holds of one it cuts. Zero when
+	// not located (unknown extent; do not guess rest-of-file).
 	dataStart int64
 	dataEnd   int64
 	size      int64
@@ -32,6 +33,8 @@ type doc struct {
 	fileSize   uint64
 	duration   time.Duration
 	maxBitrate uint32
+	// minPacket and maxPacket bound the data packets' size; equal, every packet is that long.
+	minPacket, maxPacket uint32
 
 	// preroll from File Properties; subtracted when projecting markers.
 	preroll time.Duration
@@ -49,6 +52,10 @@ type doc struct {
 	losslessDepth int
 	// waveFormat: first 16 WAVEFORMATEX bytes as stored (essence-digest salt).
 	waveFormat [16]byte
+
+	// ahead is the stray leading ID3v2 tag ahead of the Header Object, which every offset counts
+	// from.
+	ahead id3.StrayAhead
 }
 
 // marker is one Marker Object entry.
@@ -87,12 +94,20 @@ func (d *doc) Clone() core.NativeDoc {
 	c.objects = cloneSummaries(d.objects)
 	c.pictures = core.ClonePictures(d.pictures)
 	c.markers = slices.Clone(d.markers)
+	c.ahead = d.ahead.Clone()
 	return &c
 }
 
-// Describe summarizes header objects for dump/native views.
+// StrayAhead is the stray leading tag ahead of the Header Object ([id3.FrontedDoc]).
+func (d *doc) StrayAhead() *id3.StrayAhead { return &d.ahead }
+
+// CopyRefusal is [refuseWrite]: no ASF file is written, one a strip leaves as it is included
+// ([id3.FrontedDoc]).
+func (d *doc) CopyRefusal() error { return refuseWrite() }
+
+// Describe summarizes header objects for dump/native views, a stray leading tag first.
 func (d *doc) Describe() []core.NativeEntry {
-	out := make([]core.NativeEntry, 0, len(d.objects)+2)
+	out := d.ahead.Entries()
 	for _, o := range d.objects {
 		out = append(out, core.NativeEntry{Kind: objectName(o.id), Size: o.size})
 	}

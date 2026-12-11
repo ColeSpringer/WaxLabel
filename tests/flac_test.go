@@ -425,6 +425,63 @@ func TestFLACValidFilesNotFlaggedTruncated(t *testing.T) {
 	}
 }
 
+// A FLAC whose STREAMINFO states no total reads what its frames hold: a total of 0, or the count an
+// encoder writing to a pipe never finished, which leaves the MD5 all zeros and the minimum frame
+// size 0, warns nothing. A finished total the frames fall short of is a cut, warned with what they
+// hold, and a cut copy reads its whole frames.
+func TestFLACLengthFromFrames(t *testing.T) {
+	clean := readFixture(t, sampleFLAC)
+	last := lastFLACFrame(t, clean)
+	const body = 8 // STREAMINFO's body: fLaC and its block header before it
+	withTotal := func(total uint64, md5, minFrame bool) []byte {
+		b := slices.Clone(clean)
+		b[body+13] = b[body+13]&0xF0 | byte(total>>32)
+		b[body+14], b[body+15], b[body+16], b[body+17] = byte(total>>24), byte(total>>16), byte(total>>8), byte(total)
+		if !md5 {
+			clear(b[body+18 : body+34])
+		}
+		if !minFrame {
+			clear(b[body+4 : body+7])
+		}
+		return b
+	}
+	short := func(stated, held int) string {
+		return "STREAMINFO declares " + strconv.Itoa(stated) + " samples, but the frames hold " + strconv.Itoa(held) + "; file may be truncated"
+	}
+	for _, tc := range []struct {
+		name    string
+		data    []byte
+		samples uint64
+		warn    string // the one truncated-audio warning, "" for none
+	}{
+		{"total 0", withTotal(0, true, true), 44100, ""},
+		{"total 0, unfinished", withTotal(0, false, false), 44100, ""},
+		{"0x3FFFFFFF, unfinished", withTotal(0x3FFFFFFF, false, false), 44100, ""},
+		{"0x3FFFFFFF, MD5 and minimum frame size set", withTotal(0x3FFFFFFF, true, true), 44100, short(0x3FFFFFFF, 44100)},
+		{"0x3FFFFFFF, MD5 set", withTotal(0x3FFFFFFF, true, false), 44100, short(0x3FFFFFFF, 44100)},
+		{"0x3FFFFFFF, minimum frame size set", withTotal(0x3FFFFFFF, false, true), 44100, short(0x3FFFFFFF, 44100)},
+		{"cut inside the last frame", clean[:last+100], 9 * 4608, short(44100, 9*4608)},
+		{"cut inside the frame before", clean[:last-100], 8 * 4608, short(44100, 8*4608)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := mustParseBytes(t, tc.data)
+			tr := doc.Properties().First()
+			if tr.TotalSamples != tc.samples || tr.Duration != time.Duration(tc.samples)*time.Second/44100 {
+				t.Errorf("TotalSamples %d, Duration %v; want %d samples", tr.TotalSamples, tr.Duration, tc.samples)
+			}
+			var got []string
+			for _, w := range doc.Warnings() {
+				if w.Code == wl.WarnTruncatedAudio {
+					got = append(got, w.Message)
+				}
+			}
+			if want := []string{tc.warn}; tc.warn == "" && len(got) != 0 || tc.warn != "" && !slices.Equal(got, want) {
+				t.Errorf("truncated-audio warnings %q, want %q", got, tc.warn)
+			}
+		})
+	}
+}
+
 // Requested padding above FLAC's ~16 MiB per-block limit is clamped to it, and the write must warn
 // padding-clamped. A sane padding does not warn.
 func TestFLACPaddingClampWarns(t *testing.T) {

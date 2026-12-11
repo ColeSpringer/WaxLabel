@@ -237,3 +237,23 @@ func TestObjectTypeName(t *testing.T) {
 		}
 	}
 }
+
+// TestParseConfigFrameLength: frameLengthFlag gives a frame 960 samples where it is set, 1024
+// where it is not, behind an SBR wrapper too.
+func TestParseConfigFrameLength(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hex  string
+		want bool
+	}{
+		{"lc 44100 stereo", "1210", false},
+		{"lc 44100 stereo, 960", "1214", true},
+		{"hierarchical sbr", "2b920800", false},
+		{"hierarchical sbr, 960", "2b920a00", true},
+	} {
+		c, ok := ParseConfig(mustHex(t, tc.hex))
+		if !ok || c.Frame960 != tc.want {
+			t.Errorf("%s: Frame960 = %v (ok %v), want %v", tc.name, c.Frame960, ok, tc.want)
+		}
+	}
+}

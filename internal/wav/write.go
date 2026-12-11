@@ -16,8 +16,14 @@ import (
 )
 
 // Plan builds a preservation-first rewrite: keep chunk order, copy data verbatim,
-// re-render tag containers, recompute RIFF size. Tag precedence: see package doc.
+// re-render tag containers, recompute RIFF size. Tag precedence: see package doc. A stray
+// leading tag is kept ahead of the RIFF form, or stripped ([id3.PlanFronted]).
 func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions) (*core.WritePlan, error) {
+	return id3.PlanFronted(ctx, base, edited, opts, plan)
+}
+
+// plan is [Codec.Plan] of the RIFF form alone.
+func plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions) (*core.WritePlan, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

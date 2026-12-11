@@ -750,9 +750,10 @@ func sizeFields(span core.LeadingSpan, flags byte, footer bool, n, extra int64) 
 }
 
 // ReadFrontStray reads the stray leading ID3v2 tag of a codec that only preserves one (FLAC, Ogg,
-// WavPack, Monkey's Audio, Musepack): the tag, Raw nil when src has none, of the length
-// [core.ResolveLeading] gives the first tag of the chain, and streamAt, where c's stream starts
-// behind the chain ([core.LeadingChain.StrayStreamStart]). Bytes between the two (chained tags, a
+// WavPack, Monkey's Audio, Musepack, and through [ReadFronted] WAV, AIFF, Matroska, MP4 and ASF):
+// the tag, Raw nil when src has none, of the length [core.ResolveLeading] gives the first tag of
+// the chain, and streamAt, where c's stream starts behind the chain
+// ([core.LeadingChain.StrayStreamStart]). Bytes between the two (chained tags, a
 // gap, what follows a tag that is its header alone) go with the tag, and a rewrite writes them as
 // [Stray.Head] does. The warnings report each declared size that is not believed and the bytes ahead
 // of the stream; the tag's own is [Stray.Warning], stream naming the stream there and in the

@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	wl "github.com/colespringer/waxlabel"
@@ -109,8 +110,8 @@ func TestMatroskaCoverArt(t *testing.T) {
 	}
 }
 
-// The Opus/WebM fixture: ffmpeg places the title in Info.Title here too, and stamps two
-// ENCODER values at different targets, which must surface as a scope conflict.
+// The Opus/WebM fixture: ffmpeg places the title in Info.Title here too, and stamps ENCODER at the
+// segment and track targets, which read as the segment stamp with no conflict.
 func TestMatroskaWebMFixture(t *testing.T) {
 	doc := mustParseFile(t, sampleWebM)
 	f := doc.Fields()
@@ -123,20 +124,20 @@ func TestMatroskaWebMFixture(t *testing.T) {
 	if pr := doc.Properties(); pr.Container != "WebM" || pr.First().Codec != "Opus" {
 		t.Errorf("container=%q codec=%q", pr.Container, pr.First().Codec)
 	}
-
-	// Two ENCODER tags at the segment and track targets disagree -> conflict.
+	if got := tagValues(doc, tag.Encoder); !slices.Equal(got, []string{"Lavf61.7.100"}) {
+		t.Errorf("ENCODER = %q, want [Lavf61.7.100]", got)
+	}
 	var encoderScopes []wl.Scope
-	conflict := false
 	for _, fv := range doc.Families() {
 		if fv.Key == tag.Encoder {
 			encoderScopes = append(encoderScopes, fv.Scope)
 			if !fv.Selected {
-				conflict = true
+				t.Errorf("ENCODER at %v reads in conflict", fv.Scope)
 			}
 		}
 	}
-	if len(encoderScopes) != 2 || !conflict {
-		t.Errorf("ENCODER family entries = %v (conflict=%v), want 2 conflicting", encoderScopes, conflict)
+	if !slices.Equal(encoderScopes, []wl.Scope{wl.ScopeAlbum, wl.ScopeTrack}) {
+		t.Errorf("ENCODER family entries = %v, want album and track", encoderScopes)
 	}
 }
 

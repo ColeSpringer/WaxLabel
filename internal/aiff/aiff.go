@@ -40,9 +40,6 @@ func init() { core.Register(New()) }
 func (Codec) Format() core.Format  { return core.FormatAIFF }
 func (Codec) Extensions() []string { return []string{".aiff", ".aif", ".aifc", ".afc"} }
 
-// SkipsLeadingID3 is false: AIFF/AIFC begins with FORM.
-func (Codec) SkipsLeadingID3() bool { return false }
-
 // Sniff matches FORM....AIFF or FORM....AIFC (distinct from RIFF/WAVE).
 func (Codec) Sniff(header []byte) bool {
 	return len(header) >= 12 &&
@@ -50,13 +47,14 @@ func (Codec) Sniff(header []byte) bool {
 		(string(header[8:12]) == "AIFF" || string(header[8:12]) == "AIFC")
 }
 
-// Parse reads metadata from src into a Media.
+// Parse reads metadata from src into a Media, behind a stray leading ID3v2 tag if one precedes it.
 func (c Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
-	return parse(ctx, src, opts)
+	return id3.ReadFronted(ctx, src, opts, c, "AIFF", nil, parse)
 }
 
 // Capabilities: tags/art via ID3 chunk (full); native text is lower-fidelity
-// (fixed vocabulary, mostly single-valued).
+// (fixed vocabulary, mostly single-valued). A stray leading tag the file cannot keep leaves only
+// a strip written ([id3.StrayAhead.Refusals]).
 func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabilities {
 	fields := core.Capability{
 		Read: core.AccessFull, Write: core.AccessFull,
@@ -85,12 +83,28 @@ func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabiliti
 	// No native genre; ID3 carries it. Shared numeric-genre / v2.3 date rules.
 	version := id3.WriteVersionFor(m, core.FormatAIFF)
 	perField := id3.PerFieldCapabilities(version, opts.NumericGenre, true)
+	// The container is always written as the file holds it, so a tag the file cannot keep refuses
+	// only a write that keeps it.
+	var stripOnly error
+	if d := docOf(m); d != nil {
+		_, stripOnly = d.ahead.Refusals(nil, opts)
+	}
 	// Padding is not the caller's to set: an ID3 chunk keeps what its tag had while the
 	// frames fit. Synced lyrics need ID3 (edit may create the chunk).
 	return core.NewCapabilities(core.FormatAIFF, false, fields, pictures, chapters, core.AccessNone, perField).
 		WithSyncedLyrics(id3.SyncedLyricsCapability()).
 		WithTextQualifiers(core.TextLossNone, id3.DefaultLanguage).
-		WithRenderedFields(id3.RenderedBy(transferRead(m, version, opts)))
+		WithRenderedFields(id3.RenderedBy(transferRead(m, version, opts))).
+		WithStripOnlyReason(stripOnly)
+}
+
+// docOf is m's AIFF document, nil for none.
+func docOf(m *core.Media) *doc {
+	if m == nil {
+		return nil
+	}
+	d, _ := m.Native.(*doc)
+	return d
 }
 
 // transferRead returns what a read of the file gives once a transfer has written fields onto it,
@@ -100,13 +114,11 @@ func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabiliti
 // chunk holds every key they do, and a read takes its values.
 func transferRead(m *core.Media, version byte, opts core.WriteOptions) func(written *core.Media, fields tag.TagSet) *core.Media {
 	var id3Present bool
-	if m != nil {
-		if d, ok := m.Native.(*doc); ok && d != nil {
-			id3Present = d.id3 != nil
-		}
+	if d := docOf(m); d != nil {
+		id3Present = d.id3 != nil
 	}
 	wopts := id3.WriteOptsOf(opts)
-	legacyStrip := opts.Legacy == core.LegacyStrip
+	legacyStrip := opts.ContainerLegacy() == core.LegacyStrip
 	return func(written *core.Media, fields tag.TagSet) *core.Media {
 		changed := core.ChangedKeys(tag.NewTagSet(), fields, nil)
 		edited := &core.Media{Tags: fields, Comments: written.Comments, Lyrics: written.Lyrics}

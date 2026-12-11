@@ -71,6 +71,7 @@ type Config struct {
 	SBR           bool // SBR is present
 	PS            bool // parametric stereo is present
 	ExtensionRate int  // extensionSamplingFrequency when SBR is present, else 0
+	Frame960      bool // frameLengthFlag: a frame codes 960 samples at the core rate, not 1024
 }
 
 // OutputSampleRate is extension rate when SBR declares one, else core rate.
@@ -163,7 +164,7 @@ func ParseConfig(b []byte) (Config, bool) {
 	// Only GA types (1-4,6,7) have a walkable specific config to the extension tail.
 	switch aot {
 	case 1, 2, 3, 4, 6, 7:
-		if !parseGASpecificConfig(r, c.ChannelConfig, aot) {
+		if !parseGASpecificConfig(r, &c, aot) {
 			return c.finish(), true
 		}
 	default:
@@ -269,10 +270,12 @@ func readRate(r *bitReader) (int, bool) {
 }
 
 // parseGASpecificConfig walks GA specific config to extension tail. false if PCE or extensionFlag3.
-func parseGASpecificConfig(r *bitReader, chanCfg, aot int) bool {
-	if _, ok := r.read(1); !ok { // frameLengthFlag
+func parseGASpecificConfig(r *bitReader, c *Config, aot int) bool {
+	frameLength, ok := r.read(1)
+	if !ok {
 		return false
 	}
+	c.Frame960 = frameLength == 1
 	dependsOnCoreCoder, ok := r.read(1)
 	if !ok {
 		return false
@@ -286,7 +289,7 @@ func parseGASpecificConfig(r *bitReader, chanCfg, aot int) bool {
 	if !ok {
 		return false
 	}
-	if chanCfg == 0 {
+	if c.ChannelConfig == 0 {
 		return false // PCE follows
 	}
 	if aot == 6 {

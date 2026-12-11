@@ -38,7 +38,9 @@ func TestManagedTagWithoutTagStringStaysNative(t *testing.T) {
 			// project() must skip it: a doc with this single tag in an album group must
 			// yield no canonical ARTIST.
 			d := &doc{groups: []tagGroup{{scope: core.ScopeAlbum, tags: []simpleTag{st}}}}
-			if ts, _ := project(d, &core.Media{}); ts.Has(tag.Artist) {
+			m := &core.Media{}
+			project(d, m)
+			if m.Tags.Has(tag.Artist) {
 				t.Errorf("binary/nested-only ARTIST projected into the canonical set; want native-only")
 			}
 		})
@@ -159,7 +161,7 @@ func parseInfoElement(t *testing.T, raw []byte, limit int64) *doc {
 		t.Fatalf("not an Info element: ok=%v id=%#x", ok, root.id)
 	}
 	d := &doc{}
-	if _, err := parseInfo(src, root, bits.NewDepth(8), limit, d); err != nil {
+	if _, _, err := parseInfo(src, root, bits.NewDepth(8), limit, d); err != nil {
 		t.Fatalf("parseInfo: %v", err)
 	}
 	return d

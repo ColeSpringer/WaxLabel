@@ -18,9 +18,11 @@
 package asf
 
 import (
+	"cmp"
 	"context"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 )
 
 // codecName maps a WAVEFORMATEX format tag via the same table as the RIFF reader.
@@ -39,24 +41,21 @@ func (Codec) Format() core.Format { return core.FormatWMA }
 // Extensions: ".wma" and ".asf" (generic container also used for audio-only).
 func (Codec) Extensions() []string { return []string{".wma", ".asf"} }
 
-// SkipsLeadingID3 is false: ASF starts with the Header Object GUID.
-func (Codec) SkipsLeadingID3() bool { return false }
-
 // Sniff matches the 16-byte Header Object GUID at offset 0.
 func (Codec) Sniff(header []byte) bool {
 	return len(header) >= 16 && guid(header[0:16]) == guidHeader
 }
 
-// Parse reads metadata from src into a Media.
-func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
-	return parse(ctx, src, opts)
+// Parse reads metadata from src into a Media, behind a stray leading ID3v2 tag if one precedes it.
+func (c Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
+	return id3.ReadFronted(ctx, src, opts, c, "ASF", nil, parse)
 }
 
 // Capabilities: full reads, no writes. ReadOnly and its reason come from
-// refuseWrite (same as Plan). Field/picture/chapter levels still describe the
-// format; core.dispose short-circuits on ReadOnly, and AccessNone would make the
-// editor refuse with the wrong sentinel before Plan.
-func (Codec) Capabilities(_ *core.Media, _ core.WriteOptions) core.Capabilities {
+// refuseWrite (same as Plan), a strip of a stray leading tag refused too. Field/picture/chapter
+// levels still describe the format; core.dispose short-circuits on ReadOnly, and AccessNone would
+// make the editor refuse with the wrong sentinel before Plan.
+func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabilities {
 	fields := core.Capability{
 		Read: core.AccessFull, Write: core.AccessNone,
 		Representation: "ASF descriptor", Fidelity: "read-only",
@@ -70,8 +69,15 @@ func (Codec) Capabilities(_ *core.Media, _ core.WriteOptions) core.Capabilities 
 		Representation: "Marker Object", Fidelity: "read-only",
 	}
 	// Carry the refusal error for callers that decline before Plan (transfer path).
+	refusal := refuseWrite()
+	if m != nil {
+		if d, ok := m.Native.(*doc); ok && d != nil {
+			readOnly, _ := d.ahead.Refusals(refusal, opts)
+			refusal = cmp.Or(readOnly, refusal)
+		}
+	}
 	caps := core.NewCapabilities(core.FormatWMA, true, fields, pictures, chapters, core.AccessNone, nil)
-	return caps.WithReadOnlyReason(refuseWrite())
+	return caps.WithReadOnlyReason(refusal)
 }
 
 // extentASF is the essence-extent name. v2 salts with WAVEFORMATEX as stored; v1

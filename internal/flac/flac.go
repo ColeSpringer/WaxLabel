@@ -19,9 +19,7 @@ func init() { core.Register(New()) }
 
 func (Codec) Format() core.Format { return core.FormatFLAC }
 
-// SkipsLeadingID3 is true: FLAC tolerates a stray leading ID3v2 tag.
-func (Codec) SkipsLeadingID3() bool { return true }
-func (Codec) Extensions() []string  { return []string{".flac"} }
+func (Codec) Extensions() []string { return []string{".flac"} }
 
 // Sniff matches "fLaC" at offset 0. A leading ID3v2 has no "fLaC" there; DetectLeading
 // peeks past ID3 to the inner marker. Does not claim ID3 prefixes (shared with MP3).

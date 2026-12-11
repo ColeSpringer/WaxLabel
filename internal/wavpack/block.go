@@ -284,6 +284,13 @@ type chain struct {
 	end     int64  // where the stream ends, -1 when unknown
 	samples uint64 // the samples its blocks hold, when end is known
 	audio   bool   // a block holds samples
+	// cut is a stream whose blocks end short of the total its first block states, inside a block or
+	// its header or between two blocks, or, stating none, inside a block or its header; samples holds
+	// its whole sample groups, end or none, past what a block cut inside its body lacks, and header
+	// the bytes of a header cut, which lie after the stream.
+	cut    bool
+	past   int64
+	header int64
 	// damaged is the blocks whose marker or size is damaged past the first, the first where its size
 	// runs past the block it leads into, and bytes that stand for blocks damaged past their header
 	// fields; gaps, bytes between blocks in sequence too few to hold one; firstLen is the first
@@ -364,13 +371,16 @@ const tailWindow = 64 << 10
 // cut's own count, a byte carve keeps the original's. The blocks of one multichannel sample group
 // share its index. A block running past boundary, where the tags begin, short of which no block it
 // leads into opens, a header past the end of the file, or more than maxBlocks headers leave the end
-// unknown. With a total every block states, the blocks in the tailWindow bytes before boundary
-// settle the end when they reach it ([finalBlock]). They are checked only against one another, so a
-// break, or a stream of that total joined on, at or before the first of their headers goes unseen,
-// and such a stream ends at boundary; the blocks ahead of them are walked all the same to name the
-// damaged ones, reading their headers, and windows past a damaged block. Otherwise the headers are
-// walked from start ([walkBlocks]). Reads are as [bits.ReadWithin] makes them: a failed read or one
-// over limit is an error.
+// unknown. Blocks that end short of a stated total, a block running past boundary so, or the file or
+// the tags beginning between two blocks, or inside a header, are a stream cut short ([chain.cut]),
+// and so, with no total stated, are a block running past boundary and a header cut. With a total
+// every block states, the blocks in the tailWindow bytes before boundary settle the end when they
+// reach it ([finalBlock]). They are checked only against one another, so a break, or a stream of
+// that total joined on, at or before the first of their headers goes unseen, and such a stream ends
+// at boundary; the blocks ahead of them are walked all the same to name the damaged ones, reading
+// their headers, and windows past a damaged block. Otherwise the headers are walked from start
+// ([walkBlocks]). Reads are as [bits.ReadWithin] makes them: a failed read or one over limit is an
+// error.
 func blockChainEnd(ctx context.Context, src core.ReaderAtSized, start int64, first blockHeader, boundary, limit int64, maxBlocks int) (chain, error) {
 	if err := ctx.Err(); err != nil {
 		return chain{}, err
@@ -482,6 +492,11 @@ func walkBlocks(ctx context.Context, src core.ReaderAtSized, start int64, first 
 	unknown := func() (chain, error) {
 		return chain{end: -1, audio: g.seen, damaged: damaged, firstLen: firstLen, gaps: between}, nil
 	}
+	// cutShort is the stream cut short at end, holding the whole sample groups of g.
+	cutShort := func(g groups, end int64) chain {
+		return chain{end: end, samples: g.whole() - min(g.whole(), g.first), audio: g.seen, cut: true,
+			damaged: damaged, firstLen: firstLen, gaps: between}
+	}
 	// resized sizes the whole block h at at to reach the first block in [from, to) that it leads into.
 	resized := func(at int64, h blockHeader, from, to int64) (blockHeader, bool, error) {
 		next, ok, _, err := nextBlock(src, h.version, func(b []byte) bool { return h.leadsInto(fields(b)) }, from, to, limit, false)
@@ -582,6 +597,7 @@ func walkBlocks(ctx context.Context, src core.ReaderAtSized, start int64, first 
 		if n == 0 {
 			g.total = h.statedTotal()
 		}
+		before := g
 		if !g.next(h) {
 			break
 		}
@@ -594,6 +610,13 @@ func walkBlocks(ctx context.Context, src core.ReaderAtSized, start int64, first 
 			if h, ok, err = resized(off, h, off+blockHeaderLen, boundary); err != nil || !ok {
 				if err != nil {
 					return chain{}, err
+				}
+				// Short of a stated total, or with none stated, the block is cut: where the cut lies,
+				// whether a tag follows it, is unknown.
+				if before.total > 0 && !before.reached || before.total == 0 && before.seen {
+					c := cutShort(before, -1)
+					c.past = off + h.totalLen() - boundary
+					return c, nil
 				}
 				return unknown()
 			}
@@ -611,6 +634,24 @@ func walkBlocks(ctx context.Context, src core.ReaderAtSized, start int64, first 
 		}
 		prevOff, prevDamaged = off, isDamaged
 		off += h.totalLen()
+	}
+	if g.total > 0 && !g.reached && off == boundary {
+		return cutShort(g, off), nil
+	}
+	if g.total > 0 && !g.reached || g.total == 0 && g.seen {
+		// Fewer bytes than a header's, opening as one does, are the header of the block the cut
+		// lost, whether a tag or the end of the file follows them; they lie after the stream.
+		if off < boundary && boundary-off < blockHeaderLen {
+			b, err := bits.ReadWithin(src, off, boundary-off, limit)
+			if err != nil {
+				return chain{}, err
+			}
+			if b != nil && bytes.HasPrefix([]byte(blockMagic), b[:min(len(b), len(blockMagic))]) {
+				c := cutShort(g, off)
+				c.header = boundary - off
+				return c, nil
+			}
+		}
 	}
 	c := chain{end: off, audio: g.seen, damaged: damaged, firstLen: firstLen, gaps: between}
 	if g.seen {
@@ -651,6 +692,15 @@ func (g *groups) next(h blockHeader) bool {
 	g.seen, g.index, g.samples, g.inGroup = true, h.blockIndex, h.blockSamples, h.flags&flagFinalBlock == 0
 	g.reached = g.reached || !g.inGroup && g.total > 0 && g.index+uint64(g.samples) >= g.total
 	return true
+}
+
+// whole is where the stream's whole sample groups end, by index: past the last group where its final
+// block came, else where the group still open begins.
+func (g groups) whole() uint64 {
+	if g.inGroup {
+		return g.index
+	}
+	return g.index + uint64(g.samples)
 }
 
 // channels is 1 (mono) or 2. File channel count is the sum over the sample group.

@@ -130,34 +130,36 @@ func TestContentDetectionCoversFixtures(t *testing.T) {
 	}
 }
 
-// The parsers that read past a leading ID3v2 tag are MP3, FLAC, raw AAC, WavPack, Monkey's Audio,
-// Musepack and the three Ogg mappings. Other inner signatures past ID3 are reported unsupported.
-func TestSkipsLeadingID3Set(t *testing.T) {
-	want := map[core.Format]bool{
-		core.FormatMP3: true, core.FormatFLAC: true, core.FormatAAC: true,
-		core.FormatWavPack: true, core.FormatMonkeysAudio: true, core.FormatMusepack: true,
-		core.FormatOggVorbis: true, core.FormatOggOpus: true, core.FormatOggFLAC: true,
-		core.FormatMP4: false, core.FormatMatroska: false, core.FormatWAV: false,
-		core.FormatAIFF: false,
+// Every format is read behind a leading ID3v2 tag: each fixture, a tag put ahead of it, is detected
+// as the format it is without one, and every format has such a fixture.
+func TestEveryFormatIsDetectedBehindALeadingTag(t *testing.T) {
+	lead := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"))
+	entries, err := os.ReadDir("../testdata")
+	if err != nil {
+		t.Fatal(err)
 	}
-	for f, w := range want {
-		c, ok := core.ForFormat(f)
-		if !ok {
-			t.Fatalf("no codec registered for %s", f)
+	seen := map[core.Format]bool{}
+	for _, e := range entries {
+		data := readFixture(t, filepath.Join("../testdata", e.Name()))
+		want := detect(t, data)
+		seen[want] = true
+		if got := detect(t, slices.Concat(lead, data)); got != want {
+			t.Errorf("%s behind a leading tag: detected %v, want %v", e.Name(), got, want)
 		}
-		if got := c.SkipsLeadingID3(); got != w {
-			t.Errorf("%s.SkipsLeadingID3() = %v, want %v", f, got, w)
+	}
+	for _, c := range core.Codecs() {
+		if !seen[c.Format()] {
+			t.Errorf("no fixture of %v", c.Format())
 		}
 	}
 }
 
 // Detection resolves up to MaxLeadingTags chained ID3v2 tags. When the bytes after them match no
 // sniffer, or open another tag, which is no stream, passed by its declared size where a tag or a
-// stream opens at its end, the nearest stream that a codec skipping leading ID3 confirms within the
-// resync window wins, else the file stays MP3; a format that does not skip leading ID3 stays
-// unsupported behind one. A candidate confirms only by its second frame, or by the check after its
-// marker, inside the window. A tag whose size is not believed ends where its frames do when a stream
-// is confirmed there or found behind them, and is its header otherwise.
+// stream opens at its end, the nearest stream that a codec confirms within the resync window wins,
+// else the file stays MP3. A candidate confirms only by its second frame, or by the check after its
+// marker, inside the window. A tag whose size is not believed ends where its frames do when a
+// stream is confirmed there or found behind them, and is its header otherwise.
 func TestDetectsPastLeadingTagsAndGaps(t *testing.T) {
 	lead := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"))
 	tags := func(n int) []byte { return bytes.Repeat(lead, n) }
@@ -196,7 +198,7 @@ func TestDetectsPastLeadingTagsAndGaps(t *testing.T) {
 		{"a tag running past the end, then a lone MPEG header", slices.Concat(past, []byte{0xFF, 0xFB, 0x90, 0x00}, adts), core.FormatAAC},
 		{"a tag running past the end, bytes, then ADTS", slices.Concat(past, gap, adts), core.FormatAAC},
 		{"two tags then Ogg", slices.Concat(tags(2), readFixture(t, sampleOgg)), core.FormatOggVorbis},
-		{"two tags then MP4", slices.Concat(tags(2), readFixture(t, sampleMP4)), core.FormatUnknown},
+		{"two tags then MP4", slices.Concat(tags(2), readFixture(t, sampleMP4)), core.FormatMP4},
 
 		{"gap then FLAC", slices.Concat(lead, gap, flac), core.FormatFLAC},
 		{"gap then ADTS", slices.Concat(lead, gap, adts), core.FormatAAC},

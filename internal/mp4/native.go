@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 	"github.com/colespringer/waxlabel/waxerr"
 )
 
@@ -137,6 +138,8 @@ type doc struct {
 	cfg   fmtCfg
 	track core.AudioTrack
 	size  int64
+	// preSkip is the samples at 48 kHz an Opus track's dOps says decode ahead of its audio.
+	preSkip int
 	// appendAt is where a new top-level atom goes: behind the last whole one, ahead of stray
 	// bytes and of a final atom, neither an mdat nor the moov read, that reaches the end of the
 	// file only by a declared size of 0 or a clamp and would take in anything written after it.
@@ -152,9 +155,15 @@ type doc struct {
 	// not UTF-8, and is empty otherwise.
 	legacyTitles string
 	// oversizedAtom names a final top-level atom whose declared size overran EOF and was
-	// clamped, which is also what bytes appended after the last atom look like. mdat and
+	// clamped, which is also what bytes appended after the last atom look like. mdat, moof and
 	// moov are excluded: they carry their own truncated-audio warnings.
 	oversizedAtom string
+
+	// ahead is the stray leading ID3v2 tag ahead of the first box, which every offset counts from.
+	ahead id3.StrayAhead
+	// offsetsFromStart: the audio is placed from the start of the file, by a sound track's chunk
+	// offsets or a base data offset of its fragments, not from a moof.
+	offsetsFromStart bool
 }
 
 func (d *doc) Format() core.Format { return core.FormatMP4 }
@@ -283,8 +292,16 @@ func (d *doc) Clone() core.NativeDoc {
 	c.mdats = slices.Clone(d.mdats)
 	c.soundChunks = slices.Clone(d.soundChunks)
 	c.chapMdats = slices.Clone(d.chapMdats)
+	c.ahead = d.ahead.Clone()
 	return &c
 }
+
+// StrayAhead is the stray leading tag ahead of the first box ([id3.FrontedDoc]).
+func (d *doc) StrayAhead() *id3.StrayAhead { return &d.ahead }
+
+// CopyRefusal is nil: the boxes, copied as the file holds them, read alike behind no tag, their
+// offsets counting from the first box, whatever keeps them from being rewritten ([id3.FrontedDoc]).
+func (d *doc) CopyRefusal() error { return nil }
 
 func cloneRef(r *atomRef) *atomRef {
 	if r == nil {
@@ -303,9 +320,10 @@ func (d *doc) PaddingBytes() int64 {
 	return max(0, d.free.size-freeAtomHeaderLen)
 }
 
-// Describe summarizes the native atom structure for the dump/native views.
+// Describe summarizes the native atom structure for the dump/native views, a stray leading tag
+// first.
 func (d *doc) Describe() []core.NativeEntry {
-	out := make([]core.NativeEntry, 0, len(d.topLevel)+len(d.items)+2)
+	out := d.ahead.Entries()
 	dups := d.duplicateOffsets()
 	for _, a := range d.topLevel {
 		note := "preserved"

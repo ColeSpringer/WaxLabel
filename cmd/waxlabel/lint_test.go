@@ -55,11 +55,14 @@ func TestDumpLintCodeAlignment(t *testing.T) {
 		}
 	}
 
-	// conflicting-families: identical wording in dump and lint (chapters.mka ENCODER conflict).
-	mka := filepath.Join("..", "..", "testdata", "chapters.mka")
+	// conflicting-families: identical wording in dump and lint (an album and a track ARTIST that
+	// differ).
+	mka := writeTempFile(t, "conflict.mka", testfile.Matroska("matroska", "T", testfile.El(testfile.IDTags, slices.Concat(
+		testfile.TagGroup(0, testfile.SimpleTag("ARTIST", "AA")),
+		testfile.TagGroup(1, testfile.SimpleTag("ARTIST", "BB"))))))
 	dumpMka, _, _ := runCLI(t, "dump", mka)
 	lintMka, _, _ := runCLI(t, "lint", mka)
-	msg := "multiple source fields supplied conflicting values (ENCODER)"
+	msg := "multiple source fields supplied conflicting values (ARTIST)"
 	if !strings.Contains(dumpMka, msg) || !strings.Contains(lintMka, msg) {
 		t.Errorf("conflicting-families should read identically in dump and lint:\ndump:\n%s\nlint:\n%s", dumpMka, lintMka)
 	}
@@ -70,8 +73,8 @@ func TestDumpLintCodeAlignment(t *testing.T) {
 	for _, f := range jl.Findings {
 		if f.Code == "conflicting-families" {
 			foundKey = true
-			if f.Key != "ENCODER" {
-				t.Errorf("conflicting-families JSON key = %q, want ENCODER", f.Key)
+			if f.Key != "ARTIST" {
+				t.Errorf("conflicting-families JSON key = %q, want ARTIST", f.Key)
 			}
 		}
 	}

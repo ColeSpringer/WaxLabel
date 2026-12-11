@@ -120,6 +120,10 @@ type doc struct {
 	// decoded sizes (nil for plain RIFF).
 	form [4]byte
 	ds64 *ds64
+
+	// ahead is the stray leading ID3v2 tag ahead of the RIFF form, which every offset above counts
+	// from.
+	ahead id3.StrayAhead
 }
 
 // isRF64 reports whether the container uses the 64-bit RIFF extension, whose sizes
@@ -159,15 +163,23 @@ func (d *doc) Clone() core.NativeDoc {
 	}
 	c.info = slices.Clone(d.info)
 	c.ds64 = d.ds64.clone()
+	c.ahead = d.ahead.Clone()
 	if d.id3 != nil {
 		c.id3 = d.id3.Clone()
 	}
 	return &c
 }
 
-// Describe summarizes the native chunk structure for the dump/native views.
+// StrayAhead is the stray leading tag ahead of the RIFF form ([id3.FrontedDoc]).
+func (d *doc) StrayAhead() *id3.StrayAhead { return &d.ahead }
+
+// CopyRefusal is nil: the RIFF form is always written as the file holds it ([id3.FrontedDoc]).
+func (d *doc) CopyRefusal() error { return nil }
+
+// Describe summarizes the native chunk structure for the dump/native views, a stray leading tag
+// first.
 func (d *doc) Describe() []core.NativeEntry {
-	out := make([]core.NativeEntry, 0, len(d.chunks)+len(d.info))
+	out := d.ahead.Entries()
 	for i, ch := range d.chunks {
 		switch i {
 		case d.infoIdx:

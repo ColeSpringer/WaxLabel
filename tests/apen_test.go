@@ -221,6 +221,93 @@ func descriptorAPEFile(descLen uint32, audio int) []byte {
 	return b
 }
 
+// descriptorAPEStream is a 3.98+ Monkey's Audio stream of frames of the given sizes, each a multiple
+// of 4, behind its descriptor, header (73728 blocks a frame, 5000 in the last, 44.1 kHz stereo
+// 16-bit) and seek table, which places each from the stream's start; their bytes differ with seed.
+func descriptorAPEStream(seed int, sizes ...int) []byte {
+	const at = 52 + 24
+	b := make([]byte, at)
+	copy(b, "MAC ")
+	binary.LittleEndian.PutUint16(b[4:6], 3990)
+	binary.LittleEndian.PutUint32(b[8:12], 52)
+	binary.LittleEndian.PutUint32(b[12:16], 24)
+	binary.LittleEndian.PutUint32(b[16:20], uint32(4*len(sizes)))
+	h := b[52:at]
+	binary.LittleEndian.PutUint16(h[0:2], 2000)
+	binary.LittleEndian.PutUint32(h[4:8], 73728)
+	binary.LittleEndian.PutUint32(h[8:12], 5000)
+	binary.LittleEndian.PutUint32(h[12:16], uint32(len(sizes)))
+	binary.LittleEndian.PutUint16(h[16:18], 16)
+	binary.LittleEndian.PutUint16(h[18:20], 2)
+	binary.LittleEndian.PutUint32(h[20:24], 44100)
+	frame := at + 4*len(sizes)
+	for _, n := range sizes {
+		b = binary.LittleEndian.AppendUint32(b, uint32(frame))
+		frame += n
+	}
+	binary.LittleEndian.PutUint32(b[24:28], uint32(frame-at-4*len(sizes)))
+	for i := range frame - len(b) {
+		b = append(b, byte(i*7+i>>8+seed))
+	}
+	return b
+}
+
+// A Monkey's Audio stream cut short reads the frames it holds whole: a frame whose next one's seek
+// entry lies inside the audio, the last where the stated end does; a cut at a seek entry leaves the
+// frame ahead of it whole, as ffmpeg decodes it. It warns once, and a cut holding no whole frame is
+// still audio. A 3.98+ stream states its end; a legacy one states none, so its last frame, which its
+// seek entry places inside the file, reads whole. A tag a tagger appends past the cut changes nothing.
+func TestMonkeysAudioCutReadsItsWholeFrames(t *testing.T) {
+	desc := descriptorAPEStream(1, 1000, 1200, 800) // frames at 88, 1088, 2288, to 3088
+	legacy := legacyAPEStream(3, 1000, 1)           // frames at 44, 1044, 2044, to 3044
+	const frame, legacyFrame = 73728, 73728 * 4
+	for _, c := range []struct {
+		name    string
+		stream  []byte
+		tagged  bool
+		samples uint64
+		whole   int // the whole frames the warning names, -1 for none
+	}{
+		{"3.98, inside the seek table", desc[:80], false, 0, 0},
+		{"3.98, at the first seek entry", desc[:88], false, 0, 0},
+		{"3.98, inside the first frame", desc[:500], false, 0, 0},
+		{"3.98, at the second seek entry", desc[:1088], false, frame, 1},
+		{"3.98, inside the second frame", desc[:1500], false, frame, 1},
+		{"3.98, inside the second frame, then tagged", desc[:1500], true, frame, 1},
+		{"3.98, at the third seek entry", desc[:2288], false, 2 * frame, 2},
+		{"3.98, inside the last frame", desc[:2700], false, 2 * frame, 2},
+		{"3.98, one byte short of the end", desc[:3087], false, 2 * frame, 2},
+		{"3.98, whole", desc, false, 2*frame + 5000, -1},
+		{"3.98, whole, tagged", desc, true, 2*frame + 5000, -1},
+		{"legacy, inside the first frame", legacy[:500], false, 0, 0},
+		{"legacy, at the second seek entry", legacy[:1044], false, legacyFrame, 1},
+		{"legacy, inside the second frame", legacy[:1500], false, legacyFrame, 1},
+		{"legacy, inside the second frame, then tagged", legacy[:1500], true, legacyFrame, 1},
+		{"legacy, at the third seek entry", legacy[:2044], false, 2 * legacyFrame, 2},
+		{"legacy, inside the last frame", legacy[:2500], false, 2*legacyFrame + 1000, -1},
+		{"legacy, whole", legacy, false, 2*legacyFrame + 1000, -1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			src := c.stream
+			if c.tagged {
+				src = append(slices.Clone(src), apeTagText(map[string]string{"Title": "T"})...)
+			}
+			doc := mustParseBytes(t, src)
+			if got := doc.Properties().First().TotalSamples; got != c.samples {
+				t.Errorf("TotalSamples %d, want %d", got, c.samples)
+			}
+			w, _ := docWarning(doc, wl.WarnTruncatedAudio)
+			want := fmt.Sprintf("the Monkey's Audio header declares 3 frames, but the file holds %d whole", c.whole)
+			if n := countWarnings(doc, wl.WarnTruncatedAudio); c.whole < 0 && n > 0 || c.whole >= 0 && (n != 1 || !strings.HasPrefix(w.Message, want)) {
+				t.Errorf("warnings %v, want truncated-audio beginning %q, or none for -1 (%d)", doc.Warnings(), want, c.whole)
+			}
+			if hasWarning(doc, wl.WarnNoAudioFrames) || hasWarning(doc, wl.WarnTrailingBytes) {
+				t.Errorf("warnings %v, want the stream's bytes read as audio", doc.Warnings())
+			}
+		})
+	}
+}
+
 // A 3.98+ header follows the descriptor's declared length, so a 64-byte descriptor puts it at 64,
 // where it is read and where a tag edit leaves it; so does one past the parser's leading read.
 func TestMonkeysAudioHeaderAtTheDeclaredDescriptorLength(t *testing.T) {

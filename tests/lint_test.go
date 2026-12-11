@@ -479,20 +479,22 @@ func TestInheritedEncoderWarningNamesItsField(t *testing.T) {
 	}
 }
 
-// The encoder fix clears ENCODER, and with it the findings about the two values WebM held there.
+// The encoder fix clears ENCODER, and with it both stamps WebM holds there.
 func TestLintEncoderFindingsFixableWithTheStamp(t *testing.T) {
-	saw := map[string]bool{}
+	n := 0
 	for _, f := range mustParseFile(t, "../testdata/sample.webm").Lint() {
 		switch f.Code {
-		case "inherited-encoder", "conflicting-families", "single-valued-multi":
-			saw[f.Code] = true
-			if !f.Fixable {
-				t.Errorf("%s (%s) should read fixable", f.Code, f.Key)
+		case "inherited-encoder":
+			n++
+			if !f.Fixable || f.Key != tag.Encoder {
+				t.Errorf("%s (%s) should read fixable, keyed ENCODER", f.Code, f.Key)
 			}
+		case "conflicting-families", "single-valued-multi":
+			t.Errorf("%s (%s): the two stamps read as one ENCODER value", f.Code, f.Key)
 		}
 	}
-	if len(saw) != 3 {
-		t.Fatalf("the fixture should hold all three findings, saw %v", saw)
+	if n != 2 {
+		t.Fatalf("the fixture should hold two inherited-encoder findings, saw %d", n)
 	}
 }
 

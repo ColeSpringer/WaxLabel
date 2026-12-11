@@ -31,7 +31,8 @@ func FuzzParse(f *testing.F) {
 		sampleOggFLAC, notagsOggFLAC,
 		sampleMP3, sampleMP324, notagsMP3, sampleWAV, notagsWAV, sampleMP4, notagsMP4,
 		sampleMKA, sampleWebM, notagsMKA, chaptersMKA, sampleAIFF, notagsAIFF, sampleAIFC, sampleM4B,
-		sampleAAC, notagsAAC, sampleRF64, sampleWV, notagsWV, sampleAPE, notagsAPE, sampleWMA, notagsWMA, chaptersMPC,
+		sampleAAC, notagsAAC, sampleRF64, sampleWV, notagsWV, sampleAPE, notagsAPE, sampleWMA, notagsWMA, chaptersMPC, sv7MPC,
+		sv8Stereo, sv8Mono, sv8Pipe, sv8SilentTail,
 		// A QuickTime ".mp3" entry with its mdat ahead of the moov, and a WMA Lossless
 		// stream whose depth sits in the codec extra bytes.
 		mp3MOV, lossless24WMA,
@@ -43,6 +44,13 @@ func FuzzParse(f *testing.F) {
 			f.Add(b)
 		}
 	}
+	// Each container that owns no leading ID3v2 tag, behind the one mid3v2 writes.
+	for _, p := range []string{sampleWAV, sampleAIFF, sampleMKA, sampleMP4, sampleWMA} {
+		if b, err := os.ReadFile(p); err == nil {
+			f.Add(slices.Concat(mid3v2Tag(4, "Title", "Artist"), b))
+		}
+	}
+	f.Add(slices.Concat(mid3v2Tag(4, "Title", "Artist"), mp4FragAAC()))         // a fragmented MP4 behind it
 	f.Add([]byte("ID3\x03\x00\x00\x00\x00\x00\x7f"))                            // ID3v2.3 header claiming 127 body bytes it lacks
 	f.Add(append([]byte("ID3\x04\x00\x00\x00\x00\x00\x10"), []byte("TIT2")...)) // truncated v2.4 frame
 	f.Add([]byte("\xff\xfb\x90\x00"))                                           // bare MPEG-1 Layer 3 frame header, no body
@@ -248,6 +256,28 @@ func FuzzParse(f *testing.F) {
 	for _, scoped := range scopedMatroska() {
 		f.Add(scoped)
 	}
+	// Matroska blocks the length walk counts, whole and cut inside the last, sized and of unknown size.
+	for _, unknown := range []bool{false, true} {
+		data := opusFile(unknown)
+		f.Add(data)
+		f.Add(data[:len(data)-30])
+	}
+	// Every lacing of MP3 under header removal, Vorbis laced, and an E-AC-3 track beside video.
+	{
+		mp3 := mkvPacket(417, mp3Head...)[2:]
+		f.Add(testfile.AudioFile(0, 0, [][]byte{testfile.AudioTrack(1, "A_MPEG/L3", 44100, 2, 0, testfile.HeaderRemoval(mp3Head[:2]))},
+			testfile.Cluster(0, testfile.SimpleBlock(1, 0, testfile.XiphLacing, mp3, mp3), testfile.SimpleBlock(1, 52, testfile.EBMLLacing, mp3, mp3[:300], mp3),
+				testfile.SimpleBlock(1, 130, testfile.FixedLacing, mp3, mp3))))
+		f.Add(testfile.AudioFile(0, 100, [][]byte{testfile.AudioTrack(1, "A_VORBIS", 44100, 2, 0, testfile.El(testfile.IDCodecPrivate, vorbisPrivate()))},
+			testfile.Cluster(0, testfile.SimpleBlock(1, 0, testfile.XiphLacing, mkvPacket(300, 0x02), mkvPacket(20, 0x00), mkvPacket(20, 0x02)))))
+		video := testfile.El(testfile.IDTrackEntry, testfile.Uint(testfile.IDTrackNumber, 1), testfile.Uint(testfile.IDTrackType, testfile.TrackVideo))
+		f.Add(testfile.AudioFile(0, 100, [][]byte{video, testfile.AudioTrack(2, "A_EAC3", 48000, 2, 0, testfile.Uint(testfile.IDDefaultDuration, 32000000))},
+			testfile.Cluster(0, testfile.SimpleBlock(1, 0, testfile.NoLacing, make([]byte, 64)), testfile.BlockGroup(testfile.BlockBody(2, 0, testfile.NoLacing, make([]byte, 64)),
+				testfile.Uint(testfile.IDBlockDuration, 32), testfile.Int(testfile.IDDiscardPadding, 1000000)))))
+		// HE-AACv2 frames under a config that leaves parametric stereo to them, as mkvmerge muxes ADTS.
+		f.Add(testfile.AudioFile(0, 0, [][]byte{testfile.AudioTrack(1, "A_AAC", 24000, 1, 0, testfile.El(testfile.IDCodecPrivate, []byte{0x13, 0x08, 0x56, 0xe5, 0x98}))},
+			testfile.Cluster(0, testfile.SimpleBlock(1, 0, testfile.XiphLacing, adtsBlocks(f, "../testdata/heaac_v2.aac", 4)...))))
+	}
 	f.Add([]byte("\x1a\x45\xdf\xa3\x84\x42\x82\x81m"))                                                                                    // EBML magic + truncated DocType
 	f.Add([]byte("\x1a\x45\xdf\xa3\xff"))                                                                                                 // EBML magic, unknown-size header
 	f.Add([]byte("\x1a\x45\xdf\xa3\x80\x18\x53\x80\x67\xff"))                                                                             // empty EBML header + unknown-size Segment
@@ -337,6 +367,9 @@ func FuzzParse(f *testing.F) {
 		f.Add(slices.Concat(testfile.OggPage(2, 0, 7, 0, []byte("fishead\x00\x03\x00")), ogg, testfile.OggPage(4, 0, 7, 1, nil)))
 		f.Add(oggCutFirstPage(ogg))                   // bytes ahead of the first page shaped as one beginning a stream
 		f.Add(slices.Concat(forgedVorbisPage(), ogg)) // a page beginning a stream, its checksum failing, ahead of the first
+		if opus, err := os.ReadFile(sampleOpus); err == nil {
+			f.Add(slices.Concat(ogg, opus[:len(opus)-100], ogg[:pages[1].off+10])) // a chain of three links, its second cut short ahead of the third, the file ending in the third's header pages
+		}
 		// Opus whose bytes among its header pages are shaped as a page of the stream that a header
 		// rebuild could complete, ahead of an ID3v1 tag, with its OpusHead or one of 16 bytes; and Opus
 		// behind a page beginning a stream whose lacing values overstate it past a page continuing it.
@@ -536,7 +569,36 @@ func FuzzParse(f *testing.F) {
 		copy(damaged[first:], make([]byte, 32))
 		f.Add(damaged)
 		f.Add(slices.Concat(declaring(overrunningTag(3, 30), third), damaged))
+		f.Add(wv[:third-100]) // cut inside the second block
 	}
+	f.Add([]byte("ID3\x040A\x00\x00\x00$0wvpk0\x00\x00\x00\x10\x04000000000k00000000wvpk0000\x10\x0400000000000$0wvpk0w")) // WavPack behind a stray tag, its blocks cut
+	f.Add(descriptorAPEStream(1, 1000, 1200, 800)[:1500])                                                                  // Monkey's Audio cut inside its second frame
+	f.Add(legacyAPEStream(3, 1000, 1)[:1500])                                                                              // pre-3.98 Monkey's Audio cut inside its second frame
+	if b, err := os.ReadFile(sv7MPC); err == nil {
+		f.Add(b[:6000]) // SV7 cut inside a frame
+	}
+	if b, err := os.ReadFile(sv8Stereo); err == nil {
+		f.Add(b[:49])    // SV8 cut behind its first audio packet's header
+		f.Add(b[:1500])  // SV8 cut inside its third frame
+		f.Add(b[:15829]) // SV8 cut a byte short of its first audio packet's end
+	}
+	if b, err := os.ReadFile(sv8Pipe); err == nil {
+		f.Add(b[:4000]) // SV8 written to a pipe, cut inside its audio packet
+	}
+	if b, err := os.ReadFile(sampleWMA); err == nil {
+		f.Add(b[:sampleWMAPackets+5*sampleWMAPacketLen+1000]) // WMA cut inside a packet
+	}
+	// MP4 lengths: ffmpeg's fragmented layouts, whole and cut, a faststart file cut, and truns of
+	// default samples declaring 2^32-1.
+	for _, data := range [][]byte{mp4FragAAC(), mp4Frag300(), mp4Hybrid(), mp4Ismv()} {
+		f.Add(data)
+		f.Add(data[:len(data)*2/3])
+	}
+	if fs, _, _ := mp4Faststart(); len(fs) > 0 {
+		f.Add(fs[:len(fs)*6/10])
+	}
+	f.Add(mp4HugeRun(false, 1))
+	f.Add(mp4HugeRun(true, 1))
 	f.Add([]byte{})
 	f.Add(flacCommentPictureSeed()) // FLAC with a base64 METADATA_BLOCK_PICTURE comment (regression)
 	// Owned comments nothing reads: a time that does not parse, a repeated chapter, a stray title,

@@ -118,7 +118,8 @@ ID3v1/Lyrics3/APEv2/stray-ID3 even where one holds the only copy of a value: the
 and `--strict` refuses the write. A strip whose output would not read back with the same audio,
 or could lose some, is refused. On WAV and AIFF it moves the LIST/INFO and
 native text chunk values into the ID3 chunk and removes those chunks, with the same warning
-for a value or item that cannot move.
+for a value or item that cannot move; `lint --fix` removes a redundant leading ID3v2 ahead of
+them alone.
 
 Read commands accept `-` for stdin. `dump`, `verify`, `lint`, `plan`, and `set`
 walk directories with `--recursive`. Format comes from leading bytes, not extension,
@@ -174,15 +175,15 @@ status the work earned.
 | Ogg Vorbis / Opus | read/write | Vorbis comments, `METADATA_BLOCK_PICTURE`, `CHAPTERxxx`, `SYNCEDLYRICS` (LRC). Opus also has `OpusHead` output gain (`--output-gain`); rebases `R128_TRACK_GAIN`/`R128_ALBUM_GAIN` per RFC 7845. Leading ID3v2, trailing ID3v1, APEv2 and Lyrics3 as legacy. Chained and multiplexed files are read-only, and a chained file has no essence digest. |
 | Ogg FLAC (`.oga`) | read/write | Vorbis comments, chapters, legacy tags and read-only cases as above; cover art is a native FLAC `PICTURE` block, not a comment. |
 | MP3 | read/write | ID3v2 (`CHAP`/`CTOC`, `SYLT`); new tags are ID3v2.3. Trailing ID3v1, APEv2 and Lyrics3 as legacy. |
-| WAV / RF64 / BW64 | read/write | RIFF LIST/INFO plus embedded `id3 `; chunks preserved. RF64/BW64 form kept on save-back; `ds64` recomputed. |
-| MP4 / M4A / M4B / MOV | read/write | iTunes `ilst`, `mdta` keys (ffmpeg `+use_metadata_tags`, and the `moov.meta` store Apple's recorders write), classic `moov.udta` text, cover art, Nero `chpl` chapters and the QuickTime chapter track (the text or subtitle track a `chap` reference names, in any track). Fragmented MP4 (`moof`) is read-only; `moov` with `mvex` but no fragment writes normally. |
-| Matroska / WebM | read/write | Scoped SimpleTags, segment title, attachments, default-edition chapters. Tags of an attachment, chapter, edition or video track stay out of the file's tags. Beside a `TITLE` at level 40 or under, the album-level `TITLE` and `ARTIST` are `ALBUM` and `ALBUMARTIST`. Attachments an edit keeps are copied verbatim. WebM cannot write cover attachments or hidden/disabled chapter flags. |
+| WAV / RF64 / BW64 | read/write | RIFF LIST/INFO plus embedded `id3 `; chunks preserved. RF64/BW64 form kept on save-back; `ds64` recomputed. Leading ID3v2 (what `mid3v2` puts ahead of any file) as legacy. |
+| MP4 / M4A / M4B / MOV | read/write | iTunes `ilst`, `mdta` keys (ffmpeg `+use_metadata_tags`, and the `moov.meta` store Apple's recorders write), classic `moov.udta` text, cover art, Nero `chpl` chapters and the QuickTime chapter track (the text or subtitle track a `chap` reference names, in any track). Fragmented MP4 (`moof`) is read-only, but for a `--legacy strip` of a leading ID3v2; `moov` with `mvex` but no fragment writes normally. Leading ID3v2 as legacy: the file reads as it did without it, its offsets counted from the first box; where a sample table or a fragment's base data offset places the audio, players that count from the start of the file misread it until `--legacy strip` removes the tag (fragments based on their `moof`, as ffmpeg's `default_base_moof`, `dash` and `cmaf` write them, play either way). |
+| Matroska / WebM | read/write | Scoped SimpleTags, segment title, attachments, default-edition chapters. Tags of an attachment, chapter, edition or video track stay out of the file's tags. Beside a `TITLE` at level 40 or under, the album-level `TITLE` and `ARTIST` are `ALBUM` and `ALBUMARTIST`. Attachments an edit keeps are copied verbatim. WebM cannot write cover attachments or hidden/disabled chapter flags. Leading ID3v2 as legacy. |
 | AAC (ADTS) | read/write | Front ID3v2 (new tags ID3v2.4) plus ADTS frames. HE-AAC reports played rate, channels, and profile from frames when the header cannot. Trailing ID3v1, APEv2 and Lyrics3 as legacy. |
-| AIFF / AIFF-C | read/write | Native text chunks plus embedded `ID3 `; chunks preserved. |
+| AIFF / AIFF-C | read/write | Native text chunks plus embedded `ID3 `; chunks preserved. Leading ID3v2 as legacy. |
 | WavPack | read/write | APEv2. Pictures are `Cover Art (<role>)` items, one per role: taggers agree on the front and back names only, so the other roles follow the convention Mp3tag and Kid3 write, and the names TagLib# and foobar2000 write are read too. Leading ID3v2, trailing ID3v1 and Lyrics3 as legacy. |
 | Monkey's Audio | read/write | APEv2 and legacy tags as above; SV3.98+ and older inline header both read. |
 | Musepack | read/write | APEv2 for SV7 and SV8. SV8 chapter packets read and preserved, not written. Leading ID3v2, trailing ID3v1 and Lyrics3 as legacy. |
-| WMA / ASF | read-only | Content Description, `WM/*`, `WM/Picture`, Marker Object chapters. No ASF writes. |
+| WMA / ASF | read-only | Content Description, `WM/*`, `WM/Picture`, Marker Object chapters; a leading ID3v2 as legacy. No ASF writes. |
 
 When `set` authors a structural edit a format cannot store (cover art on WebM,
 chapters with no chapter store), it drops that item with a warning and applies the
@@ -265,6 +266,7 @@ MIT.
 
 ## Acknowledgements
 
-Mutagen, TagLib, bogem/id3v2, sentriz/go-taglib, and libogg influenced design and
-test cross-checks. Implementation follows public specifications and does not copy
-their code.
+Mutagen, TagLib, bogem/id3v2, sentriz/go-taglib, libogg, and libmpcdec influenced
+design and test cross-checks; lengths follow what ffmpeg, mpg123 and libmpcdec play.
+Implementation follows public specifications and does not copy their code; the
+Musepack SV8 frame syntax is reimplemented from libmpcdec's definition of it.

@@ -286,6 +286,54 @@ func TestWMAParse(t *testing.T) {
 	}
 }
 
+// sample.wma's layout: its Data Object's packets start at 854, 3200 bytes each, 9 of them, playing
+// 1500 ms.
+const sampleWMAPackets, sampleWMAPacketLen = 854, 3200
+
+// A WMA cut short, its Data Object running past the end of the file, reads the bytes the file holds
+// as audio and the span of its whole packets as its length: from the first's send time to the last's
+// send time plus its duration (sample.wma's fifth ends at 882 ms, its fourth at 696). A cut inside the
+// first packet holds none, and one of a variable packet size keeps the play duration. Each warns once;
+// the whole file reads its play duration with no warning.
+func TestWMACutReadsItsWholePackets(t *testing.T) {
+	data := readFixture(t, sampleWMA)
+	variable := slices.Clone(data)
+	props, _ := hexBytes(guidFilePropsHex)
+	at := bytes.Index(variable, props) + 24 + 68 // the minimum packet size
+	binary.LittleEndian.PutUint32(variable[at:], sampleWMAPacketLen-1)
+	for _, c := range []struct {
+		name string
+		file []byte
+		at   int
+		want time.Duration
+	}{
+		{"at the end of the fifth packet", data, sampleWMAPackets + 5*sampleWMAPacketLen, 882 * time.Millisecond},
+		{"at the end of the fourth packet", data, sampleWMAPackets + 4*sampleWMAPacketLen, 696 * time.Millisecond},
+		{"inside the sixth packet", data, sampleWMAPackets + 5*sampleWMAPacketLen + 1000, 882 * time.Millisecond},
+		{"inside the first packet", data, sampleWMAPackets + 1000, 0},
+		{"a variable packet size", variable, sampleWMAPackets + 5*sampleWMAPacketLen, 1500 * time.Millisecond},
+		{"whole", data, len(data), 1500 * time.Millisecond},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, c.file[:c.at])
+			tr := doc.Properties().First()
+			if tr.Duration != c.want || tr.TotalSamples != uint64(c.want.Seconds()*44100) {
+				t.Errorf("Duration %v, TotalSamples %d; want %v", tr.Duration, tr.TotalSamples, c.want)
+			}
+			want := 1
+			if c.at == len(data) {
+				want = 0
+			}
+			if n := countWarnings(doc, wl.WarnTruncatedAudio); n != want || hasWarning(doc, wl.WarnNoAudioFrames) {
+				t.Errorf("warnings %v, want %d truncated-audio, no no-audio", doc.Warnings(), want)
+			}
+			if got := nativeSize(doc, "data"); got != c.at-sampleWMAPackets {
+				t.Errorf("native view %+v, want the %d bytes of packets the file holds", doc.Native().Describe(), c.at-sampleWMAPackets)
+			}
+		})
+	}
+}
+
 // read-only contract: the refusal is the format sentinel (exit 3), not the unsupported-tag one,
 // which is documented as "a tag exists that this version cannot model" and would misdescribe WMA.
 func TestWMAWriteRefused(t *testing.T) {
@@ -616,16 +664,18 @@ func TestWMAOverlongLengthsRejected(t *testing.T) {
 	})
 }
 
-// Data Object's declared length is what bounds the audio extent, and it is an unvalidated uint64.
-func TestWMADataObjectLengthRejected(t *testing.T) {
+// Data Object's declared length is what bounds the audio extent, and it is an unvalidated uint64. One
+// past the end of the file, however far, is a cut: the extent is the bytes the file holds, which hash
+// as the whole object does, and the file warns. One past the int64 range leaves the extent unknown.
+func TestWMADataObjectLengthPastTheFile(t *testing.T) {
 	props := asfStreamProperties(0x0161, 2, 44100, 16)
 	good := asfFileWithData(asfDataObject(bytes.Repeat([]byte{0xA5}, 128)), props)
-	hash := func(t *testing.T, b []byte) error {
+	hash := func(t *testing.T, b []byte) (wl.AudioDigest, error) {
 		t.Helper()
-		_, err := mustParseBytes(t, b).HashAudioEssence(context.Background(), wl.WithHashSource(wl.BytesSource(b)))
-		return err
+		return mustParseBytes(t, b).HashAudioEssence(context.Background(), wl.WithHashSource(wl.BytesSource(b)))
 	}
-	if err := hash(t, good); err != nil {
+	want, err := hash(t, good)
+	if err != nil {
 		t.Fatalf("a well-formed Data Object should hash: %v", err)
 	}
 
@@ -636,8 +686,12 @@ func TestWMADataObjectLengthRejected(t *testing.T) {
 	}
 	overlong := slices.Clone(good)
 	binary.LittleEndian.PutUint64(overlong[sizeAt:sizeAt+8], math.MaxInt64-1)
+	if got, err := hash(t, overlong); err != nil || !got.Equal(want) || !hasWarning(mustParseBytes(t, overlong), wl.WarnTruncatedAudio) {
+		t.Errorf("hash %v, err %v; want the bytes the file holds hashed, and truncated-audio", got, err)
+	}
 
-	err := hash(t, overlong)
+	binary.LittleEndian.PutUint64(overlong[sizeAt:sizeAt+8], math.MaxUint64)
+	_, err = hash(t, overlong)
 	if !errors.Is(err, waxerr.ErrInvalidData) {
 		t.Fatalf("err = %v, want ErrInvalidData", err)
 	}

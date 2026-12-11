@@ -114,7 +114,12 @@ func codedNumber(v uint64) []byte {
 // synthTailFrame builds one 16-bit stereo frame of block constant samples,
 // with an explicit 16-bit block size, 44.1 kHz rate code, and valid CRCs.
 func synthTailFrame(num uint64, block int, variable bool, val uint16) []byte {
-	fr := []byte{0xFF, 0xF8, 0x79, 0x18}
+	return synthRateFrame(num, block, variable, val, 9)
+}
+
+// synthRateFrame is synthTailFrame with the sample-rate code rate.
+func synthRateFrame(num uint64, block int, variable bool, val uint16, rate byte) []byte {
+	fr := []byte{0xFF, 0xF8, 0x70 | rate, 0x18}
 	if variable {
 		fr[1] |= 1
 	}
@@ -231,7 +236,8 @@ func TestAudioEnd(t *testing.T) {
 		{name: "noisy junk", audio: slices.Concat(clean, noisyJunk), si: si, want: len(clean)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			end, ws, err := audioEnd(context.Background(), core.BytesSource(tc.audio), 0, int64(len(tc.audio)), tc.si, bits.DefaultLimits.MaxAllocBytes)
+			w, err := audioEnd(context.Background(), core.BytesSource(tc.audio), 0, int64(len(tc.audio)), tc.si, false, bits.DefaultLimits.MaxAllocBytes)
+			end, ws := w.end, w.warnings
 			if err != nil {
 				t.Fatalf("audioEnd: %v", err)
 			}
@@ -246,6 +252,120 @@ func TestAudioEnd(t *testing.T) {
 			}
 			if len(ws) != 1 || ws[0].Code != core.WarnTruncatedAudio || !strings.Contains(ws[0].Message, "STREAMINFO") {
 				t.Fatalf("want one truncated-audio warning naming STREAMINFO, got %v", ws)
+			}
+		})
+	}
+}
+
+// synthBodyFrame builds one 16-bit stereo fixed-strategy frame of block samples whose body is
+// body, with valid CRCs: the walk reads only the header and the CRC-16, never the subframes.
+func synthBodyFrame(num uint64, block int, body []byte) []byte {
+	fr := []byte{0xFF, 0xF8, 0x79, 0x18}
+	fr = append(fr, codedNumber(num)...)
+	fr = append(fr, byte((block-1)>>8), byte(block-1))
+	fr = append(fr, crc8(0, fr))
+	fr = append(fr, body...)
+	c := crc16(0, fr)
+	return append(fr, byte(c>>8), byte(c))
+}
+
+// A STREAMINFO that states no total, as a pipe-writing encoder leaves it (0, or a count it never
+// finished, with an all-zero MD5 and a minimum frame size of 0), or more than the frames hold, reads
+// what the frames hold: the last frame's end where its CRC-16 places it at the end of the audio, else
+// its first sample, the frame cut. A short stated total warns how many samples the frames hold, a
+// cut last frame warns with no total, and the audio end is what the walk placed before.
+func TestFrameSamples(t *testing.T) {
+	const total, block = 44100, 4608
+	stated := fixtureInfo()
+	zero, over := stated, stated
+	zero.TotalSamples, over.TotalSamples = 0, 0x3FFFFFFF
+	clean := synthTailAudio(total, block, false, 0x1234)
+	cleanVar := synthTailAudio(total, block, true, 0x1234)
+	whole8, last := frameOffset(clean, stated, 8), frameOffset(clean, stated, 9)
+	single := synthTailFrame(0, 2000, false, 0x1234)
+
+	// A well-formed header for frame 500 spelled inside the last frame's body: it chains into no
+	// frame before it, so the frame it sits in stays the last.
+	spelled := []byte{0xFF, 0xF8, 0x79, 0x18}
+	spelled = append(spelled, codedNumber(500)...)
+	spelled = append(spelled, byte((block-1)>>8), byte((block-1)&0xFF))
+	spelled = append(spelled, crc8(0, spelled))
+	body := slices.Concat(bytes.Repeat([]byte{0x55}, 40), spelled, bytes.Repeat([]byte{0x55}, 40))
+	withSpelled := slices.Concat(clean[:last], synthBodyFrame(9, total-9*block, body))
+
+	// The last frame's body places a zero CRC-16 residue 42 bytes in, as one cut frame in 65536
+	// bytes does; the file is cut 3 bytes past it.
+	hdr := synthBodyFrame(9, total-9*block, nil)
+	head := slices.Concat(hdr[:len(hdr)-2], bytes.Repeat([]byte{0x37}, 40))
+	c := crc16(0, head)
+	head = append(head, byte(c>>8), byte(c))
+	residueCut := slices.Concat(clean[:last], head, bytes.Repeat([]byte{0x37}, 3))
+
+	// Frames at 48 kHz after the 44.1 kHz ones, as a stream that changes its rate holds: the walk
+	// reads no header of theirs, so it cannot count them.
+	var rerated []byte
+	for n := range 4 {
+		rerated = append(rerated, synthRateFrame(uint64(10+n), block, false, 0x1234, 10)...)
+	}
+	changing := slices.Concat(clean, rerated)
+	more := stated
+	more.TotalSamples = 100000
+
+	const cutFrame = "the last FLAC frame declares more audio"
+	short := func(m int) string {
+		return fmt.Sprintf("STREAMINFO declares %d samples, but the frames hold %d; file may be truncated", total, m)
+	}
+	for _, tc := range []struct {
+		name       string
+		audio      []byte
+		si         core.AudioTrack
+		unfinished bool
+		end        int // where the audio ends, -1 when the walk cannot tell
+		samples    uint64
+		warn       string // how the one truncated-audio warning begins, "" for none
+	}{
+		{name: "total 0, whole", audio: clean, si: zero, end: -1, samples: total},
+		{name: "total 0, whole variable", audio: cleanVar, si: zero, end: -1, samples: total},
+		{name: "total 0, trailing zeros", audio: filled(clean, 0, 4096), si: zero, end: -1, samples: total},
+		{name: "total 0, one frame", audio: single, si: zero, end: -1, samples: 2000},
+		{name: "total 0, one frame cut", audio: single[:len(single)-3], si: zero, end: -1, samples: 0, warn: cutFrame},
+		{name: "total 0, cut at a frame boundary", audio: clean[:whole8], si: zero, end: -1, samples: 8 * block},
+		{name: "total 0, cut inside the last frame", audio: clean[:len(clean)-5], si: zero, end: -1, samples: 9 * block, warn: cutFrame},
+		{name: "total 0, cut inside a frame header", audio: clean[:whole8+3], si: zero, end: -1, samples: 8 * block, warn: cutFrame},
+		{name: "total 0, a header spelled in the last frame", audio: withSpelled, si: zero, end: -1, samples: total},
+		{name: "total 0, cut past a zero residue", audio: residueCut, si: zero, end: -1, samples: 9 * block, warn: cutFrame},
+		{name: "total 0, frames at another rate after", audio: changing, si: zero, end: -1, samples: 0},
+		{name: "stated more, frames at another rate after", audio: changing, si: more, end: len(changing), samples: 100000},
+		{name: "unfinished overstated, whole", audio: clean, si: over, unfinished: true, end: len(clean), samples: total},
+		{name: "unfinished overstated, cut at a frame boundary", audio: clean[:whole8], si: over, unfinished: true, end: whole8, samples: 8 * block},
+		{name: "unfinished overstated, cut inside the last frame", audio: clean[:len(clean)-5], si: over, unfinished: true, end: len(clean) - 5, samples: 9 * block, warn: cutFrame},
+		{name: "unfinished overstated, a header spelled in the last frame", audio: withSpelled, si: over, unfinished: true, end: len(withSpelled), samples: total},
+		{name: "unfinished overstated, cut past a zero residue", audio: residueCut, si: over, unfinished: true, end: len(residueCut), samples: 9 * block, warn: cutFrame},
+		{name: "unfinished, total right, whole", audio: clean, si: stated, unfinished: true, end: len(clean), samples: total},
+		{name: "unfinished, total right, cut inside the last frame", audio: clean[:len(clean)-5], si: stated, unfinished: true, end: len(clean) - 5, samples: 9 * block, warn: cutFrame},
+		{name: "stated, whole", audio: clean, si: stated, end: len(clean), samples: total},
+		{name: "stated, cut at a frame boundary", audio: clean[:whole8], si: stated, end: whole8, samples: 8 * block, warn: short(8 * block)},
+		{name: "stated, cut inside the last frame", audio: clean[:len(clean)-5], si: stated, end: len(clean) - 5, samples: 9 * block, warn: short(9 * block)},
+		{name: "stated, cut inside a frame header", audio: clean[:whole8+3], si: stated, end: whole8 + 3, samples: 8 * block, warn: short(8 * block)},
+		{name: "stated overstated, whole", audio: clean, si: over, end: len(clean), samples: total,
+			warn: fmt.Sprintf("STREAMINFO declares %d samples, but the frames hold %d; file may be truncated", 0x3FFFFFFF, total)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, err := audioEnd(context.Background(), core.BytesSource(tc.audio), 0, int64(len(tc.audio)), tc.si, tc.unfinished, bits.DefaultLimits.MaxAllocBytes)
+			if err != nil {
+				t.Fatalf("audioEnd: %v", err)
+			}
+			if w.end != int64(tc.end) {
+				t.Errorf("audio end = %d, want %d", w.end, tc.end)
+			}
+			if w.samples != tc.samples {
+				t.Errorf("samples = %d, want %d", w.samples, tc.samples)
+			}
+			switch {
+			case tc.warn == "" && len(w.warnings) != 0:
+				t.Errorf("want no warnings, got %v", w.warnings)
+			case tc.warn != "" && (len(w.warnings) != 1 || w.warnings[0].Code != core.WarnTruncatedAudio || !strings.HasPrefix(w.warnings[0].Message, tc.warn)):
+				t.Errorf("want one truncated-audio warning beginning %q, got %v", tc.warn, w.warnings)
 			}
 		})
 	}
@@ -282,7 +402,8 @@ func TestAudioEndZerosBeyondCap(t *testing.T) {
 		{"nothing but zeros", make([]byte, 100<<10), defaultLimit, -1, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			end, ws, err := audioEnd(context.Background(), core.BytesSource(tc.audio), 0, int64(len(tc.audio)), si, tc.limit)
+			w, err := audioEnd(context.Background(), core.BytesSource(tc.audio), 0, int64(len(tc.audio)), si, false, tc.limit)
+			end, ws := w.end, w.warnings
 			if err != nil {
 				t.Fatalf("audioEnd: %v", err)
 			}
@@ -312,7 +433,7 @@ func TestAudioEndRefusesOverTheLimit(t *testing.T) {
 		{"window step", filled(clean, 0x4A, 100<<10), 64 << 10},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, _, err := audioEnd(context.Background(), core.BytesSource(tc.audio), 0, int64(len(tc.audio)), fixtureInfo(), tc.limit)
+			_, err := audioEnd(context.Background(), core.BytesSource(tc.audio), 0, int64(len(tc.audio)), fixtureInfo(), false, tc.limit)
 			if !errors.Is(err, waxerr.ErrSizeTooLarge) {
 				t.Errorf("err = %v, want declared size too large", err)
 			}
@@ -361,7 +482,7 @@ func TestAudioEndFailedRead(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &counting{r: core.BytesSource(tc.audio), fail: tc.fail}
-			_, _, err := audioEnd(context.Background(), src, 0, int64(len(tc.audio)), fixtureInfo(), bits.DefaultLimits.MaxAllocBytes)
+			_, err := audioEnd(context.Background(), src, 0, int64(len(tc.audio)), fixtureInfo(), false, bits.DefaultLimits.MaxAllocBytes)
 			if !errors.Is(err, syscall.EIO) || errors.Is(err, waxerr.ErrInvalidData) {
 				t.Errorf("err = %v, want the read's own failure", err)
 			}
@@ -371,8 +492,8 @@ func TestAudioEndFailedRead(t *testing.T) {
 		})
 	}
 	src := core.BytesSource(clean)
-	if end, ws, err := audioEnd(context.Background(), src, 0, int64(len(clean))+100, fixtureInfo(), bits.DefaultLimits.MaxAllocBytes); end != -1 || len(ws) != 0 || err != nil {
-		t.Errorf("a boundary past the end of the file: %d, %v, %v; want -1 and no error", end, ws, err)
+	if w, err := audioEnd(context.Background(), src, 0, int64(len(clean))+100, fixtureInfo(), false, bits.DefaultLimits.MaxAllocBytes); w.end != -1 || len(w.warnings) != 0 || err != nil {
+		t.Errorf("a boundary past the end of the file: %d, %v, %v; want -1 and no error", w.end, w.warnings, err)
 	}
 }
 
@@ -398,7 +519,7 @@ func TestAudioEndBoundsItsReads(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			src := &counting{r: core.BytesSource(tc.audio)}
-			if _, _, err := audioEnd(context.Background(), src, 0, int64(len(tc.audio)), fixtureInfo(), tc.limit); err != nil {
+			if _, err := audioEnd(context.Background(), src, 0, int64(len(tc.audio)), fixtureInfo(), false, tc.limit); err != nil {
 				t.Fatalf("audioEnd: %v", err)
 			}
 			if src.reads != tc.reads || src.bytes != tc.bytes {
@@ -433,7 +554,7 @@ func TestAudioEndChecksTheContext(t *testing.T) {
 			if tc.cancel == 0 {
 				cancel()
 			}
-			_, _, err := audioEnd(ctx, src, 0, int64(len(tc.audio)), fixtureInfo(), bits.DefaultLimits.MaxAllocBytes)
+			_, err := audioEnd(ctx, src, 0, int64(len(tc.audio)), fixtureInfo(), false, bits.DefaultLimits.MaxAllocBytes)
 			if !errors.Is(err, context.Canceled) {
 				t.Errorf("err = %v, want the context's", err)
 			}

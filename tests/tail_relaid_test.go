@@ -19,9 +19,9 @@ import (
 // Musepack files whose tail, laid out as a rewrite lays it out, reads with other tags. FuzzParse
 // found them.
 var (
-	// SV8 whose audio ends in the first 17 bytes of an APE footer; the 15 trailing bytes behind
-	// its tag complete it once a rewrite moves them ahead of the tag.
-	relaidJoin = []byte("MPCKSH\x0f0000\x08B000000000000000000000APETAGEX0000 \x00\x00\x000\x01\x00\x00\x00000000000\x000APETAGEX\xd0\x07\x00\x00/\x00\x00\x00\x01\x00\x00\x00000A00000000000000A00000000")
+	// SV8 of a frame whose audio ends in the first 17 bytes of an APE footer; the 15 trailing bytes
+	// behind its tag complete it once a rewrite moves them ahead of the tag.
+	relaidJoin = []byte("MPCKSH\x0f0000\x08B00\x10000AP\x04\x0f000000000000000APETAGEX0000 \x00\x00\x000\x01\x00\x00\x00000000000\x000APETAGEX\xd0\x07\x00\x00/\x00\x00\x00\x01\x00\x00\x00000A00000000000000A00000000")
 	// SV7 whose duplicate tag overlaps by a byte an older one, which the audio then holds; a
 	// rewrite drops the duplicate.
 	relaidOverlap = slices.Concat([]byte("MP+\x07\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00Title\x00aAPETAGEX\xd0\x07\x00\x00/\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00Title\x00bAPETAGEX\xd0\x07\x00\x00/\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"),

@@ -104,9 +104,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 	ws, essence := d.layout.Project(media, d.firstFrameOff, "after the ADTS stream")
 	warnings = id3.WarnJoinedTags(append(warnings, ws...), walk.tags, "ADTS")
-	// Audio that ends before the tags at the end and before the first walk's claim ends at a tag found
-	// inside a frame, which the tag cut unless the walk without the tag goes on after it.
-	if d.layout.Start < peeled && claim > d.layout.Start && (walk.cut || walk.stop <= d.layout.Start) {
+	// Audio that ends before the first walk's claim ends at the end of the file, a tag at the end, or a
+	// tag found inside a frame, which cut it unless the walk without the tag goes on after it.
+	if claim > d.layout.Start && (walk.cut || walk.stop <= d.layout.Start) {
 		warnings = core.WarnTruncated(warnings, fmt.Sprintf("the last ADTS frame, by %d byte(s),", claim-d.layout.Start))
 	}
 	if headed {

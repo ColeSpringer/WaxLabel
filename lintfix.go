@@ -1,6 +1,9 @@
 package waxlabel
 
-import "github.com/colespringer/waxlabel/tag"
+import (
+	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/tag"
+)
 
 // LintFix is the safe remediation from lint findings: tag patch and write
 // options that clear what can be cleared without data loss. Only the encoder
@@ -20,8 +23,10 @@ type LintFix struct {
 //     ([WithLegacyPolicy] [LegacyStrip]) only when fully redundant with the
 //     canonical set: a key, a value under a shared key, or opaque content that
 //     only a legacy container holds keeps it, as does a codec that refuses the
-//     strip. An explicit [LegacyStrip] strips whatever values they alone hold,
-//     with a warning; this plan never triggers it.
+//     strip. Ahead of a WAV, AIFF, Matroska or MP4 the stray tag goes alone: a
+//     WAV's LIST/INFO and an AIFF's text chunks stay as they are. An explicit
+//     [LegacyStrip] strips whatever values they alone hold, with a warning; this
+//     plan never triggers it.
 //
 // The fix is planned for a file that refuses every write too, so that preparing
 // it reports the refusal; [Finding.Fixable] is false there. On a file only a
@@ -52,7 +57,14 @@ func (d *Document) lintFixOf(fix safeFix) LintFix {
 		out.Options = append(out.Options, WithStripEncoderStamp())
 	}
 	if fix.stripLegacy {
-		out.Options = append(out.Options, WithLegacyPolicy(LegacyStrip))
+		out.Options = append(out.Options, WithLegacyPolicy(LegacyStrip), withLeadingStripOnly())
 	}
 	return out
+}
+
+// withLeadingStripOnly narrows the strip of a container that owns no ID3v2 tag at its start to the
+// stray tag ahead of it ([core.WriteOptions.LeadingStripOnly]): a WAV's LIST/INFO and an AIFF's
+// text chunks, which a strip asked for by hand moves into an ID3 chunk, stay as they are.
+func withLeadingStripOnly() WriteOption {
+	return func(o *core.WriteOptions) { o.LeadingStripOnly = true }
 }

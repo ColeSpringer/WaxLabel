@@ -15,8 +15,14 @@ import (
 )
 
 // Plan builds a preservation-first rewrite: keep chunk order, copy SSND verbatim,
-// re-render tag containers, recompute FORM size. Tag precedence: see package doc.
+// re-render tag containers, recompute FORM size. Tag precedence: see package doc. A stray
+// leading tag is kept ahead of the FORM, or stripped ([id3.PlanFronted]).
 func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions) (*core.WritePlan, error) {
+	return id3.PlanFronted(ctx, base, edited, opts, plan)
+}
+
+// plan is [Codec.Plan] of the FORM alone.
+func plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions) (*core.WritePlan, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

@@ -41,12 +41,40 @@ func (r bytesReaderAt) ReadAt(p []byte, off int64) (int, error) {
 	return n, nil
 }
 
+// SourceAt returns the bytes of src from off on as a source whose 0 is src's off.
+func SourceAt(src ReaderAtSized, off int64) ReaderAtSized {
+	if off <= 0 {
+		return src
+	}
+	return sourceAt{src: src, off: off}
+}
+
+type sourceAt struct {
+	src ReaderAtSized
+	off int64
+}
+
+func (s sourceAt) Size() int64 { return max(s.src.Size()-s.off, 0) }
+
+func (s sourceAt) ReadAt(p []byte, off int64) (int, error) {
+	// An offset outside the view reads nothing, as from a byte slice: never the bytes ahead of it,
+	// nor, past an offset whose sum with off would wrap, any.
+	if off < 0 || off > s.Size() {
+		return 0, io.EOF
+	}
+	return s.src.ReadAt(p, s.off+off)
+}
+
 // SetIdentity records m's identity as a parse of src ends: the size of src and the fingerprint of
 // its metadata regions ([ReadFingerprint]). A read of them that fails is returned with no
 // fingerprint, so the parse fails closed: a device error keeps its cause, and a source that serves
-// fewer bytes than its size is invalid data.
+// fewer bytes than its size is invalid data. Over a [SourceAt] view only the size is recorded: the
+// file's identity is fingerprinted once, by the caller that made the view.
 func SetIdentity(src ReaderAtSized, m *Media) error {
 	m.Identity = Identity{Size: src.Size()}
+	if _, ok := src.(sourceAt); ok {
+		return nil
+	}
 	var err error
 	m.Identity.Fingerprint, m.Identity.HasFinger, err = ReadFingerprint(src, m)
 	return err

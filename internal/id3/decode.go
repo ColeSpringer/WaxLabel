@@ -100,7 +100,7 @@ func decodeCommentFrame(body []byte) (desc string, vals []string, ok bool) {
 }
 
 // decodeLangText decodes a USLT frame: encoding, a 3-byte language, a content
-// descriptor, then the lyrics text (kept whole, newlines preserved).
+// descriptor, then the lyrics text (newlines preserved, trailing terminators dropped).
 func decodeLangText(body []byte) (desc, text string, ok bool) {
 	if len(body) < 4 {
 		return "", "", false
@@ -115,6 +115,10 @@ func decodeLangText(body []byte) (desc, text string, ok bool) {
 	desc, rest, ok := cutEncodedTracked(enc, body[4:], order)
 	if !ok {
 		return "", "", false
+	}
+	tl := termLen(enc)
+	for len(rest) >= tl && len(rest)%tl == 0 && indexTerm(rest[len(rest)-tl:], tl) == 0 {
+		rest = rest[:len(rest)-tl]
 	}
 	return desc, decodeStringTracked(enc, rest, order), true
 }

@@ -3,6 +3,7 @@ package waxlabel_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os/exec"
 	"reflect"
 	"slices"
@@ -181,6 +182,38 @@ func TestAACDifferentialFFmpegDecodes(t *testing.T) {
 		if got := mustParseFile(t, path).Fields().Title; got != "Valid AAC" {
 			t.Errorf("%s: title after edit = %q", f, got)
 		}
+	}
+}
+
+// sample.aac cut inside its last frame warns that the frame runs past the end of the file, by the
+// bytes it lacks, and reads its whole frames, as it does cut at that frame's start, which warns of
+// nothing.
+func TestAACCutInsideItsLastFrameWarns(t *testing.T) {
+	data := readFixture(t, sampleAAC)
+	const streamAt = 165 // behind the ID3v2 tag
+	starts := unitStarts("ADTS", data[streamAt:])
+	last := streamAt + starts[len(starts)-1]
+	frames := uint64(len(starts) - 1)
+	for _, c := range []struct {
+		name string
+		at   int
+		past int // bytes the cut frame lacks, 0 for none cut
+	}{
+		{"inside the last frame", last + 10, len(data) - last - 10},
+		{"one byte short of the end", len(data) - 1, 1},
+		{"at the last frame's start", last, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, data[:c.at])
+			if got := doc.Properties().First().TotalSamples; got != frames*1024 {
+				t.Errorf("TotalSamples %d, want the %d whole frames'", got, frames)
+			}
+			w, ok := docWarning(doc, wl.WarnTruncatedAudio)
+			if want := fmt.Sprintf("the last ADTS frame, by %d byte(s), declares more audio than the file holds", c.past); ok != (c.past > 0) ||
+				ok && !strings.HasPrefix(w.Message, want) {
+				t.Errorf("truncated-audio warning %q (present %v), want it to begin %q (or none for 0 bytes)", w.Message, ok, want)
+			}
+		})
 	}
 }
 

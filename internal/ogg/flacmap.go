@@ -223,11 +223,13 @@ func checkFLACBlockSizes(blocks []fblock) error {
 
 // streamInfo returns the STREAMINFO body carried at the tail of the FLAC
 // mapping's identification packet, or nil for the other two kinds.
-func (d *doc) streamInfo() []byte {
-	if d.kind != kindFLAC || len(d.idPacket) < flacIDFixed {
+func (d *doc) streamInfo() []byte { return streamInfo(d.kind, d.idPacket) }
+
+func streamInfo(k kind, id []byte) []byte {
+	if k != kindFLAC || len(id) < flacIDFixed {
 		return nil
 	}
-	return d.idPacket[flacStreamInfoOff : flacStreamInfoOff+vorbis.StreamInfoLen]
+	return id[flacStreamInfoOff : flacStreamInfoOff+vorbis.StreamInfoLen]
 }
 
 // clone deep-copies the block, so a Document accessor cannot alias a body the

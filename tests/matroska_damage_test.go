@@ -201,7 +201,7 @@ func TestMatroskaTagsCutByTheEndOfTheFile(t *testing.T) {
 	if got := lookupCI(ffprobeFormatTags(t, writeTempFile(t, "whole.mka", whole)), "ARTIST"); got != "Test Artist" {
 		t.Fatalf("ffprobe reads ARTIST %q from the uncut file, want Test Artist", got)
 	}
-	encoders := []string{"Lavf61.7.100", "Lavc61.19.101 flac"}
+	encoders := []string{"Lavf61.7.100"}
 	for _, into := range []int{3, 11} {
 		src := whole[:lastString+into]
 		doc := mustParseBytes(t, src)

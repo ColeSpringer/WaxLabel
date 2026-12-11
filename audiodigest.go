@@ -56,8 +56,8 @@ func WithHashSource(src ReaderAtSized) HashOption {
 // tags. Container-scoped: the same FLAC frames in .flac and .oga differ.
 // Distinct from [Document.HashFile] and from a decoded-PCM hash. A file read in
 // part is refused, as its digest would stand for part of its audio: a chained
-// Ogg file ([ErrChainedStream], only its first link is read), or one too damaged
-// to read to its end.
+// Ogg file ([ErrChainedStream], whose later links count toward its length and
+// bitrate but not its essence), or one too damaged to read to its end.
 func (d *Document) HashAudioEssence(ctx context.Context, opts ...HashOption) (AudioDigest, error) {
 	if err := checkContext(ctx); err != nil {
 		return AudioDigest{}, err

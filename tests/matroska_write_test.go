@@ -815,15 +815,15 @@ func TestMatroskaWriteTitleOnlyDropsScopedTitleTag(t *testing.T) {
 // stamp, and the audio essence is byte-identical.
 func TestMatroskaStripEncoderMultiScopePreservesEssence(t *testing.T) {
 	src := readFixture(t, sampleWebM)
-	if v, _ := mustParseBytes(t, src).Get(tag.Encoder); len(v) != 2 {
-		t.Fatalf("setup: want 2 ENCODER values in sample.webm, got %v", v)
+	if fams := encoderFamilies(mustParseBytes(t, src)); len(fams) != 2 {
+		t.Fatalf("setup: want ENCODER at 2 scopes in sample.webm, got %+v", fams)
 	}
 
 	out, _ := saveMatroska(t, src, mustParseBytes(t, src).Edit().Clear(tag.Encoder))
 
 	re := mustParseBytes(t, out)
-	if v, _ := re.Get(tag.Encoder); len(v) != 0 {
-		t.Errorf("ENCODER survived clear across scopes: %v", v)
+	if fams := encoderFamilies(re); len(fams) != 0 {
+		t.Errorf("ENCODER survived clear across scopes: %+v", fams)
 	}
 	if hasWarning(re, wl.WarnConflictingFamilies) {
 		t.Error("conflicting-families warning persists after multi-scope clear")

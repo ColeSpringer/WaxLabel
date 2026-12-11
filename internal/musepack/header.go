@@ -20,11 +20,11 @@ const (
 
 	// sv7HeaderLen: magic, version, frame count, 16-byte config.
 	sv7HeaderLen = 24
-	// sv7FrameSamples is how many samples an SV7 frame decodes to.
-	sv7FrameSamples = 1152
-	// sv7SynthDelay is how many samples the reference decoder's synthesis filter delays an SV7
-	// stream by, which it takes off one not true-gapless.
-	sv7SynthDelay = 481
+	// frameSamples is how many samples a frame decodes to.
+	frameSamples = 1152
+	// synthDelay is how many samples the reference decoder's synthesis filter delays a stream by,
+	// which it takes off an SV8 stream's frames and an SV7 stream's not true-gapless.
+	synthDelay    = 481
 	sv7Version    = 0x07
 	sv7VersionAlt = 0x17
 	// sv7FrameBit is where an SV7 stream's first frame starts, in bits from the end of its 24-byte
@@ -43,10 +43,22 @@ type header struct {
 	sampleRate    int
 	channels      int
 	// totalSamples is the length the header states: SV8's samples less its beginning silence, SV7's
-	// frames of sv7FrameSamples each, the figure the essence extent hashes.
+	// frames of frameSamples each, the figure the essence extent hashes.
 	totalSamples uint64
+	// samples and silence are SV8's counts: the samples its frames play, beginning silence and
+	// all, and that silence.
+	samples, silence uint64
+	// maxBand, ms and blockPwr are what an SV8 stream's frames are coded against: its bandwidth, the
+	// band count a key frame codes running from 0 to one past it; whether its bands may be coded
+	// mid/side; and its audio packets' 2^blockPwr frames.
+	maxBand  int
+	ms       bool
+	blockPwr uint
 	// trim is what the reference decoder takes off an SV7 stream's frames ([sv7Trim]).
 	trim uint64
+	// placeholder is an SV7 frame count mppenc writes where it cannot seek back to its header, for an
+	// input of unknown length: 10000 hours of frames for a WAV declaring none, 24 for raw input.
+	placeholder bool
 	// headerLen: description region from stream start (floor for a trailing tag).
 	headerLen int64
 }
@@ -72,13 +84,15 @@ func parseSV7(b []byte) (header, error) {
 	if version != sv7Version && version != sv7VersionAlt {
 		return header{}, fmt.Errorf("%w: Musepack SV7 stream version %#02x", waxerr.ErrUnsupportedFormat, version)
 	}
-	frames := binary.LittleEndian.Uint32(b[4:8])
+	frames := uint64(binary.LittleEndian.Uint32(b[4:8]))
+	rate := sampleRates[b[10]&3]
 	return header{
 		streamVersion: 7,
-		sampleRate:    sampleRates[b[10]&3],
+		sampleRate:    rate,
 		channels:      2,
-		totalSamples:  uint64(frames) * sv7FrameSamples,
+		totalSamples:  frames * frameSamples,
 		trim:          sv7Trim(binary.LittleEndian.Uint32(b[20:24])),
+		placeholder:   frames == 10000*3600*uint64(rate)/frameSamples || frames == 24*3600*uint64(rate)/frameSamples,
 		headerLen:     sv7HeaderLen,
 	}, nil
 }
@@ -89,10 +103,10 @@ func parseSV7(b []byte) (header, error) {
 // is one past it, which libmpcdec refuses); else the synthesis delay.
 func sv7Trim(word uint32) uint64 {
 	if word>>31 == 0 {
-		return sv7SynthDelay
+		return synthDelay
 	}
-	if last := uint64(word >> 20 & 0x7FF); last > 0 && last < sv7FrameSamples {
-		return sv7FrameSamples - last
+	if last := uint64(word >> 20 & 0x7FF); last > 0 && last < frameSamples {
+		return frameSamples - last
 	}
 	return 0
 }
@@ -149,7 +163,7 @@ func sv7Trailer(pos, bits int64, field func(pos, n int64) int64) bool {
 	if count+20 > bits {
 		return false
 	}
-	if last := field(pos, 11); last != 0 && last+sv7SynthDelay <= sv7FrameSamples {
+	if last := field(pos, 11); last != 0 && last+synthDelay <= frameSamples {
 		return false
 	}
 	n := field(count, 20)
@@ -167,12 +181,13 @@ func sv7Field(b []byte, at, n int64) int64 {
 }
 
 // sv7Frames counts the frames of the SV7 stream at streamAt in src that chain whole up to end, as a
-// reader walks them where the header counts none: from sv7FrameBit bits behind the header, each opens
-// with its length in bits, 20 bits wide, a length of 0 being no frame's, and one that runs past end is
-// cut; the walk stops at what an encoder writes behind the last ([sv7Trailer]). The stream is read
-// sv7Window bytes at a time, each within limit, ctx checked before each, and its last two words, where
-// that check reads its end, apart.
-func sv7Frames(ctx context.Context, src core.ReaderAtSized, streamAt, end, limit int64) (int64, error) {
+// reader walks them: from sv7FrameBit bits behind the header, each opens with its length in bits, 20
+// bits wide, a length of 0 being no frame's, and one that runs past end is cut. The walk stops at the
+// count frames the header counts, or, where it counts none, at what an encoder writes behind the last
+// ([sv7Trailer]), which a long silent tail also reads as, far from the end, so a counted stream is not
+// asked it. The stream is read sv7Window bytes at a time, each within limit, ctx checked before each,
+// and its last two words, where that check reads its end, apart.
+func sv7Frames(ctx context.Context, src core.ReaderAtSized, streamAt, end, count, limit int64) (int64, error) {
 	base := streamAt + sv7HeaderLen
 	if end <= base {
 		return 0, nil
@@ -217,9 +232,9 @@ func sv7Frames(ctx context.Context, src core.ReaderAtSized, streamAt, end, limit
 		return sv7Field(buf[from-bufAt:to-bufAt], pos%32, n)
 	}
 	frames, pos, total := int64(0), int64(sv7FrameBit), size*8
-	for pos+20 <= total {
+	for (count == 0 || frames < count) && pos+20 <= total {
 		n := field(pos, 20)
-		if n == 0 || pos+20+n > total || sv7Trailer(pos, total, field) || stop {
+		if n == 0 || pos+20+n > total || count == 0 && sv7Trailer(pos, total, field) || stop {
 			break
 		}
 		frames, pos = frames+1, pos+20+n
@@ -250,8 +265,9 @@ func parseSV8(b []byte) (header, error) {
 	return header{}, fmt.Errorf("%w: Musepack SV8 stream has no SH stream header", waxerr.ErrInvalidData)
 }
 
-// parseSV8StreamHeader: CRC, version (must be 8), varlen sample/silence counts,
-// then bit-packed rate/bands/channels/block size.
+// parseSV8StreamHeader: CRC, version (must be 8), varlen sample/silence counts, then bit-packed
+// rate/bands/channels/block size. A bandwidth of 32, past the band count a key frame codes, or more
+// than two channels, more than a frame holds, is refused, as the reference decoder refuses it.
 func parseSV8StreamHeader(b []byte) (header, error) {
 	if len(b) < 5 {
 		return header{}, fmt.Errorf("%w: SV8 stream header is %d bytes", waxerr.ErrInvalidData, len(b))
@@ -280,7 +296,16 @@ func parseSV8StreamHeader(b []byte) (header, error) {
 	if i := int(b[pos] >> 5); i < len(sampleRates) {
 		h.sampleRate = sampleRates[i]
 	}
+	h.maxBand = int(b[pos]&0x1F) + 1
+	if h.maxBand >= sv8MaxBands {
+		return header{}, fmt.Errorf("%w: SV8 stream header declares a bandwidth of %d, past the %d its frames code", waxerr.ErrInvalidData, h.maxBand, sv8MaxBands-1)
+	}
 	h.channels = int(b[pos+1]>>4) + 1
+	if h.channels > 2 {
+		return header{}, fmt.Errorf("%w: Musepack SV8 stream declares %d channels; its frames hold two at most", waxerr.ErrUnsupportedFormat, h.channels)
+	}
+	h.ms, h.blockPwr = b[pos+1]&0x08 != 0, uint(b[pos+1]&7)*2
+	h.samples, h.silence = samples, silence
 	if samples > silence {
 		h.totalSamples = samples - silence
 	}

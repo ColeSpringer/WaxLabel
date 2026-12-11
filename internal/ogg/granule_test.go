@@ -10,104 +10,9 @@ import (
 	"time"
 
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/frames"
 	"github.com/colespringer/waxlabel/internal/testfile"
 )
-
-// TestOpusPacketSamples: a packet's length in 48 kHz samples follows its TOC byte: the frame size
-// of its configuration times its frame count.
-func TestOpusPacketSamples(t *testing.T) {
-	toc := func(config, code int, rest ...byte) []byte { return append([]byte{byte(config<<3 | code)}, rest...) }
-	for _, c := range []struct {
-		name string
-		pkt  []byte
-		want int
-		ok   bool
-	}{
-		{"SILK 10 ms", toc(0, 0), 480, true},
-		{"SILK 20 ms", toc(1, 0), 960, true},
-		{"SILK 40 ms", toc(6, 0), 1920, true},
-		{"SILK 60 ms", toc(11, 0), 2880, true},
-		{"hybrid 10 ms", toc(12, 0), 480, true},
-		{"hybrid 20 ms", toc(15, 0), 960, true},
-		{"CELT 2.5 ms", toc(16, 0), 120, true},
-		{"CELT 5 ms", toc(21, 0), 240, true},
-		{"CELT 10 ms", toc(26, 0), 480, true},
-		{"CELT 20 ms", toc(31, 0), 960, true},
-		{"two equal frames", toc(31, 1), 1920, true},
-		{"two frames of different sizes", toc(31, 2), 1920, true},
-		{"a counted run of frames", toc(31, 3, 6), 5760, true},
-		{"a count under padding and VBR flags", toc(16, 3, 0xC0|48), 5760, true},
-		{"a counted run with no count byte", toc(31, 3), 0, false},
-		{"a count of no frames", toc(31, 3, 0), 0, false},
-		{"over 120 ms", toc(11, 3, 3), 0, false},
-		{"an empty packet", nil, 0, false},
-	} {
-		if got, ok := opusPacketSamples(c.pkt); got != c.want || ok != c.ok {
-			t.Errorf("%s: opusPacketSamples = %d, %v, want %d, %v", c.name, got, ok, c.want, c.ok)
-		}
-	}
-}
-
-// vorbisSetup renders the end of a Vorbis setup header: lead bits standing for what precedes the
-// mode table, then the table and the framing bit, packed low bit first as Vorbis packs them.
-func vorbisSetup(lead int, flags ...bool) []byte {
-	var bitsOut []byte
-	put := func(v uint64, n int) {
-		for i := range n {
-			bitsOut = append(bitsOut, byte(v>>i&1))
-		}
-	}
-	for i := range lead {
-		put(uint64(i%3&1), 1)
-	}
-	put(uint64(len(flags)-1), 6)
-	for i, f := range flags {
-		var flag uint64
-		if f {
-			flag = 1
-		}
-		put(flag, 1)
-		put(0, 32)        // window and transform type
-		put(uint64(i), 8) // mapping
-	}
-	put(1, 1) // framing
-	out := []byte("\x05vorbis")
-	for i, b := range bitsOut {
-		if i%8 == 0 {
-			out = append(out, 0)
-		}
-		out[len(out)-1] |= b << (i % 8)
-	}
-	return out
-}
-
-// TestVorbisModeBlockFlags: the mode table that closes the setup header gives each mode's block
-// flag, wherever its bits fall in their bytes.
-func TestVorbisModeBlockFlags(t *testing.T) {
-	for _, flags := range [][]bool{{false}, {false, true}, {true, false, true}, {false, true, true, false}} {
-		for lead := 60; lead < 68; lead++ {
-			got, ok := vorbisModeBlockFlags(vorbisSetup(lead, flags...))
-			if !ok || !slices.Equal(got, flags) {
-				t.Errorf("flags %v behind %d bits: got %v, %v", flags, lead, got, ok)
-			}
-		}
-	}
-	// The packet may be padded with zeros behind the framing bit.
-	padded := append(vorbisSetup(64, false, true), make([]byte, 1<<20)...)
-	if got, ok := vorbisModeBlockFlags(padded); !ok || !slices.Equal(got, []bool{false, true}) {
-		t.Errorf("a padded header: got %v, %v", got, ok)
-	}
-	for name, setup := range map[string][]byte{
-		"an empty packet":    nil,
-		"no framing bit":     append([]byte("\x05vorbis"), make([]byte, 40)...),
-		"no mode table":      append([]byte("\x05vorbis"), 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01),
-		"not a setup header": vorbisSetup(64, false, true)[1:],
-	} {
-		if got, ok := vorbisModeBlockFlags(setup); ok {
-			t.Errorf("%s: got %v, want none", name, got)
-		}
-	}
-}
 
 // TestStartGranuleOfTheFixtures: a stream encoded from its first sample starts at granule position
 // 0, which the packets of its first audio page have to add up to exactly; that pins the Opus
@@ -145,7 +50,7 @@ func TestStartGranuleOfTheFixtures(t *testing.T) {
 			t.Errorf("%s: start granule = %d with every position moved on by %d", name, got, moved)
 		}
 		if d.kind == kindVorbis {
-			if flags, ok := vorbisModeBlockFlags(d.setupPacket); !ok || !slices.Equal(flags, []bool{false, true}) {
+			if flags, ok := frames.VorbisModeBlockFlags(d.setupPacket); !ok || !slices.Equal(flags, []bool{false, true}) {
 				t.Errorf("%s: mode block flags = %v, %v, want a short and a long mode", name, flags, ok)
 			}
 		}

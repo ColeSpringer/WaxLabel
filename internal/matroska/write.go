@@ -14,6 +14,7 @@ import (
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/id3"
 	"github.com/colespringer/waxlabel/internal/mapping"
 	"github.com/colespringer/waxlabel/tag"
 	"github.com/colespringer/waxlabel/waxerr"
@@ -96,7 +97,13 @@ func TransferClassifier(key tag.Key, values []string, _ *core.Media) (core.Dispo
 // Plan: preservation-first rewrite. Clusters copied byte-for-byte; only Tags,
 // Info.Title, Attachments (and chapters) re-rendered. Prefer absorb into Void so
 // clusters stay put; else planShift. Seek targets and CRCs stay correct either way.
+// A stray leading tag is kept ahead of the EBML header, or stripped ([id3.PlanFronted]).
 func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions) (*core.WritePlan, error) {
+	return id3.PlanFronted(ctx, base, edited, opts, plan)
+}
+
+// plan is [Codec.Plan] of the EBML document alone.
+func plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions) (*core.WritePlan, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -494,7 +501,7 @@ func coveredByOtherScopes(groups []tagGroup, ed *editDecisions) (covered, albumO
 		narrower := ed.albumIdx >= 0 && g.scope != albumScope
 		forEachSurvivingContribution(g, i, ed, func(c scopedContribution) {
 			others[c.key] = append(others[c.key], c)
-			if narrower && albumFolds[c.key][core.Fold(c.value)] {
+			if narrower && (albumFolds[c.key][core.Fold(c.value)] || stampEcho(c.key, c.value, albumOwn[c.key])) {
 				return // a narrower-scope echo of an album value: the album scope owns it
 			}
 			covered[c.key] = append(covered[c.key], c.value)

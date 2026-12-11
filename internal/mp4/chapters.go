@@ -379,9 +379,9 @@ func collectMvhd(src core.ReaderAtSized, mvhd node, d *doc, limit int64) error {
 	return nil
 }
 
-// sentinelToZero64 maps an MP4 "unknown duration" all-ones sentinel to zero so a
-// chapter write does not give the final chapter a multi-week span. A real zero is
-// already "unknown" to the chapter-span logic, so collapsing the two is safe.
+// sentinelToZero64 maps an MP4 "unknown duration" all-ones sentinel to zero, so a chapter
+// write does not give the final chapter a multi-week span nor a length read saturate. A real
+// zero is already unknown to both, so collapsing the two is safe.
 func sentinelToZero64(v, sentinel uint64) uint64 {
 	if v == sentinel {
 		return 0
@@ -595,20 +595,6 @@ func trackEnd(mediaEnd, lastStart time.Duration, ed trackEdits, slack time.Durat
 		return own
 	}
 	return placed
-}
-
-// trackEditedDuration returns trak's total edit-list playable duration, or 0 when the
-// track has no edit list. This is the track's own trimmed length, not the movie duration;
-// for AAC, it removes encoder priming that is still present in the raw mdhd duration.
-func trackEditedDuration(src core.ReaderAtSized, trak node, movieTimescale uint32, limit int64) (time.Duration, error) {
-	if movieTimescale == 0 {
-		return 0, nil
-	}
-	p, err := elstPayload(src, trak, limit)
-	if err != nil || p == nil {
-		return 0, err
-	}
-	return scaleToDuration(elstSegmentDurationSum(p), movieTimescale), nil
 }
 
 // elstSegmentDurationSum sums the segment_duration field of every edit-list entry (in
@@ -1037,8 +1023,9 @@ func isPlaceholderTail(lastStart time.Duration, lastDeltaUnits uint64, mediaTime
 	return lastDeltaUnits == 1 || (mediaTimescale != 0 && lastDeltaUnits == uint64(mediaTimescale))
 }
 
-// mdhdFields decodes a mdhd atom's media timescale and duration (version 0 or 1). The
-// audio-property duration read and the chapter-track timescale read share it.
+// mdhdFields decodes a mdhd atom's media timescale and duration (version 0 or 1). An all-ones
+// duration, which an ismv writes for a length it does not know, reads as 0. The audio-property
+// duration read and the chapter-track timescale read share it.
 func mdhdFields(src core.ReaderAtSized, mdhd node, limit int64) (timescale uint32, duration uint64, ok bool, err error) {
 	b, err := readPayloadPrefix(src, mdhd, 32, limit)
 	if err != nil || len(b) < 4 {
@@ -1049,12 +1036,12 @@ func mdhdFields(src core.ReaderAtSized, mdhd node, limit int64) (timescale uint3
 		if len(b) < 20 {
 			return 0, 0, false, nil
 		}
-		return binary.BigEndian.Uint32(b[12:16]), uint64(binary.BigEndian.Uint32(b[16:20])), true, nil
+		return binary.BigEndian.Uint32(b[12:16]), sentinelToZero64(uint64(binary.BigEndian.Uint32(b[16:20])), math.MaxUint32), true, nil
 	case 1:
 		if len(b) < 32 {
 			return 0, 0, false, nil
 		}
-		return binary.BigEndian.Uint32(b[20:24]), binary.BigEndian.Uint64(b[24:32]), true, nil
+		return binary.BigEndian.Uint32(b[20:24]), sentinelToZero64(binary.BigEndian.Uint64(b[24:32]), math.MaxUint64), true, nil
 	default:
 		return 0, 0, false, nil
 	}
