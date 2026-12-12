@@ -419,13 +419,14 @@ func TestUnwritableDropJudgesWhatTheEditAuthors(t *testing.T) {
 	if len(doc.SyncedLyrics()) != 1 || wl.WritableTextReason(doc.SyncedLyrics()[0].Lines[0].Text) == "" {
 		t.Fatalf("setup: synced lyrics %+v, want one set the file holds unwritable", doc.SyncedLyrics())
 	}
-	added := append(doc.Chapters(), wl.Chapter{Start: 2 * time.Second, Title: "Chorus"})
+	const start = 50 * time.Millisecond // inside the fixture's one 4096-sample frame
+	added := append(doc.Chapters(), wl.Chapter{Start: start, Title: "Chorus"})
 	plan, got := prepareUnwritable(t, src, doc.Edit().SetChapters(added...).SetSyncedLyrics(doc.SyncedLyrics()...))
 	if len(plan.Report().Warnings) != 0 || len(got.Chapters()) != 2 || !wl.EqualSyncedLyrics(got.SyncedLyrics(), doc.SyncedLyrics()) {
 		t.Errorf("a chapter added beside the file's own and its synced lyrics given again: warnings %v, %d chapters, synced lyrics %+v; want both written",
 			plan.Report().Warnings, len(got.Chapters()), got.SyncedLyrics())
 	}
-	bad := append(doc.Chapters(), wl.Chapter{Start: 2 * time.Second, Title: "Cho\x00rus"})
+	bad := append(doc.Chapters(), wl.Chapter{Start: start, Title: "Cho\x00rus"})
 	plan, got = prepareUnwritable(t, src, doc.Edit().SetChapters(bad...))
 	if countWarning(plan.Report().Warnings, wl.WarnChaptersUnsupported) != 1 || !wl.EqualChapters(got.Chapters(), doc.Chapters()) {
 		t.Errorf("an unwritable chapter added beside the file's own: warnings %v, chapters %+v; want the list dropped", plan.Report().Warnings, got.Chapters())

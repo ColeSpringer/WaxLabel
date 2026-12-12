@@ -15,8 +15,8 @@ import (
 )
 
 // flacWithCommentBlock builds a FLAC: STREAMINFO, any native PICTURE blocks, a VORBIS_COMMENT block
-// carrying the given comments, then a last PADDING block and a frame sync so audio is detected. It
-// lets a test plant a base64 METADATA_BLOCK_PICTURE comment alongside (or instead of) native
+// carrying the given comments, then a last PADDING block and one frame of 4096 samples of silence.
+// It lets a test plant a base64 METADATA_BLOCK_PICTURE comment alongside (or instead of) native
 // covers.
 func flacWithCommentBlock(comments []vorbis.Comment, nativePics ...wl.Picture) []byte {
 	return flacWithCommentBlockVendor("test", comments, nativePics...)
