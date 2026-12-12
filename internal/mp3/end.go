@@ -25,21 +25,23 @@ func countSpan(f mpegInfo) int64 {
 
 // audioEnd says where the stream whose first frame f opens at off ends, given boundary, where the
 // tags peeled from the end of the file begin, or -1 when it cannot tell. The byte count of f's VBR
-// header places the end when the bytes it counts end at boundary, or end by it on the end of a frame
-// with no frame of the stream right after them or after the tags a file joined there opens with
-// ([joint]). Tags there that end on neither such a frame nor boundary, a size that lands elsewhere or
-// runs past boundary, are not believed: the count then places the end only where the chain below
-// holds no frame past it, and the stream goes on where it does. Otherwise the frames in the
-// resyncWindow bytes before boundary do: a chain of them that runs to boundary ends the audio there,
-// and one that stops on a whole frame ends it where it stops, the bytes it is picked up past counted;
-// when the count runs past boundary and fewer bytes than a header follow that frame, they are the
-// frame the cut left, and the audio runs to boundary. A count past the chain's end by less than the
-// shortest frame of the stream counts no frame the file lacks, so it cuts nothing. A last frame cut
-// by boundary, no chain, or a window past the end of the file leaves the end unknown, the safe
-// direction for an end hook. The ID3 tags between joined streams are counted where the count ends
-// and wherever the chain goes on past them. Only that window, the countSpan bytes before the counted
-// ones, and the tags after them with the frames where those end are read, as [bits.ReadWithin]
-// reads: a read over limits is refused, and one that fails inside the file is an error.
+// header, or its reach ([mpegInfo.reach]) where it runs past boundary, places the end when the
+// bytes it counts end at boundary, or end by it on the end of a frame with no frame of the stream
+// right after them or after the tags a file joined there opens with ([joint]). Tags there that end
+// on neither such a frame nor boundary, a size that lands elsewhere or runs past boundary, are not
+// believed: the count then places the end only where the chain below holds no frame past it, and
+// the stream goes on where it does. Otherwise the frames in the resyncWindow bytes before boundary
+// do: a chain of them that runs to boundary ends the audio there, and one that stops on a whole
+// frame ends it where it stops, the bytes it is picked up past counted; when fewer bytes than a
+// header follow that frame, they are the frame the cut left, and the audio runs to boundary, where
+// the count runs past boundary or they open a header of f's stream ([opensHeader]). A count past
+// the chain's end by less than the shortest frame of the stream counts no frame the file lacks, so
+// it cuts nothing. A last frame cut by boundary, no chain, or a window past the end of the file
+// leaves the end unknown, the safe direction for an end hook. The ID3 tags between joined streams
+// are counted where the count ends and wherever the chain goes on past them. Only that window, the
+// countSpan bytes before the counted ones, and the tags after them with the frames where those end
+// are read, as [bits.ReadWithin] reads: a read over limits is refused, and one that fails inside
+// the file is an error.
 func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boundary int64, limits bits.Limits) (measure, error) {
 	if err := ctx.Err(); err != nil {
 		return measure{}, err
@@ -50,6 +52,9 @@ func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boun
 	joinAt, joinTags := int64(-1), 0 // where the count ends at the tags a joined file opens with
 	unlanded := false                // the count ends a frame at tags that end on no frame, nor on boundary
 	if n := f.byteCount(); n > 0 {
+		if off+n > boundary {
+			n = f.reach()
+		}
 		end := off + n
 		m.counted = end
 		switch {
@@ -101,6 +106,8 @@ func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boun
 	case m.past > 0 && boundary-(lo+int64(c.end)) < 4:
 		// The bytes after the last whole frame, too few for a header, are the cut frame's.
 		m.end = boundary
+	case opensHeader(w[c.end:], f):
+		m.end, m.frag = boundary, int64(len(w)-c.end)
 	default:
 		m.end = lo + int64(c.end)
 	}
@@ -117,11 +124,11 @@ func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boun
 // measure is where an MPEG stream ends, as [audioEnd] finds it: -1 when it cannot tell.
 type measure struct {
 	end int64
-	// past is how far the VBR header's byte count runs past the audio end, or past boundary when the
+	// past is how far the VBR header's reach runs past the audio end, or past boundary when the
 	// end is unknown, as a truncation leaves it; it is set only when the count runs past boundary and,
 	// when the chain ends on a whole frame, by at least the stream's shortest frame past it.
 	past    int64
-	counted int64 // where the VBR header's byte count ends the stream, 0 when it has none
+	counted int64 // where the VBR header's byte count, or its reach past boundary, ends the stream; 0 for none
 	// joined: the stream goes on where the count ends, behind the tags a file joined there opens
 	// with, or, as the window's frames show, past tags there that end on no frame, so the header
 	// counts only part of it.
@@ -132,6 +139,24 @@ type measure struct {
 	// past boundary declares it ends; not positive when the byte count decides or no chain does.
 	claim int64
 	last  int64 // where the last frame of the window's last chain starts
+	frag  int64 // the bytes of a header of the stream the audio ends with, where no count runs past
+}
+
+// opensHeader reports whether b, too few bytes for a header, opens one of f's stream: the sync,
+// version, layer and protection of f's, then a bitrate index the stream allows and f's rate index.
+func opensHeader(b []byte, f mpegInfo) bool {
+	switch {
+	case len(b) == 0 || len(b) >= 4 || b[0] != 0xFF:
+		return false
+	case len(b) == 1:
+		return true
+	case b[1] != f.header[1]:
+		return false
+	case len(b) == 2:
+		return true
+	}
+	rate := b[2] >> 4
+	return (rate == 0) == (f.frameBitrate == 0) && rate != 15 && (b[2]^f.header[2])&0x0C == 0
 }
 
 // chain is what [chainEnd] finds in a window.

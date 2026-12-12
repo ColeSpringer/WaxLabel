@@ -22,8 +22,9 @@ const hundredNS = 100 * time.Nanosecond
 
 // parse reads WMA/ASF metadata from the Header Object into a Media.
 // Read-only: document records what was found, no rewrite base. A file cut short, its Data Object
-// running past the end, is as long as its whole packets span ([packetSpan]); a whole one plays its
-// File Properties duration, which its packets' span need not match.
+// running past the end, is as long as its whole packets span ([packetSpan]), in whole frames for
+// WMA v1 and v2 ([doc.cutSpan]); a whole one plays its File Properties duration, which its packets'
+// span need not match.
 func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -87,12 +88,12 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 
 	if cut {
-		span, ok, err := packetSpan(src, d.dataStart, d.dataEnd, d.packetSize(), limit)
+		span, ok, err := packetSpan(src, d.dataStart, d.dataEnd, d.packetSize(), d.stream, int64(d.preroll/time.Millisecond), limit)
 		if err != nil {
 			return nil, err
 		}
 		if ok {
-			d.duration = span
+			d.cutSpan(span)
 		}
 	}
 
@@ -234,65 +235,6 @@ func locateData(src core.ReaderAtSized, headerEnd, size, limit int64) (start, en
 	return headerEnd + dataHeaderLen, headerEnd + objLen, false, nil
 }
 
-// packetHeaderLen bounds a data packet's error correction data and payload parsing information,
-// through its send time and duration.
-const packetHeaderLen = 1 + 15 + 2 + 3*4 + 4 + 2
-
-// packetSpan is how long the whole packets of size bytes each in [start, end) play: from the first
-// one's send time to the last one's send time plus its duration. ok is false where the packet size
-// varies (size 0) or a packet's times cannot be read, and the span then unknown; no whole packet
-// plays 0. Reads are as [bits.ReadWithin] makes them.
-func packetSpan(src core.ReaderAtSized, start, end, size, limit int64) (time.Duration, bool, error) {
-	if size <= 0 {
-		return 0, false, nil
-	}
-	n := (end - start) / size
-	if n == 0 {
-		return 0, true, nil
-	}
-	times := func(at int64) (send, dur int64, ok bool, err error) {
-		b, err := bits.ReadWithin(src, at, min(size, packetHeaderLen), limit)
-		if err != nil || b == nil {
-			return 0, 0, false, err
-		}
-		send, dur, ok = packetTimes(b)
-		return send, dur, ok, nil
-	}
-	firstSend, _, ok, err := times(start)
-	if err != nil || !ok {
-		return 0, false, err
-	}
-	lastSend, lastDur, ok, err := times(start + (n-1)*size)
-	if err != nil || !ok || lastSend+lastDur < firstSend {
-		return 0, false, err
-	}
-	return time.Duration(lastSend+lastDur-firstSend) * time.Millisecond, true, nil
-}
-
-// packetTimes reads the send time and duration, in milliseconds, of the data packet b opens with:
-// past its error correction data, where its first byte's top bit says it has some, then the length
-// type and property flags, the packet length, sequence and padding length, each as wide as those
-// flags say.
-func packetTimes(b []byte) (send, dur int64, ok bool) {
-	pos := 0
-	if len(b) > 0 && b[0]&0x80 != 0 {
-		pos = 1 + int(b[0]&0x0F)
-	}
-	if pos+2 > len(b) {
-		return 0, 0, false
-	}
-	flags := b[pos]
-	pos += 2 // the length type flags, then the property flags
-	// The packet length, sequence and padding length.
-	for _, shift := range []uint{5, 1, 3} {
-		pos += [4]int{0, 1, 2, 4}[flags>>shift&3]
-	}
-	if pos+6 > len(b) {
-		return 0, 0, false
-	}
-	return int64(binary.LittleEndian.Uint32(b[pos:])), int64(binary.LittleEndian.Uint16(b[pos+4:])), true
-}
-
 // readFileProperties: play duration, preroll, declared file size, data packet sizes.
 // Play duration includes preroll; player length is the difference.
 func (d *doc) readFileProperties(b []byte) {
@@ -388,7 +330,7 @@ func (d *doc) readMarkers(b []byte, r *reading) {
 // waveFormatWMALossless: depth lives in codec extra bytes, not fixed WAVEFORMATEX.
 const waveFormatWMALossless = 0x0163
 
-// readStreamProperties decodes the first audio stream's WAVEFORMATEX.
+// readStreamProperties decodes the first audio stream's number and WAVEFORMATEX.
 // WMA Lossless also reads codec extra for decode depth (16 or 24 only).
 func (d *doc) readStreamProperties(b []byte) {
 	if len(b) < 54 {
@@ -406,6 +348,7 @@ func (d *doc) readStreamProperties(b []byte) {
 	}
 	w := b[54 : 54+typeLen]
 	d.haveAudio = true
+	d.stream = b[48] & 0x7F
 	copy(d.waveFormat[:], w[:16])
 	d.formatTag = binary.LittleEndian.Uint16(w[0:2])
 	d.channels = int(binary.LittleEndian.Uint16(w[2:4]))
@@ -583,7 +526,9 @@ func (d *doc) tracks() []core.AudioTrack {
 		t.Bitrate = core.AverageBitrate(int64(d.maxBitrate)/8, 1)
 	}
 	// Derive sample count from duration; bound the float conversion.
-	if samples := t.Duration.Seconds() * float64(t.SampleRate); samples > 0 && samples < math.MaxInt64 {
+	if d.samples > 0 {
+		t.TotalSamples = d.samples
+	} else if samples := t.Duration.Seconds() * float64(t.SampleRate); samples > 0 && samples < math.MaxInt64 {
 		t.TotalSamples = uint64(samples)
 	}
 	return []core.AudioTrack{t}

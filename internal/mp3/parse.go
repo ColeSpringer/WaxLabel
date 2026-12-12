@@ -151,19 +151,20 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		}
 		fewer := info.byteCount() == 0 && info.vbrFrames > 0 && counted.average(info) < 8000
 		// The streams of the file are measured each alone and added up. A frame count the first
-		// header states stands for the whole file where nothing shows its byte count ending at
-		// another stream or the file holding fewer frames. Where it ends at one, the streams are
-		// measured as far as their headers lead ([hopStreams]): each by what its header states, once
-		// its byte count can hold the frames stated with it and a frame of the next stream is found
-		// where it ends. The frames of a stream that is not borne out so, of one cut short, and of the
-		// first one where no header counts them, are counted, reading them, a header among them
-		// opening a stream of its own ([walkMPEGFrames]). [core.Properties.Duration] states what this
-		// does not see.
+		// header states stands for the whole file where the header is vouched for
+		// ([mpegInfo.vouched]) and nothing shows its byte count ending at another stream or the file
+		// holding fewer frames. Where it ends at one, the streams are measured as far as their headers
+		// lead ([hopStreams]): each by what its header states, once that is vouched for, its byte
+		// count can hold the frames stated with it and a frame of the next stream is found where it
+		// ends. The frames of a stream that is not borne out so, of one cut short, and of the first
+		// one where no header counts them, are counted, reading them, a header among them opening a
+		// stream of its own ([walkMPEGFrames]). [core.Properties.Duration] states what this does not
+		// see.
 		var sum streams
 		from := int64(-1) // where the frames are counted from, as view places it
 		tags := end.tags  // the ID3 tags between the streams: those the measure met, or all, once every joint is passed
 		switch {
-		case info.vbrFrames > 0 && !end.joined && past <= 0 && !fewer:
+		case info.vbrFrames > 0 && info.vouched && !end.joined && past <= 0 && !fewer:
 			// The header's own frame is no audio: counted in, its bytes would raise the bitrate.
 			sum.add(info.stated(max(audioBytes-int64(frameLength(info)), 0)), info.samplesPerFrame)
 		case info.vbrFrames > 0 && end.joined:
@@ -190,8 +191,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		warnings = id3.WarnJoinedTags(warnings, tags, "MPEG")
 		d.track = buildTrack(info, sum)
 		// Where no count runs past the audio, a last frame that does, cut by a tag or by the end of
-		// the file, is the truncation; a stream with no header cut at a frame, or to fewer bytes than
-		// a header, shows none.
+		// the file, is the truncation, and so are the bytes of a header of the stream the audio ends
+		// with; a stream with no header cut at a frame shows none.
 		switch {
 		case past > 0:
 			warnings = core.WarnTruncated(warnings, fmt.Sprintf("the VBR header, by %d byte(s),", n))
@@ -200,6 +201,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		case fewer:
 			warnings = core.Warn(warnings, core.WarnTruncatedAudio,
 				"fewer audio frames than the Xing/Info header declares; file may be truncated")
+		case end.frag > 0:
+			warnings = core.Warn(warnings, core.WarnTruncatedAudio, fmt.Sprintf(
+				"the audio ends %d byte(s) into the header of the last MPEG frame; file may be truncated", end.frag))
 		}
 	} else if audioBytes > 0 {
 		// Non-empty essence with no MPEG frame: not audio. Shared no-audio warning;
@@ -254,14 +258,15 @@ const maxHops = 1 << 10
 
 // hopStreams measures the streams of a joined file from header to header, a few reads each, from
 // the one f's frame opens at off to end, where the audio ends in src. A stream is what its header
-// states, frames, delay and padding, when the byte count stated with them can hold those frames
-// ([mpegInfo.countHolds]) and ends at end or where a frame of the stream that a second one confirms
-// opens the next, right there or past the ID3 tags a file joined there opens with ([joint]), which
-// may also run to end. A tag's size alone bears out nothing, so a wrong one that leaves no such
-// frame stops the hop like a missing header or count does, or a count too small for its frames. It
-// returns the streams measured, with the ID3 tags between them and ahead of the first stream that is
-// not, and where that stream opens, -1 when the headers measure them all: it and what follows it are
-// left to measure. Where that stream is left for a byte count that runs past end by at least its
+// states, frames, delay and padding, when the header is vouched for ([mpegInfo.vouched]), the byte
+// count stated with them can hold those frames ([mpegInfo.countHolds]) and ends at end or where a
+// frame of the stream that a second one confirms opens the next, right there or past the ID3 tags a
+// file joined there opens with ([joint]), which may also run to end. A tag's size alone bears out
+// nothing, so a wrong one that leaves no such frame stops the hop like a missing header or count
+// does, one not vouched for, or a count too small for its frames. It returns the streams measured,
+// with the ID3 tags between them and ahead of the first stream that is not, and where that stream
+// opens, -1 when the headers measure them all: it and what follows it are left to measure. Where
+// that stream is left for a byte count whose reach ([mpegInfo.reach]) runs past end by at least its
 // shortest frame, as a cut leaves the last stream of a file, it returns how far, else 0.
 func hopStreams(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, end int64, limits bits.Limits) (streams, int64, int64, error) {
 	var sum streams
@@ -271,8 +276,8 @@ func hopStreams(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, en
 			return streams{}, 0, 0, err
 		}
 		n := h.byteCount()
-		if h.vbrFrames == 0 || n == 0 || off+n > end || !h.countHolds() {
-			if past := off + n - end; h.vbrFrames > 0 && n > 0 && past >= int64(minFrameLen(h)) {
+		if h.vbrFrames == 0 || n == 0 || off+n > end || !h.vouched || !h.countHolds() {
+			if past := off + h.reach() - end; h.vbrFrames > 0 && n > 0 && past >= int64(minFrameLen(h)) {
 				return sum, off, past, nil
 			}
 			break

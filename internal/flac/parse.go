@@ -87,9 +87,9 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 	// leaves it, and the walk's length and warnings come from the last asking.
 	var walkWarnings []core.Warning
 	samples := streamInfo.TotalSamples
-	unfinished := unfinishedStreamInfo(d.blocks[0].body)
+	placeholder := vorbis.PlaceholderTotal(d.blocks[0].body)
 	d.layout, err = tail.ScanLegacy(src, size, d.audioStart, d.audioStart, limit, maxElements, func(in core.ReaderAtSized, boundary int64) (int64, error) {
-		w, err := audioEnd(ctx, in, d.audioStart, boundary, streamInfo, unfinished, limit)
+		w, err := audioEnd(ctx, in, d.audioStart, boundary, streamInfo, placeholder, limit)
 		walkWarnings, samples = w.warnings, w.samples
 		return w.end, err
 	})

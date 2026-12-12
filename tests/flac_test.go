@@ -411,27 +411,42 @@ func TestParseNoTags(t *testing.T) {
 // must not be flagged truncated.
 func TestFLACValidFilesNotFlaggedTruncated(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		data []byte
+		name    string
+		data    []byte
+		samples uint64
 	}{
-		{"synthetic minimal (bitrate ~0)", synthFLAC()},
-		{"real fixture", readFixture(t, sampleFLAC)},
+		{"digital silence (about 1 kbps)", silentFLAC(10), 10 * 4096},
+		{"real fixture", readFixture(t, sampleFLAC), 44100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if doc := mustParseBytes(t, tc.data); hasWarning(doc, wl.WarnTruncatedAudio) {
+			doc := mustParseBytes(t, tc.data)
+			if hasWarning(doc, wl.WarnTruncatedAudio) {
 				t.Errorf("valid FLAC flagged truncated; got %v", doc.Warnings())
+			}
+			if got := doc.Properties().First().TotalSamples; got != tc.samples {
+				t.Errorf("TotalSamples %d, want %d", got, tc.samples)
 			}
 		})
 	}
 }
 
-// A FLAC whose STREAMINFO states no total reads what its frames hold: a total of 0, or the count an
-// encoder writing to a pipe never finished, which leaves the MD5 all zeros and the minimum frame
-// size 0, warns nothing. A finished total the frames fall short of is a cut, warned with what they
-// hold, and a cut copy reads its whole frames.
+// silentFLAC is a FLAC of frames frames of digital silence.
+func silentFLAC(frames int) []byte {
+	b := testfile.FLAC()
+	for n := 1; n < frames; n++ {
+		b = append(b, testfile.SilentFLACFrame(n)...)
+	}
+	return b
+}
+
+// A FLAC whose STREAMINFO states no total reads what its frames hold: a total of 0, or a piped WAV's
+// placeholder in the header an encoder writing to a pipe never finished, which leaves the MD5 all
+// zeros and the minimum frame size 0, warns nothing. Any other total the frames fall short of is a
+// cut, finished or not, warned with what they hold, and a cut copy reads its whole frames. Cut where
+// its frames begin, it holds no audio.
 func TestFLACLengthFromFrames(t *testing.T) {
 	clean := readFixture(t, sampleFLAC)
-	last := lastFLACFrame(t, clean)
+	last, first := lastFLACFrame(t, clean), flacAudioStart(t, clean)
 	const body = 8 // STREAMINFO's body: fLaC and its block header before it
 	withTotal := func(total uint64, md5, minFrame bool) []byte {
 		b := slices.Clone(clean)
@@ -448,20 +463,34 @@ func TestFLACLengthFromFrames(t *testing.T) {
 	short := func(stated, held int) string {
 		return "STREAMINFO declares " + strconv.Itoa(stated) + " samples, but the frames hold " + strconv.Itoa(held) + "; file may be truncated"
 	}
+	const cutLast = "the last FLAC frame declares more audio than the file holds; file may be truncated"
+	unfinished := withTotal(44100, false, false)
+	placeholder := withTotal(0x3FFFFFFF, false, false)
 	for _, tc := range []struct {
 		name    string
 		data    []byte
 		samples uint64
 		warn    string // the one truncated-audio warning, "" for none
+		noAudio bool
 	}{
-		{"total 0", withTotal(0, true, true), 44100, ""},
-		{"total 0, unfinished", withTotal(0, false, false), 44100, ""},
-		{"0x3FFFFFFF, unfinished", withTotal(0x3FFFFFFF, false, false), 44100, ""},
-		{"0x3FFFFFFF, MD5 and minimum frame size set", withTotal(0x3FFFFFFF, true, true), 44100, short(0x3FFFFFFF, 44100)},
-		{"0x3FFFFFFF, MD5 set", withTotal(0x3FFFFFFF, true, false), 44100, short(0x3FFFFFFF, 44100)},
-		{"0x3FFFFFFF, minimum frame size set", withTotal(0x3FFFFFFF, false, true), 44100, short(0x3FFFFFFF, 44100)},
-		{"cut inside the last frame", clean[:last+100], 9 * 4608, short(44100, 9*4608)},
-		{"cut inside the frame before", clean[:last-100], 8 * 4608, short(44100, 8*4608)},
+		{"total 0", withTotal(0, true, true), 44100, "", false},
+		{"total 0, unfinished", withTotal(0, false, false), 44100, "", false},
+		{"0x3FFFFFFF, unfinished", placeholder, 44100, "", false},
+		{"0x3FFFFFFF, unfinished, cut at a frame boundary", placeholder[:last], 9 * 4608, "", false},
+		{"44100, unfinished", unfinished, 44100, "", false},
+		{"44100, unfinished, cut at a frame boundary", unfinished[:last], 9 * 4608, short(44100, 9*4608), false},
+		{"44100, unfinished, cut where its frames begin", unfinished[:first], 0, "", true},
+		{"0x3FFFFFFF, unfinished, cut where its frames begin", placeholder[:first], 0, "", true},
+		{"cut where its frames begin", clean[:first], 0, "", true},
+		{"cut 1 byte into its first frame", clean[:first+1], 0, short(44100, 0), false},
+		{"cut 5 bytes into its first frame", clean[:first+5], 0, short(44100, 0), false},
+		{"cut 6 bytes into its first frame", clean[:first+6], 0, short(44100, 0), false},
+		{"0x3FFFFFFF, unfinished, cut 3 bytes into its first frame", placeholder[:first+3], 0, cutLast, false},
+		{"0x3FFFFFFF, MD5 and minimum frame size set", withTotal(0x3FFFFFFF, true, true), 44100, short(0x3FFFFFFF, 44100), false},
+		{"0x3FFFFFFF, MD5 set", withTotal(0x3FFFFFFF, true, false), 44100, short(0x3FFFFFFF, 44100), false},
+		{"0x3FFFFFFF, minimum frame size set", withTotal(0x3FFFFFFF, false, true), 44100, short(0x3FFFFFFF, 44100), false},
+		{"cut inside the last frame", clean[:last+100], 9 * 4608, short(44100, 9*4608), false},
+		{"cut inside the frame before", clean[:last-100], 8 * 4608, short(44100, 8*4608), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			doc := mustParseBytes(t, tc.data)
@@ -477,6 +506,9 @@ func TestFLACLengthFromFrames(t *testing.T) {
 			}
 			if want := []string{tc.warn}; tc.warn == "" && len(got) != 0 || tc.warn != "" && !slices.Equal(got, want) {
 				t.Errorf("truncated-audio warnings %q, want %q", got, tc.warn)
+			}
+			if hasWarning(doc, wl.WarnNoAudioFrames) != tc.noAudio {
+				t.Errorf("warnings %v, want no-audio %v", doc.Warnings(), tc.noAudio)
 			}
 		})
 	}

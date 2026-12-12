@@ -1,5 +1,6 @@
 // Package frames measures the samples a codec's packets decode to from their first bytes, for the
-// containers that carry Opus and Vorbis a packet at a time: Ogg and Matroska.
+// containers that carry them a packet at a time: Opus and Vorbis in Ogg and Matroska, E-AC-3 and DTS
+// in Matroska.
 package frames
 
 import (
@@ -37,6 +38,48 @@ func Opus(pkt []byte) (samples int, ok bool) {
 		return 0, false
 	}
 	return samples, true
+}
+
+// EAC3 returns the samples a packet of E-AC-3 decodes to: 256 for each audio block of the
+// independent syncframe it opens with (ATSC A/52 annex E), its dependent substreams adding none,
+// or 1536 where it opens with an AC-3 syncframe ahead of them. ok is false for a packet that opens
+// with a dependent substream or no syncframe.
+func EAC3(pkt []byte) (samples int, ok bool) {
+	if len(pkt) < 6 || pkt[0] != 0x0B || pkt[1] != 0x77 {
+		return 0, false
+	}
+	switch bsid := pkt[5] >> 3; {
+	case bsid <= 10:
+		return 1536, true
+	case bsid > 16:
+		return 0, false
+	}
+	if strmtyp := pkt[2] >> 6; strmtyp == 1 || strmtyp == 3 {
+		return 0, false
+	}
+	if pkt[4]>>6 == 3 { // a reduced rate, always six blocks
+		return 1536, true
+	}
+	return 256 * [...]int{1, 2, 3, 6}[pkt[4]>>4&3], true
+}
+
+// dtsRates are the core sample rates by SFREQ; 0 is reserved.
+var dtsRates = [16]int{0, 8000, 16000, 32000, 0, 0, 11025, 22050, 44100, 0, 0, 12000, 24000, 48000}
+
+// DTS returns the samples a DTS packet decodes to at rate: 32 for each PCM block its core frame
+// header states. ok is false for a packet that opens with no core header in its 16-bit big-endian
+// form, as DTS Express does, or whose core is coded at another rate.
+func DTS(pkt []byte, rate int) (samples int, ok bool) {
+	if len(pkt) < 9 || !bytes.HasPrefix(pkt, []byte{0x7F, 0xFE, 0x80, 0x01}) {
+		return 0, false
+	}
+	// FTYPE, SHORT, CPF, NBLKS, FSIZE, AMODE, SFREQ from bit 63 down.
+	v := uint64(pkt[4])<<56 | uint64(pkt[5])<<48 | uint64(pkt[6])<<40 | uint64(pkt[7])<<32 | uint64(pkt[8])<<24
+	blocks := int(v>>50&0x7F) + 1 // a decoder takes no fewer than six
+	if blocks < 6 || dtsRates[v>>26&0xF] != rate || rate == 0 {
+		return 0, false
+	}
+	return 32 * blocks, true
 }
 
 var vorbisSetupID = []byte("\x05vorbis")

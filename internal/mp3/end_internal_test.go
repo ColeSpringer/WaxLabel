@@ -64,7 +64,7 @@ const rate500 = 8 * 500 * 44100 / 1152
 // padding, as LAME writes one.
 func freeHeaded(n int, frame []byte, delay, padding int) []byte {
 	h := lameIn(slices.Clone(frame), 0x03, uint32(n), "LAME3.100", delay, padding)
-	binary.BigEndian.PutUint32(h[48:], uint32(len(h)+n*len(frame)))
+	setBytes(h, uint32(len(h)+n*len(frame)))
 	return slices.Concat(h, frames(frame, n))
 }
 

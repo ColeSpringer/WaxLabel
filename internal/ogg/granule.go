@@ -2,7 +2,6 @@ package ogg
 
 import (
 	"fmt"
-	"math"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
@@ -12,9 +11,11 @@ import (
 )
 
 // A granule position counts the samples up to the end of the last packet that ends on its page,
-// so the first audio page's position less the samples of its packets is where the stream starts:
-// 0 for a stream encoded from its first sample, more for one cut from a longer stream. The
-// length of a stream is its last position less that start (RFC 7845 section 4, libvorbisfile).
+// and a page no packet ends on states none, whatever its field holds (-1 by the spec). So the
+// position of the first audio page a packet ends on, less the samples of its packets, is where
+// the stream starts: 0 for a stream encoded from its first sample, more for one cut from a longer
+// stream. The length of a stream is its last position less that start (RFC 7845 section 4,
+// libvorbisfile).
 
 // maxStartPages bounds the audio pages read for the start: the first position is on the first
 // page a packet ends on, and a packet runs over few pages.
@@ -100,7 +101,7 @@ func (s *startScan) add(p rawPage) (uint64, error) {
 		}
 		s.total += n
 	}
-	if p.granule == math.MaxUint64 {
+	if !endsPacket(p.segs) {
 		s.done = s.pages >= maxStartPages
 		return 0, nil
 	}

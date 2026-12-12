@@ -2,6 +2,66 @@
 
 All notable changes to this project are documented here.
 
+## [1.13.0]
+
+### Fixed
+
+- A WMA file cut short, as a Windows Media Player rip or a download cut off, reads the span its
+  whole packets' payloads present: Windows Media Foundation sends packets ahead of their
+  presentation, so the send times read 2.6 s where 1.35 s plays.
+- An M4A whose `moov` the end of the file cuts inside a box the sound track does not need, as a
+  partial download cut in its cover, reads what is whole and is read-only, warning
+  `truncated-audio`; a library file with its `moov` first reads `no-audio` and the items ahead of
+  the cut. Both read `invalid-data`.
+- A FLAC file cut where its frames begin reads 0 and `no-audio`, and one cut inside its first
+  frame's header reads 0 and warns `truncated-audio`; both read STREAMINFO's total, a piped WAV's
+  placeholder 6.8 hours. An Ogg FLAC file cut before its audio reads 0 likewise; it read its
+  header's total.
+- An MP3 or ADTS stream whose audio ends inside the header of the frame after its last whole one,
+  as a cut of ffmpeg's pipe output leaves it, keeps those bytes as the cut frame and warns
+  `truncated-audio`; they read as `trailing-bytes`.
+- liquidsoap's Ogg files read as ffmpeg plays them: a page no packet ends on states no granule, so
+  an Opus link no longer reads one sample long; a `%ogg(%flac)` link that ends in a page header
+  with no body, the next link starting inside it, no longer swallows that link (40572 of 55700
+  samples and `trailing-bytes`); and a file whose first link holds headers alone takes its tags and
+  properties from the first link that holds audio, where it read `no-audio`.
+- An Ogg FLAC stream from `flac --ogg -c` of a piped WAV, its STREAMINFO stating the WAV's
+  placeholder total, reads its pages with no warning; it warned `truncated-audio`.
+- A chained Ogg file whose links run at other rates, as an Icecast rip of a stream that changed its
+  rate, adds each link converted to the first's rate and rounded up; the sum was rounded once, a
+  sample short.
+- An HE-AAC M4A that `MP4Box -add` builds from ADTS, its config naming only the LC core, reads the
+  rate and channels a decoder plays: 44.1 kHz stereo where it read 22.05 kHz, HE-AAC v2's 48 kHz
+  stereo where it read 24 kHz mono.
+- An Opus track in MP4 takes its pre-skip off once: less what its first samples' durations already
+  leave out, as GStreamer's mp4mux states them, and beside an edit list the larger of that and the
+  edit's media time, as ffmpeg's HLS fMP4 needs; it read 312 samples short or long.
+- An MP3 whose Xing or Info count no LAME or libav extension vouches for, as GStreamer's xingmux
+  (GNOME rippers) writes it and mp3splt leaves it, is measured by its frames; the count read one or
+  two frames long.
+- A self-tagged MP3 from LAME 3.97 or earlier, whose Xing byte count takes in its ID3 tags, no
+  longer warns `truncated-audio`.
+
+### Changed
+
+- An M4A with an iTunSMPB item and no edit list that plays media, as fdkaac, qaac and iTunes write
+  it, takes off the item's delay and caps at its original length, as GStreamer and Apple play it;
+  it read the priming and padding as audio, about 50 ms long. A cut file loses the delay alone.
+- A Matroska or WebM stream copy, as `ffmpeg -c copy` makes of a LAME MP3 or an opusenc Opus, reads
+  the track's encoder name as `ENCODER`, the muxer's stamp at another scope an echo; it read both
+  and warned `conflicting-families`. `lint --fix` drops that stamp.
+- A Matroska or WebM movie's audio track is measured from its first block, the span to its last
+  rounded to whole frames (Opus to 2.5 ms), then the last block's samples less DiscardPadding, less
+  CodecDelay, as ffmpeg plays it: a yt-dlp merge read 336 samples long, ffmpeg's H.264 with AAC 30
+  short. Vorbis, PCM and TrueHD keep their measured span.
+- E-AC-3 and DTS tracks in Matroska are counted by their frames, as AC-3's are, in audio-only files
+  as in movies; they ended where their last block did, up to 48 samples off.
+- A cut WMA v1 or v2 file reads whole frames, the nearest to its span: ffmpeg's own cuts move by
+  under 2 ms onto the counts ffmpeg decodes.
+- An unfinished FLAC STREAMINFO's total, as `flac -c` writes it to stdout, is a claim unless it is a
+  piped WAV's placeholder, so a stream cut between frames warns `truncated-audio`; 1.12.0 took any
+  total there as none.
+
 ## [1.12.0]
 
 ### Fixed

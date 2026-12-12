@@ -2,7 +2,6 @@ package waxlabel_test
 
 import (
 	"encoding/binary"
-	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -96,35 +95,50 @@ func TestOggChainCutLastLink(t *testing.T) {
 	}
 }
 
-// A link at another rate than the first adds its duration, and the samples it stands for are
-// counted at the first link's rate.
-func TestOggChainLinkAtAnotherRate(t *testing.T) {
-	slow := readFixture(t, notagsOgg)
-	binary.LittleEndian.PutUint32(slow[27+1+12:], 22050)
-	testfile.OggSealPage(slow[:oggPages(slow)[0].len])
-	if p := mustParseBytes(t, slow).Properties().First(); p.SampleRate != 22050 || p.Duration != 2*time.Second {
-		t.Fatalf("setup: the slowed link reads %d Hz, %v", p.SampleRate, p.Duration)
+// atRate returns a Vorbis stream with its identification header set to play at rate.
+func atRate(t *testing.T, stream []byte, rate uint32) []byte {
+	t.Helper()
+	out := slices.Clone(stream)
+	binary.LittleEndian.PutUint32(out[27+1+12:], rate)
+	testfile.OggSealPage(out[:oggPages(out)[0].len])
+	if got := mustParseBytes(t, out).Properties().First().SampleRate; got != int(rate) {
+		t.Fatalf("setup: the link reads %d Hz, want %d", got, rate)
 	}
-	fast := readFixture(t, sampleOgg)
+	return out
+}
+
+// A link at another rate than the first adds its samples counted at the first link's rate,
+// rounded up; the file's duration is the sum at that rate.
+func TestOggChainLinkAtAnotherRate(t *testing.T) {
+	cd := readFixture(t, sampleOgg)                                   // 66150 samples at 44.1 kHz
+	dat := atRate(t, withSerial(readFixture(t, notagsOgg), 1), 48000) // 44100 samples
+	fm := atRate(t, withSerial(readFixture(t, notagsOgg), 2), 32000)  // 44100 samples
+	slow := atRate(t, withSerial(readFixture(t, notagsOgg), 3), 22050)
 	for _, c := range []struct {
 		name    string
 		data    []byte
 		rate    int
 		samples uint64
 	}{
-		{"44.1 kHz then 22.05 kHz", slices.Concat(fast, slow), 44100, 154350},
-		{"22.05 kHz then 44.1 kHz", slices.Concat(slow, fast), 22050, 77175},
+		// 66150 + ceil(44100 x 44100 / 48000) + ceil(44100 x 44100 / 32000)
+		{"44.1, 48 and 32 kHz", slices.Concat(cd, dat, fm), 44100, 66150 + 40517 + 60776},
+		{"48, 44.1 and 32 kHz", slices.Concat(dat, cd, fm), 48000, 44100 + 72000 + 66150},
+		// 44100 + ceil(66150 x 32000 / 44100) + ceil(44100 x 32000 / 48000)
+		{"32, 44.1 and 48 kHz", slices.Concat(fm, cd, dat), 32000, 44100 + 48000 + 29400},
+		{"44.1 then 22.05 kHz", slices.Concat(cd, slow), 44100, 66150 + 88200},
+		{"22.05 then 44.1 kHz", slices.Concat(slow, cd), 22050, 44100 + 33075},
 	} {
 		got := mustParseBytes(t, c.data).Properties().First()
-		if got.SampleRate != c.rate || got.TotalSamples != c.samples || got.Duration != 3500*time.Millisecond {
-			t.Errorf("%s: %d Hz, %d samples, %v; want %d Hz, %d samples, 3.5s", c.name, got.SampleRate, got.TotalSamples, got.Duration, c.rate, c.samples)
+		if dur := time.Duration(float64(c.samples) / float64(c.rate) * float64(time.Second)); got.SampleRate != c.rate || got.TotalSamples != c.samples || got.Duration != dur {
+			t.Errorf("%s: %d Hz, %d samples, %v; want %d Hz, %d samples, %v", c.name, got.SampleRate, got.TotalSamples, got.Duration, c.rate, c.samples, dur)
 		}
 	}
 }
 
 // A chain ffmpeg's links make up, one at another rate where the codec has one, is as long as the
-// links ffmpeg decodes alone, added: their decoded samples for Opus and FLAC; for Vorbis, whose
-// decoder leaves the end trim in, the length ffmpeg reads from each link's granule positions.
+// links ffmpeg decodes alone, added at the first link's rate, rounded up: their decoded samples for
+// Opus and FLAC; for Vorbis, whose decoder leaves the end trim in, the length ffmpeg reads from each
+// link's granule positions.
 func TestOggDifferentialChainLength(t *testing.T) {
 	requireTool(t, "ffmpeg")
 	requireTool(t, "ffprobe")
@@ -140,7 +154,8 @@ func TestOggDifferentialChainLength(t *testing.T) {
 		t.Run(c.codec, func(t *testing.T) {
 			dir := t.TempDir()
 			var chain []byte
-			var secs float64
+			var want uint64
+			first := 0
 			for i, rate := range c.rates {
 				path := ffmpegEncode(t, filepath.Join(dir, strconv.Itoa(i)+"."+c.ext),
 					"-f", "lavfi", "-i", "sine=frequency=440:duration="+[]string{"1.3", "0.7"}[i], "-ac", "2", "-ar", strconv.Itoa(rate),
@@ -150,14 +165,73 @@ func TestOggDifferentialChainLength(t *testing.T) {
 					t.Fatal(err)
 				}
 				chain = append(chain, data...)
-				played := mustParseBytes(t, data).Properties().First().SampleRate
-				secs += float64(c.measureAlone(t, path)) / float64(played)
+				played := uint64(mustParseBytes(t, data).Properties().First().SampleRate)
+				if i == 0 {
+					first = int(played)
+				}
+				want += (uint64(c.measureAlone(t, path))*uint64(first) + played - 1) / played
 			}
 			got := mustParseBytes(t, chain).Properties().First()
-			want := uint64(math.Round(secs * float64(got.SampleRate)))
-			if got.TotalSamples != want || (got.Duration-time.Duration(secs*float64(time.Second))).Abs() > time.Microsecond {
-				t.Errorf("%d samples, %v; want the links' %d, %.6fs", got.TotalSamples, got.Duration, want, secs)
+			if dur := time.Duration(float64(want) / float64(first) * float64(time.Second)); got.TotalSamples != want || got.Duration != dur {
+				t.Errorf("%d samples, %v; want the links' %d, %v", got.TotalSamples, got.Duration, want, dur)
 			}
 		})
+	}
+}
+
+// headersOnly returns stream's header pages, those at position 0, ended as liquidsoap ends a link
+// that holds no audio: by a page of no segments at position 1.
+func headersOnly(stream []byte) []byte {
+	var end int
+	var seq uint32
+	for _, p := range oggPages(stream) {
+		if p.granule != 0 {
+			break
+		}
+		end, seq = p.off+p.len, p.seq
+	}
+	serial := binary.LittleEndian.Uint32(stream[14:])
+	return append(slices.Clone(stream[:end]), testfile.OggEmptyPage(0x04, 1, serial, seq+1)...)
+}
+
+// A link whose headers complete and that holds no audio is passed over: the first link that holds
+// audio gives the file's tags and properties, and the length is the links' that hold audio. Where
+// none does, the file holds no audio. A link whose headers never complete passes nothing over.
+func TestOggChainPassesOverLinksHoldingNoAudio(t *testing.T) {
+	for _, pair := range oggChainPairs {
+		tagged, other := readFixture(t, pair[0]), readFixture(t, pair[1])
+		empty := headersOnly(other)
+		empty2, empty3 := withSerial(empty, 0x7E58), withSerial(empty, 0x7E59)
+		later := withSerial(other, 0x7E57)
+		alone := mustParseBytes(t, tagged)
+		samples := alone.Properties().First().TotalSamples + mustParseBytes(t, later).Properties().First().TotalSamples
+		for name, links := range map[string][][]byte{
+			"one empty link":  {empty, tagged, later},
+			"two empty links": {empty, empty2, tagged, later},
+		} {
+			doc := mustParseBytes(t, slices.Concat(links...))
+			got, want := doc.Properties().First(), alone.Properties().First()
+			if got.TotalSamples != samples || got.Duration != time.Duration(float64(samples)/float64(want.SampleRate)*float64(time.Second)) {
+				t.Errorf("%s, %s: %d samples, %v; want the %d of the links holding audio", pair[0], name, got.TotalSamples, got.Duration, samples)
+			}
+			if got.Codec != want.Codec || got.SampleRate != want.SampleRate || got.Channels != want.Channels || got.OutputGain != want.OutputGain || doc.Fields().Title != "Sample Title" {
+				t.Errorf("%s, %s: %+v, title %q; want the first link holding audio's properties and tags", pair[0], name, got, doc.Fields().Title)
+			}
+			if hasWarning(doc, wl.WarnNoAudioFrames) || !hasWarning(doc, wl.WarnChainedStream) || len(doc.Warnings()) != len(alone.Warnings())+1 {
+				t.Errorf("%s, %s: warnings %v, want chained-stream alone beside %v", pair[0], name, doc.Warnings(), alone.Warnings())
+			}
+		}
+
+		none := mustParseBytes(t, slices.Concat(empty, empty2, empty3))
+		if got := none.Properties().First().TotalSamples; got != 0 || !hasWarning(none, wl.WarnNoAudioFrames) || !hasWarning(none, wl.WarnChainedStream) {
+			t.Errorf("%s, three empty links: %d samples, warnings %v; want 0, no-audio and chained-stream", pair[0], got, none.Warnings())
+		}
+
+		cut := mustParseBytes(t, slices.Concat(empty, tagged[:oggPages(tagged)[1].off+10]))
+		emptyAlone := mustParseBytes(t, empty)
+		if cut.Fields().Title != "" || cut.Properties().First() != emptyAlone.Properties().First() || !hasWarning(cut, wl.WarnNoAudioFrames) {
+			t.Errorf("%s, an empty link then one cut in its headers: %+v, title %q, warnings %v; want the empty link's %+v and no-audio",
+				pair[0], cut.Properties().First(), cut.Fields().Title, cut.Warnings(), emptyAlone.Properties().First())
+		}
 	}
 }

@@ -13,9 +13,18 @@ func OggPage(flags byte, granule uint64, serial, seq uint32, pkt []byte) []byte 
 		lacing = append(lacing, 255)
 	}
 	lacing = append(lacing, byte(n))
+	return oggPage(flags, granule, serial, seq, lacing, pkt)
+}
+
+// OggEmptyPage is a page of no segments: no packet ends on it.
+func OggEmptyPage(flags byte, granule uint64, serial, seq uint32) []byte {
+	return oggPage(flags, granule, serial, seq, nil, nil)
+}
+
+func oggPage(flags byte, granule uint64, serial, seq uint32, lacing, body []byte) []byte {
 	page := slices.Concat([]byte("OggS"), []byte{0, flags}, binary.LittleEndian.AppendUint64(nil, granule),
 		binary.LittleEndian.AppendUint32(nil, serial), binary.LittleEndian.AppendUint32(nil, seq), make([]byte, 4),
-		[]byte{byte(len(lacing))}, lacing, pkt)
+		[]byte{byte(len(lacing))}, lacing, body)
 	binary.LittleEndian.PutUint32(page[22:], oggCRC(page))
 	return page
 }

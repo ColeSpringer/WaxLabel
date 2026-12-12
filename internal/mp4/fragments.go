@@ -215,6 +215,9 @@ func readTrun(p []byte, base, at int64, def sampleDefaults, size int64) (sum sou
 		}
 		sum.ticks = satMul(uint64(held), uint64(def.duration))
 		sum.held = int64(satMul(uint64(held), uint64(def.size)))
+		for i := range min(held, firstSamples) {
+			sum.first = append(sum.first, sample{off: at + i*int64(def.size), size: int64(def.size), ticks: uint64(def.duration)})
+		}
 		return sum, addOffset(at, int64(satMul(uint64(count), uint64(def.size)))), true
 	}
 	if count > int64(len(p))/width {
@@ -233,6 +236,9 @@ func readTrun(p []byte, base, at int64, def sampleDefaults, size int64) (sum sou
 		if at >= 0 && next <= size {
 			sum.ticks = satAdd(sum.ticks, uint64(duration))
 			sum.held += int64(length)
+			if len(sum.first) < firstSamples {
+				sum.first = append(sum.first, sample{off: at, size: int64(length), ticks: uint64(duration)})
+			}
 		}
 		at = next
 	}

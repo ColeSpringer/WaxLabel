@@ -291,10 +291,11 @@ func TestWMAParse(t *testing.T) {
 const sampleWMAPackets, sampleWMAPacketLen = 854, 3200
 
 // A WMA cut short, its Data Object running past the end of the file, reads the bytes the file holds
-// as audio and the span of its whole packets as its length: from the first's send time to the last's
-// send time plus its duration (sample.wma's fifth ends at 882 ms, its fourth at 696). A cut inside the
-// first packet holds none, and one of a variable packet size keeps the play duration. Each warns once;
-// the whole file reads its play duration with no warning.
+// as audio and the span of its whole packets as its length: from the first's first payload's
+// presentation time to the last's plus its duration, as ffmpeg's muxer sends it (sample.wma's fifth
+// ends 882 ms in, its fourth 696), rounded to the whole 2048-sample frames WMA v2 decodes. A cut
+// inside the first packet holds none, and one of a variable packet size keeps the play duration.
+// Each warns once; the whole file reads its play duration with no warning.
 func TestWMACutReadsItsWholePackets(t *testing.T) {
 	data := readFixture(t, sampleWMA)
 	variable := slices.Clone(data)
@@ -302,23 +303,23 @@ func TestWMACutReadsItsWholePackets(t *testing.T) {
 	at := bytes.Index(variable, props) + 24 + 68 // the minimum packet size
 	binary.LittleEndian.PutUint32(variable[at:], sampleWMAPacketLen-1)
 	for _, c := range []struct {
-		name string
-		file []byte
-		at   int
-		want time.Duration
+		name    string
+		file    []byte
+		at      int
+		samples uint64
 	}{
-		{"at the end of the fifth packet", data, sampleWMAPackets + 5*sampleWMAPacketLen, 882 * time.Millisecond},
-		{"at the end of the fourth packet", data, sampleWMAPackets + 4*sampleWMAPacketLen, 696 * time.Millisecond},
-		{"inside the sixth packet", data, sampleWMAPackets + 5*sampleWMAPacketLen + 1000, 882 * time.Millisecond},
+		{"at the end of the fifth packet", data, sampleWMAPackets + 5*sampleWMAPacketLen, 38912},
+		{"at the end of the fourth packet", data, sampleWMAPackets + 4*sampleWMAPacketLen, 30720},
+		{"inside the sixth packet", data, sampleWMAPackets + 5*sampleWMAPacketLen + 1000, 38912},
 		{"inside the first packet", data, sampleWMAPackets + 1000, 0},
-		{"a variable packet size", variable, sampleWMAPackets + 5*sampleWMAPacketLen, 1500 * time.Millisecond},
-		{"whole", data, len(data), 1500 * time.Millisecond},
+		{"a variable packet size", variable, sampleWMAPackets + 5*sampleWMAPacketLen, 66150},
+		{"whole", data, len(data), 66150},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			doc := mustParseBytes(t, c.file[:c.at])
 			tr := doc.Properties().First()
-			if tr.Duration != c.want || tr.TotalSamples != uint64(c.want.Seconds()*44100) {
-				t.Errorf("Duration %v, TotalSamples %d; want %v", tr.Duration, tr.TotalSamples, c.want)
+			if want := time.Duration(c.samples) * time.Second / 44100; tr.TotalSamples != c.samples || tr.Duration != want {
+				t.Errorf("TotalSamples %d, Duration %v; want %d, %v", tr.TotalSamples, tr.Duration, c.samples, want)
 			}
 			want := 1
 			if c.at == len(data) {
@@ -331,6 +332,36 @@ func TestWMACutReadsItsWholePackets(t *testing.T) {
 				t.Errorf("native view %+v, want the %d bytes of packets the file holds", doc.Native().Describe(), c.at-sampleWMAPackets)
 			}
 		})
+	}
+}
+
+// wmfShaped re-times sample.wma's packets as Windows Media Foundation sends them: at a peak rate,
+// 100 ms apart, ahead of the times they present.
+func wmfShaped(data []byte) []byte {
+	out := slices.Clone(data)
+	for k := 0; sampleWMAPackets+(k+1)*sampleWMAPacketLen <= len(out); k++ {
+		at := sampleWMAPackets + k*sampleWMAPacketLen + 6 // past error correction, flags and padding length
+		binary.LittleEndian.PutUint32(out[at:], uint32(k*100))
+		binary.LittleEndian.PutUint16(out[at+4:], 100)
+	}
+	return out
+}
+
+// A cut file whose packets are sent ahead of their presentation ends at its last payload's
+// presentation time plus the step to it: sample.wma's fifth packet holds 20 frames to 4029 ms, 929 ms
+// in, its fourth 16 to 742 ms. Their send times and stated durations count for nothing.
+func TestWMACutSentAhead(t *testing.T) {
+	data := wmfShaped(readFixture(t, sampleWMA))
+	for _, c := range []struct {
+		packets int
+		samples uint64
+	}{{5, 40960}, {4, 32768}} {
+		doc := mustParseBytes(t, data[:sampleWMAPackets+c.packets*sampleWMAPacketLen])
+		tr := doc.Properties().First()
+		if want := time.Duration(c.samples) * time.Second / 44100; tr.TotalSamples != c.samples || tr.Duration != want || countWarnings(doc, wl.WarnTruncatedAudio) != 1 {
+			t.Errorf("%d packets: TotalSamples %d, Duration %v, warnings %v; want %d, %v, one truncated-audio",
+				c.packets, tr.TotalSamples, tr.Duration, doc.Warnings(), c.samples, want)
+		}
 	}
 }
 

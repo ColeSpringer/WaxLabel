@@ -24,8 +24,9 @@ func TestSetRejectsTruncatedMoov(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, stderr, code := runCLI(t, "dump", path); code != 4 || !strings.Contains(stderr, "moov atom has") {
-		t.Errorf("dump truncated moov: code=%d stderr=%q; want exit 4 naming the unusable moov bytes", code, stderr)
+	// The cut falls one byte into the header of the trak behind the mvhd.
+	if _, stderr, code := runCLI(t, "dump", path); code != 4 || !strings.Contains(stderr, "the file ends inside the header of an atom in moov") {
+		t.Errorf("dump truncated moov: code=%d stderr=%q; want exit 4 naming the cut", code, stderr)
 	}
 
 	_, stderr, code := runCLI(t, "set", path, "--set", "TITLE=X")

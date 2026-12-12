@@ -165,8 +165,9 @@ func TestNoUnboundedLine(t *testing.T) {
 		bounded(cmd+" of a long key with a bad value", text, 400)
 	}
 	asJSON, _, _ := runCLI(t, "--json", "dump", odd)
-	if doc := decodeJSONOne[jsonDocument](t, asJSON); len(doc.Warnings) == 0 || len(doc.Warnings[0].Message) < 5000 {
-		t.Errorf("dump --json should carry the warning's message whole: %d warnings", len(doc.Warnings))
+	doc := decodeJSONOne[jsonDocument](t, asJSON)
+	if i := slices.IndexFunc(doc.Warnings, func(w jsonWarning) bool { return w.Code == "invalid-text" }); i < 0 || len(doc.Warnings[i].Message) < 5000 {
+		t.Errorf("dump --json should carry the invalid-text warning's message whole: %v", doc.Warnings)
 	}
 
 	// A negative number behind padding a file holds, quoted by lint at the length of a snippet.

@@ -42,11 +42,14 @@ type node struct {
 	offset    int64 // atom start in the source
 	headerLen int64 // 8, or 16 for a 64-bit size
 	size      int64 // total atom length including the header (clamped to the region)
-	// truncated records that this atom's declared size overran the region and was clamped
-	// (only a top-level final atom can be: a truncated download). The "runs to EOF"
-	// sentinel (a declared 0) resolves to the region length before the clamp, so it never
-	// reads as truncated.
+	// truncated records that this atom's declared size overran the region and was clamped: a
+	// final atom the end of the file cuts, at the top level or last in a container so cut. The
+	// "runs to EOF" sentinel (a declared 0) resolves to the region length before the clamp, so it
+	// never reads as truncated.
 	truncated bool
+	// headerCut marks the bytes of a header the end of the file cuts, last in a cut container: an
+	// atom with no name, truncated, its header the bytes there are.
+	headerCut bool
 	// openEnded records a declared size of 0: the atom runs to the end of the file.
 	openEnded bool
 	children  []node
@@ -85,9 +88,21 @@ func trailingGap(src core.ReaderAtSized, n node, limit int64) (int64, error) {
 	return n.end() - start, err
 }
 
+// region is what bounds the atoms walkAtoms reads.
+type region uint8
+
+const (
+	// regionWhole is a whole container's payload: its children tile it.
+	regionWhole region = iota
+	// regionCut is a container the end of the file cuts: its last child may be cut too.
+	regionCut
+	// regionTop is the file, or a buffer read as one.
+	regionTop
+)
+
 // walkAtoms parses the atoms in [start, end) of src into a node tree, recursing into
 // container atoms up to the depth guard.
-func walkAtoms(src core.ReaderAtSized, start, end int64, depth *bits.Depth, limit int64, topLevel bool) ([]node, error) {
+func walkAtoms(src core.ReaderAtSized, start, end int64, depth *bits.Depth, limit int64, reg region) ([]node, error) {
 	if err := depth.Enter(); err != nil {
 		return nil, err
 	}
@@ -95,6 +110,7 @@ func walkAtoms(src core.ReaderAtSized, start, end int64, depth *bits.Depth, limi
 
 	var out []node
 	off := start
+	cutHeader := false // a 64-bit header the end of the region cuts
 walkLoop:
 	for off+8 <= end {
 		// The depth guard's element budget bounds atoms across the whole tree, not per
@@ -114,12 +130,14 @@ walkLoop:
 		openEnded := false
 		// Bytes whose size field forms no atom end the walk. At the top level they are what
 		// something appended behind the last atom, which the caller keeps and reports; in a
-		// container the tiling check below refuses them.
+		// container the tiling check below refuses them, unless they are a header the end of
+		// the file cuts.
 		switch {
 		case size == 1:
 			// A 64-bit atom needs a 16-byte header inside the region: an extended size read
 			// from outside it would let the clamp below fall under headerLen.
 			if off+16 > end {
+				cutHeader = true
 				break walkLoop
 			}
 			ext, err := bits.ReadSlice(src, off+8, 8, limit)
@@ -134,7 +152,7 @@ walkLoop:
 		case size == 0:
 			// A declared size of 0 means "runs to the end of the enclosing region," which is
 			// only meaningful for a top-level final atom (it extends to EOF).
-			if !topLevel {
+			if reg != regionTop {
 				break walkLoop
 			}
 			size, openEnded = end-off, true
@@ -146,13 +164,13 @@ walkLoop:
 		// reads as truncated.
 		truncated := false
 		if size > end-off {
-			if !topLevel {
+			if reg == regionWhole {
 				return nil, fmt.Errorf("%w: atom %q declares %d bytes but only %d remain in its container",
 					waxerr.ErrInvalidData, name, size, end-off)
 			}
-			// Top-level final atom overruns end-of-file (a truncated download): clamp so the
-			// complete earlier atoms still read. A rewrite stays consistent because such an
-			// atom is last and re-clamps identically on a re-parse of the output.
+			// A final atom the end of the file cuts (a truncated download): clamp so the whole
+			// atoms ahead still read. At the top level a rewrite stays consistent because such
+			// an atom is last and re-clamps identically on a re-parse of the output.
 			truncated = true
 			size = end - off
 		}
@@ -163,7 +181,11 @@ walkLoop:
 				return nil, err
 			}
 			if cs <= n.end() {
-				kids, err := walkAtoms(src, cs, n.end(), depth, limit, false)
+				sub := regionWhole
+				if truncated {
+					sub = regionCut
+				}
+				kids, err := walkAtoms(src, cs, n.end(), depth, limit, sub)
 				if err != nil {
 					return nil, err
 				}
@@ -177,10 +199,13 @@ walkLoop:
 		}
 		off = next
 	}
+	if reg == regionCut && off < end && (off+8 > end || cutHeader) {
+		return append(out, node{offset: off, headerLen: end - off, size: end - off, truncated: true, headerCut: true}), nil
+	}
 	// A nested container's children must exactly tile it, except that an all-zero
 	// remainder is benign: QuickTime terminates a udta user-data list with a 32-bit zero,
 	// and zero padding cannot form a misaligning atom header.
-	if !topLevel && off < end {
+	if reg != regionTop && off < end {
 		tail, err := bits.ReadSlice(src, off, end-off, limit)
 		if err != nil {
 			return nil, err

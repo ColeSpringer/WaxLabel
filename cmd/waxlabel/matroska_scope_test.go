@@ -105,6 +105,42 @@ func TestLintFixClearsMatroskaStampPair(t *testing.T) {
 	}
 }
 
+// TestLintFixDropsMatroskaCopyStamp: in ffmpeg's -c copy of an encoder-tagged source --fix drops
+// the muxer stamp at album scope though the tags hold none, keeps the encoder name at track scope,
+// and a second fix writes nothing.
+func TestLintFixDropsMatroskaCopyStamp(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "copy.mka")
+	data := testfile.Matroska("matroska", "", testfile.El(testfile.IDTags, slices.Concat(
+		testfile.TagGroup(0, testfile.SimpleTag("ENCODER", "Lavf62.3.100")),
+		testfile.TagGroup(1, testfile.SimpleTag("ENCODER", "LAME3.101")))))
+	if err := os.WriteFile(file, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out, errb, code := runCLI(t, "lint", "--fix", file)
+	if code != 0 || !strings.Contains(out, "fixed:") {
+		t.Fatalf("lint --fix exit = %d, want 0 with a fix: %s%s", code, out, errb)
+	}
+	dump, _, _ := runCLI(t, "dump", "--native", file)
+	_, blocks, _ := strings.Cut(dump, "native blocks")
+	blocks, _, _ = strings.Cut(blocks, "families (")
+	album, track, ok := strings.Cut(blocks, "scope=track")
+	if !ok || strings.Contains(blocks, "Lavf") || strings.Contains(album, "ENCODER") || !strings.Contains(track, "LAME3.101") {
+		t.Errorf("the stamp is left, or the encoder name left the track scope:\n%s", dump)
+	}
+
+	before, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, _, code := runCLI(t, "lint", "--fix", file); code != 0 || !strings.Contains(out, "nothing to fix") {
+		t.Errorf("second lint --fix exit = %d, want 0 with nothing to fix:\n%s", code, out)
+	}
+	if after, _ := os.ReadFile(file); !bytes.Equal(before, after) {
+		t.Errorf("a second lint --fix rewrote the file (%d -> %d bytes)", len(before), len(after))
+	}
+}
+
 // Matroska element IDs the synthesized files use beyond testfile's.
 const (
 	idTimestampScale = 0x2AD7B1

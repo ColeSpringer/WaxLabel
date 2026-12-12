@@ -10,11 +10,13 @@ import (
 	mathbits "math/bits"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/frames"
 	"github.com/colespringer/waxlabel/internal/mapping"
 	"github.com/colespringer/waxlabel/internal/mpeg4audio"
 	"github.com/colespringer/waxlabel/internal/vorbis"
@@ -43,7 +45,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 
 	depth := bits.NewDepth(opts.Limits.MaxDepth).WithElementCap(opts.Limits.MaxElements, "MP4 atoms")
-	top, err := walkAtoms(src, 0, size, depth, limit, true)
+	top, err := walkAtoms(src, 0, size, depth, limit, regionTop)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +104,14 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		}
 		return nil, fmt.Errorf("%w: MP4 has no moov box", waxerr.ErrInvalidData)
 	}
+	// A moov the end of the file cuts below its own children reads what is whole ahead of the cut.
+	if cut := cutBelow(moov); len(cut) > 0 {
+		d.cutInside = cutWhere(cut)
+		if cut[0].id() == "mvhd" {
+			return nil, cutAheadOfSound(d.cutInside)
+		}
+		moov = dropCut(moov)
+	}
 	d.moov = refPtr(moov)
 	d.moovUnsized = moov.truncated || moov.openEnded
 	// The moov read is resized by whatever grows it and an mdat is sized or refused where one
@@ -124,7 +134,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	// meta gap below does: with no udta, buildCreated appends the new tag path at
 	// moov.end() (write.go, the default branch), but a re-parse resolves moov's children at
 	// their recorded ends, so the path sits past a stray all-zero remainder, misaligned.
-	if _, ok := moov.find("udta"); !ok {
+	if _, ok := moov.find("udta"); !ok && d.cutInside == "" {
 		gap, err := trailingGap(src, moov, limit)
 		if err != nil {
 			return nil, err
@@ -151,6 +161,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	tracks, err := readTracks(src, moov, limit)
 	if err != nil {
 		return nil, err
+	}
+	if d.cutInside != "" && tracks.audio < 0 {
+		return nil, cutAheadOfSound(d.cutInside)
 	}
 	// The chapter track counts as this file whatever its dref says, so its tables answer to the rule
 	// above too, once the track is known.
@@ -181,8 +194,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		d.offsetsFromStart = audio.fromStart || slices.ContainsFunc(d.offTables, func(t offsetTable) bool {
 			return t.sound && !t.external && len(t.entries) > 0
 		})
-		l := soundLength(timing, audio, d.preSkip)
-		d.track.Duration, d.track.TotalSamples = l.duration(), l.samples(d.track.SampleRate)
+		if err := probeImplicitAAC(src, d, audio.first, limit); err != nil {
+			return nil, err
+		}
 	}
 
 	// Tag path: moov.udta.meta.ilst, or a meta directly under moov. Each level is optional; record
@@ -218,7 +232,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 			// A gap between meta's last child and meta.end() corrupts a create-ilst edit:
 			// buildCreated appends the new ilst at meta.end(), but a re-parse resolves the
 			// first child at childStart/last-child-end (earlier), so the ilst is misaligned.
-			if st.ilst == nil {
+			if st.ilst == nil && d.cutInside == "" {
 				gap, err := trailingGap(src, meta, limit)
 				if err != nil {
 					return nil, err
@@ -249,6 +263,18 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		d.metaAtMoov = true
 	case udtaStore != nil:
 		d.setStore(*udtaStore)
+	}
+	if tracks.audio >= 0 {
+		var g gapless
+		if d.track.Codec != "Opus" {
+			g = itunSMPB(d.items, d.track.SampleRate)
+		}
+		skip, err := opusPreSkip(src, timing, audio, d.preSkip, limit)
+		if err != nil {
+			return nil, err
+		}
+		l := soundLength(timing, audio, skip, g)
+		d.track.Duration, d.track.TotalSamples = l.duration(), l.samples(d.track.SampleRate)
 	}
 
 	// Chapters: a Nero chpl list and/or a QuickTime chapter text track project
@@ -303,7 +329,11 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	// The moov atom itself was clamped to EOF: a truncated download whose remaining bytes
 	// still tile cleanly to moov.end(), so the check above accepted it. Warn like the mdat
 	// truncation.
-	if moov.truncated {
+	switch {
+	case d.cutInside != "":
+		media.Warnings = core.Warn(media.Warnings, core.WarnTruncatedAudio,
+			fmt.Sprintf("the file ends inside %s; what that atom holds past the end is not read", d.cutInside))
+	case moov.truncated:
 		media.Warnings = core.WarnTruncated(media.Warnings, "the moov atom")
 	}
 	// Movie fragments: the initial movie box's tags are read exactly, so the wording avoids
@@ -371,6 +401,51 @@ func duplicateWarnings(d *doc) []core.Warning {
 			strings.Join(labels, ", ")), names, keys...)
 	}
 	return ws
+}
+
+// cutBelow returns the atoms below n the end of the file cuts, outermost first: n's last child
+// when it is cut, then that one's, and so on.
+func cutBelow(n node) []node {
+	var out []node
+	for k := len(n.children); k > 0 && n.children[k-1].truncated; k = len(n.children) {
+		n = n.children[k-1]
+		out = append(out, n)
+	}
+	return out
+}
+
+// cutAheadOfSound is the error for a moov cut inside a box its sound track needs, or ahead of it.
+func cutAheadOfSound(where string) error {
+	return fmt.Errorf("%w: the file ends inside %s, before the sound track's boxes are whole",
+		waxerr.ErrInvalidData, where)
+}
+
+// cutWhere names the innermost of the cut atoms below moov, as a path from moov.
+func cutWhere(cut []node) string {
+	names := []string{"moov"}
+	for _, n := range cut {
+		if n.headerCut {
+			return "the header of an atom in " + strings.Join(names, ".")
+		}
+		names = append(names, itemLabel(n.name))
+	}
+	return strings.Join(names, ".")
+}
+
+// dropCut returns n without the atoms below it the end of the file cuts, so none is read for its
+// content, except a udta, meta or ilst on the tag path, whose whole children still read.
+func dropCut(n node) node {
+	k := len(n.children)
+	if k == 0 || !n.children[k-1].truncated {
+		return n
+	}
+	last := n.children[k-1]
+	n.children = n.children[: k-1 : k-1]
+	switch n.id() + "." + last.id() {
+	case "moov.udta", "moov.meta", "udta.meta", "meta.ilst":
+		n.children = append(n.children, dropCut(last))
+	}
+	return n
 }
 
 // nodesNamed returns the nodes in list carrying the given name.
@@ -795,12 +870,25 @@ type soundSamples struct {
 	timed bool   // the sample tables were read through, its stts with them
 	// fromStart: a fragment places them at a base data offset, counted from the start of the file.
 	fromStart bool
+	first     []sample // the first firstSamples of them, in order
+}
+
+// firstSamples is how many of the sound track's first samples are kept: those an SBR probe
+// examines.
+const firstSamples = mpeg4audio.ProbeFrames
+
+// sample is one sample the file holds: where its bytes start, how many, and the duration its table
+// states, in media units.
+type sample struct {
+	off, size int64
+	ticks     uint64
 }
 
 func (s *soundSamples) add(o soundSamples) {
 	s.held = int64(min(satAdd(uint64(s.held), uint64(o.held)), math.MaxInt64))
 	s.ticks = satAdd(s.ticks, o.ticks)
 	s.fromStart = s.fromStart || o.fromStart
+	s.first = append(s.first, o.first[:min(len(o.first), firstSamples-len(s.first))]...)
 }
 
 // span is a length in units of a timescale.
@@ -820,13 +908,14 @@ func (s span) samples(rate int) uint64 {
 }
 
 // soundLength is the sound track's length: the durations of its samples the file holds less the
-// head trim, the media time of its first edit that plays media or, with no such edit, an Opus
-// track's pre-skip. Where the segments of those edits state a length short of that by more than
-// one movie tick, as iTunes cuts its padding off, the segments are the length; one ffmpeg rounded
-// to the movie's milliseconds is no cut, and a segment of 0, as ffmpeg's delay_moov writes, states
-// none. Where the samples or their timescale were not read it is the mdhd's duration, capped by
-// the edit list's.
-func soundLength(tm trackTiming, s soundSamples, preSkip int) span {
+// head trim, the media time of its first edit that plays media or what an Opus track's samples
+// still hold of its pre-skip where that is larger, or with no such edit, that pre-skip or the
+// gapless trims of an iTunSMPB item. Where the segments of those edits state a length short
+// of that by more than one movie tick, as iTunes cuts its padding off, the segments are the length;
+// one ffmpeg rounded to the movie's milliseconds is no cut, and a segment of 0, as ffmpeg's
+// delay_moov writes, states none. Where the samples or their timescale were not read it is the
+// mdhd's duration, capped by the edit list's.
+func soundLength(tm trackTiming, s soundSamples, skip uint64, g gapless) span {
 	if !s.timed || tm.mediaScale == 0 {
 		l := span{tm.mediaDuration, tm.mediaScale}
 		if tm.movieScale > 0 && tm.edits != nil {
@@ -837,14 +926,124 @@ func soundLength(tm trackTiming, s soundSamples, preSkip int) span {
 		return l
 	}
 	trim, media, played, stated := headEdit(tm.edits)
-	if !media && preSkip > 0 {
-		trim = mulDivRound(uint64(preSkip), uint64(tm.mediaScale), 48000)
+	switch {
+	case media:
+		trim = max(trim, skip)
+	case skip > 0:
+		trim = skip
+	case g.rate > 0 && (g.delay > 0 || g.length > 0):
+		return g.trimmed(s.ticks, tm.mediaScale)
 	}
 	l := span{s.ticks - min(trim, s.ticks), tm.mediaScale}
 	if stated && played < math.MaxUint64 && tm.movieScale > 0 && productLess(played+1, uint64(tm.mediaScale), l.units, uint64(tm.movieScale)) {
 		return span{played, tm.movieScale}
 	}
 	return l
+}
+
+// opusPreSkip is what an Opus track's samples still hold of the pre-skip its dOps states, in media
+// units: the pre-skip less what the first samples' durations leave out of their packets, added up
+// in order until one states its whole packet, as GStreamer's mp4mux states its first sample short.
+func opusPreSkip(src core.ReaderAtSized, tm trackTiming, s soundSamples, preSkip int, limit int64) (uint64, error) {
+	if preSkip <= 0 || !s.timed || tm.mediaScale == 0 {
+		return 0, nil
+	}
+	skip := mulDivRound(uint64(preSkip), uint64(tm.mediaScale), 48000)
+	for _, f := range s.first {
+		if skip == 0 {
+			break
+		}
+		toc, err := bits.ReadSlice(src, f.off, min(f.size, 2), limit)
+		if fatal := bits.Fatal(err); fatal != nil {
+			return 0, fatal
+		}
+		n, ok := frames.Opus(toc)
+		if err != nil || !ok {
+			break
+		}
+		holds := mulDivRound(uint64(n), uint64(tm.mediaScale), 48000)
+		if f.ticks >= holds {
+			break
+		}
+		skip -= min(skip, holds-f.ticks)
+	}
+	return skip, nil
+}
+
+// probeImplicitAAC shows an AAC track's first samples to the probe of a config that leaves SBR, or
+// parametric stereo over a mono core, to its frames, over a core of 24 kHz or less, and takes the
+// rate, channels and profile they play. No encoder writes implicit SBR over a faster core.
+func probeImplicitAAC(src core.ReaderAtSized, d *doc, first []sample, limit int64) error {
+	if d.asc == nil || d.asc.SampleRate > 24000 || len(first) == 0 {
+		return nil
+	}
+	p := mpeg4audio.NewImplicit(d.asc)
+	if p == nil {
+		return nil
+	}
+	for _, f := range first {
+		var frame []byte
+		if f.size <= mpeg4audio.MaxFrame {
+			b, err := bits.ReadSlice(src, f.off, f.size, limit)
+			if fatal := bits.Fatal(err); fatal != nil {
+				return fatal
+			}
+			if err == nil {
+				frame = b
+			}
+		}
+		p.Frame(frame)
+	}
+	p.Apply(&d.track)
+	return nil
+}
+
+// gapless is what an iTunSMPB item states, in samples at the rate the track plays: the delay and
+// the original length, 0 where a field does not read.
+type gapless struct {
+	delay, length uint64
+	rate          int
+}
+
+// itunSMPB reads the first com.apple.iTunes iTunSMPB item: its second hex field is the delay and
+// its fourth the original length. Its padding is not read.
+func itunSMPB(items []item, rate int) gapless {
+	for _, it := range items {
+		if it.mdta() || it.id() != "----" {
+			continue
+		}
+		mean, name, at, ok := parseMeanName(it.payload)
+		if !ok || mean != itunesMean || name != "iTunSMPB" {
+			continue
+		}
+		g := gapless{rate: rate}
+		if atoms, ok := parseDataAtoms(it.payload[at:]); ok {
+			f := strings.Fields(string(atoms[0].value))
+			hex := func(i int) uint64 {
+				if i < len(f) {
+					if v, err := strconv.ParseUint(f[i], 16, 64); err == nil {
+						return v
+					}
+				}
+				return 0
+			}
+			g.delay, g.length = hex(1), hex(3)
+		}
+		return g
+	}
+	return gapless{}
+}
+
+// trimmed is ticks of scale at the played rate less the delay, so a file cut inside the delay plays
+// nothing, capped at the original length where one is stated. Counting at the played rate keeps an
+// HE-AAC track's odd length whole in a timescale of its core rate.
+func (g gapless) trimmed(ticks uint64, scale uint32) span {
+	held := mulDivRound(ticks, uint64(g.rate), uint64(scale))
+	held -= min(g.delay, held)
+	if g.length > 0 {
+		held = min(held, g.length)
+	}
+	return span{held, uint32(g.rate)}
 }
 
 // headEdit reads an elst payload: the media time of its first edit that plays media, and the
@@ -1054,7 +1253,43 @@ func trackChunks(src core.ReaderAtSized, stbl node, d *doc, table *offsetTable, 
 			return nil, soundSamples{}, false, err
 		}
 	}
+	// part reads the next n samples of the chunk, the bytes from the first of which to the file's end
+	// are room: their bytes, how many of them from the first end within room and their bytes, and
+	// those samples' durations.
+	part := func(n, room int64) (length, kept, keptBytes int64, ticks uint64, ok bool, err error) {
+		// Both factors are 32 bits, so their product can pass an int64.
+		length = n / ratio.samples * ratio.bytes
+		if ratio.bytes > 0 && n/ratio.samples > math.MaxInt64/ratio.bytes {
+			length = math.MaxInt64
+		}
+		kept, keptBytes = n, length
+		switch {
+		case shared == 0:
+			if length, kept, keptBytes, ok, err = sumSizes(&sizes, n, room); err != nil || !ok {
+				return 0, 0, 0, 0, false, err
+			}
+		case room < length:
+			kept = 0
+			if room >= 0 {
+				kept = min(n, room/ratio.bytes*ratio.samples)
+			}
+			keptBytes = kept / ratio.samples * ratio.bytes
+		}
+		if timed {
+			ticks, ok, err = times.take(kept)
+			if ok && err == nil {
+				_, ok, err = times.take(n - kept)
+			}
+			if err != nil {
+				return 0, 0, 0, 0, false, err
+			}
+			timed = ok
+		}
+		return length, kept, keptBytes, ticks, true, nil
+	}
 	size := src.Size()
+	// The first samples are read one at a time and kept, while each ends in the file.
+	keeping := !table.external && ratio.samples == 1
 	next := int64(0) // the first sample of the chunk
 	for c, e := range table.entries {
 		n, ok, err := runs.samples(c + 1)
@@ -1070,34 +1305,32 @@ func trackChunks(src core.ReaderAtSized, stbl node, d *doc, table *offsetTable, 
 				room = size - int64(e)
 			}
 		}
-		// Both factors are 32 bits, so their product can pass an int64.
-		length := samples / ratio.samples * ratio.bytes
-		if ratio.bytes > 0 && samples/ratio.samples > math.MaxInt64/ratio.bytes {
-			length = math.MaxInt64
+		lead := int64(0)
+		if keeping {
+			lead = min(samples, int64(firstSamples-len(held.first)))
 		}
-		kept, keptBytes := samples, length
-		switch {
-		case shared == 0:
-			if length, kept, keptBytes, ok, err = sumSizes(&sizes, samples, room); err != nil || !ok {
+		var length, kept, keptBytes int64
+		var ticks uint64
+		for i := int64(0); i <= lead; i++ {
+			n := int64(1)
+			if i == lead {
+				n = samples - lead
+			}
+			l, k, kb, tk, ok, err := part(n, room)
+			if err != nil || !ok {
 				return nil, soundSamples{}, false, err
 			}
-		case room < length:
-			kept = 0
-			if room >= 0 {
-				kept = min(samples, room/ratio.bytes*ratio.samples)
+			if i < lead && k == 1 {
+				held.first = append(held.first, sample{off: int64(e) + length, size: l, ticks: tk})
 			}
-			keptBytes = kept / ratio.samples * ratio.bytes
+			length = int64(min(satAdd(uint64(length), uint64(l)), math.MaxInt64))
+			kept, keptBytes, ticks = kept+k, keptBytes+kb, satAdd(ticks, tk)
+			if room -= l; room < 0 {
+				room = -1
+			}
 		}
-		if timed {
-			ticks, ok, err := times.take(kept)
-			if ok && err == nil {
-				_, ok, err = times.take(samples - kept)
-			}
-			if err != nil {
-				return nil, soundSamples{}, false, err
-			}
-			held.ticks, timed = satAdd(held.ticks, ticks), ok
-		}
+		keeping = keeping && kept >= lead
+		held.ticks = satAdd(held.ticks, ticks)
 		held.add(soundSamples{held: keptBytes})
 		next += samples
 		table.lengths[c] = length
@@ -1582,7 +1815,7 @@ func applyEntryConfig(d *doc, cfg entryConfig) {
 		// The raw spelling; the root parse canonicalizes it and keeps this as the profile.
 		d.track.Codec = cfg.codec
 	}
-	if cfg.asc != nil {
+	if d.asc = cfg.asc; cfg.asc != nil {
 		applyAACConfig(d, *cfg.asc)
 	}
 	if cfg.sampleRate > 0 {

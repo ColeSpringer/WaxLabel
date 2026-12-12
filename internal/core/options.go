@@ -138,7 +138,8 @@ type WriteOptions struct {
 	Touched map[tag.Key]bool
 	// AllowUnrecognizedPictures embeds pictures without recognized image headers.
 	AllowUnrecognizedPictures bool
-	// StripEncoderStamp removes transcoder stamps (WAV ISFT, FLAC/Ogg vendor). Gates on IsTranscoderStamp.
+	// StripEncoderStamp removes transcoder stamps (FLAC/Ogg vendor always; WAV ISFT and Matroska
+	// ENCODER SimpleTags where the edit leaves ENCODER alone). Gates on IsTranscoderStamp.
 	StripEncoderStamp bool
 	// WebMSubset: file-less Matroska capability query uses WebM restrictions.
 	WebMSubset bool

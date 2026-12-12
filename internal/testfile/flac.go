@@ -5,14 +5,23 @@ import (
 	"slices"
 )
 
-// FLAC is "fLaC", a STREAMINFO (44100 Hz, 2 channels, 16-bit), the given blocks with the last one
-// flagged (STREAMINFO when there are none), and a frame sync.
+// FLAC is "fLaC", a STREAMINFO (44100 Hz, 2 channels, 16-bit, no total), the given blocks with the
+// last one flagged (STREAMINFO when there are none), and one frame of 4096 samples of silence.
 func FLAC(blocks ...[]byte) []byte {
 	all := append([][]byte{FLACBlock(0, streamInfo())}, blocks...)
 	last := slices.Clone(all[len(all)-1])
 	last[0] |= 0x80
 	all[len(all)-1] = last
-	return slices.Concat([]byte("fLaC"), slices.Concat(all...), []byte{0xFF, 0xF8})
+	return slices.Concat([]byte("fLaC"), slices.Concat(all...), SilentFLACFrame(0))
+}
+
+// SilentFLACFrame is frame num of FLAC's stream: 4096 samples of digital silence, two constant
+// subframes.
+func SilentFLACFrame(num int) []byte {
+	h := FLACFrame(num, 4096)
+	fr := slices.Concat(h[:len(h)-8], make([]byte, 6))
+	c := FLACFrameCRC(0, fr)
+	return append(fr, byte(c>>8), byte(c))
 }
 
 // FLACBlock is an unflagged metadata block; FLAC and OggFLAC flag the last one.

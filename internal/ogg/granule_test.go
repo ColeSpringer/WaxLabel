@@ -224,3 +224,25 @@ func TestFLACStreamCutFromALongerOne(t *testing.T) {
 		}
 	}
 }
+
+// TestStartScanPassesOverAPageNoPacketEndsOn: a page of no segments states no position, whatever
+// its granule field holds, so the start is read from the page behind it.
+func TestStartScanPassesOverAPageNoPacketEndsOn(t *testing.T) {
+	const serial, offset = 0x4F4747, 480000
+	stream := slices.Concat(
+		buildOpusStreamAt(t, 0, 0, 0),
+		buildPage(0, 0, serial, 2, nil, nil),
+		buildPage(0, offset+960, serial, 3, []byte{1}, []byte{0x08}),
+		buildPage(0, offset+1920, serial, 4, []byte{1}, []byte{0x08}),
+	)
+	m, err := parse(context.Background(), Codec{}, core.BytesSource(stream), core.DefaultParseOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Native.(*doc).startGranule; got != offset {
+		t.Errorf("start granule = %d, want %d", got, offset)
+	}
+	if got := m.Properties.First().TotalSamples; got != 1920 {
+		t.Errorf("total samples = %d, want 1920", got)
+	}
+}

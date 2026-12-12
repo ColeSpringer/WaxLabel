@@ -7,6 +7,7 @@ import (
 
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/id3"
+	"github.com/colespringer/waxlabel/internal/mpeg4audio"
 	"github.com/colespringer/waxlabel/waxerr"
 )
 
@@ -140,6 +141,8 @@ type doc struct {
 	size  int64
 	// preSkip is the samples at 48 kHz an Opus track's dOps says decode ahead of its audio.
 	preSkip int
+	// asc is an AAC track's AudioSpecificConfig, nil for another codec or one that does not parse.
+	asc *mpeg4audio.Config
 	// appendAt is where a new top-level atom goes: behind the last whole one, ahead of stray
 	// bytes and of a final atom, neither an mdat nor the moov read, that reaches the end of the
 	// file only by a declared size of 0 or a clamp and would take in anything written after it.
@@ -158,6 +161,9 @@ type doc struct {
 	// clamped, which is also what bytes appended after the last atom look like. mdat, moof and
 	// moov are excluded: they carry their own truncated-audio warnings.
 	oversizedAtom string
+	// cutInside names where the end of the file cuts the moov below its own children, behind the
+	// sound track's boxes; empty when it does not.
+	cutInside string
 
 	// ahead is the stray leading ID3v2 tag ahead of the first box, which every offset counts from.
 	ahead id3.StrayAhead
@@ -246,6 +252,9 @@ func (d *doc) refuseWrite() error {
 		// box), so refuse on presence rather than parse its nibble-packed extent table.
 		return fmt.Errorf("%w: MP4 carries an iloc item-location box this codec cannot relocate",
 			waxerr.ErrUnsupportedFormat)
+	case d.cutInside != "":
+		return fmt.Errorf("%w: the file ends inside %s; a rewrite would have to rebuild what the cut leaves",
+			waxerr.ErrInvalidData, d.cutInside)
 	}
 	return nil
 }

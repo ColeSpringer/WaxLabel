@@ -34,6 +34,13 @@ var (
 // mkvNs is n samples at rate in nanoseconds, as a muxer rounds them for CodecDelay or DiscardPadding.
 func mkvNs(n, rate int) int64 { return int64(math.Round(float64(n) * 1e9 / float64(rate))) }
 
+// E-AC-3 and DTS frames from ffmpeg's encoders at 48 kHz: an independent syncframe of six blocks,
+// 1536 samples, and a DTS core frame of 16 PCM blocks, 512 samples.
+var (
+	eac3Head = []byte{0x0B, 0x77, 0x01, 0x7F, 0x34, 0x87}
+	dtsHead  = []byte{0x7F, 0xFE, 0x80, 0x01, 0xFC, 0x3C, 0x75, 0xB0, 0xB6}
+)
+
 // mkvFrames is n copies of frame.
 func mkvFrames(n int, frame []byte) [][]byte {
 	out := make([][]byte, n)
@@ -214,6 +221,52 @@ func TestMatroskaTracksAreMeasuredApart(t *testing.T) {
 	}
 }
 
+// E-AC-3 counts each block's samples from the independent syncframe it opens with, the dependent
+// substream behind it adding none, and DTS from its core header, the extension substream behind it
+// adding none. A block that opens with a dependent substream, a DTS core at a rate unlike the
+// track's, or DTS Express, which has no core, does not measure: the track is timed as one whose
+// frames are not counted.
+func TestMatroskaEAC3AndDTSCountTheirFrames(t *testing.T) {
+	build := func(codec string, rate float64, frame []byte) []byte {
+		track := testfile.AudioTrack(1, codec, rate, 2, 0)
+		return testfile.AudioFile(0, 999, [][]byte{track},
+			testfile.Cluster(0, testfile.SimpleBlock(1, 0, testfile.XiphLacing, mkvFrames(4, frame)...),
+				testfile.SimpleBlock(1, 100, testfile.NoLacing, frame)),
+			testfile.Cluster(150, testfile.SimpleBlock(1, 0, testfile.NoLacing, frame)))
+	}
+	dependent := []byte{0x0B, 0x77, 0x41, 0x7F, 0x34, 0x87}
+	extension := []byte{0x64, 0x58, 0x20, 0x25}
+	for _, c := range []struct {
+		name, codec string
+		rate        float64
+		frame       []byte
+		want        uint64
+	}{
+		{"E-AC-3", "A_EAC3", 48000, mkvPacket(768, eac3Head...), 6 * 1536},
+		{"E-AC-3 with a dependent substream", "A_EAC3", 48000, slices.Concat(mkvPacket(768, eac3Head...), mkvPacket(256, dependent...)), 6 * 1536},
+		{"DTS", "A_DTS", 48000, mkvPacket(1006, dtsHead...), 6 * 512},
+		{"DTS-HD with an extension substream", "A_DTS", 48000, slices.Concat(mkvPacket(1006, dtsHead...), mkvPacket(2000, extension...)), 6 * 512},
+	} {
+		if tr := mkvTrack(t, build(c.codec, c.rate, c.frame)); tr.TotalSamples != c.want {
+			t.Errorf("%s: %d samples, want %d", c.name, tr.TotalSamples, c.want)
+		}
+	}
+	for _, c := range []struct {
+		name, codec string
+		rate        float64
+		frame       []byte
+	}{
+		{"E-AC-3 opening with a dependent substream", "A_EAC3", 48000, mkvPacket(256, dependent...)},
+		{"a DTS core at 48 kHz in a 96 kHz track", "A_DTS", 96000, mkvPacket(1006, dtsHead...)},
+		{"DTS Express", "A_DTS/EXPRESS", 48000, mkvPacket(1006, extension...)},
+	} {
+		got, want := mkvTrack(t, build(c.codec, c.rate, c.frame)), mkvTrack(t, build("A_TRUEHD", c.rate, c.frame))
+		if got.TotalSamples != want.TotalSamples || got.Duration != want.Duration {
+			t.Errorf("%s: %d samples, %v; want %d, %v, as uncounted", c.name, got.TotalSamples, got.Duration, want.TotalSamples, want.Duration)
+		}
+	}
+}
+
 // A subtitle track beside the audio is no video: every block is still walked, and the audio reads
 // its frames.
 func TestMatroskaSubtitleTrackLeavesTheWalkExact(t *testing.T) {
@@ -228,8 +281,9 @@ func TestMatroskaSubtitleTrackLeavesTheWalkExact(t *testing.T) {
 	}
 }
 
-// Older mkvmerge stripped the bytes every MP3 and AC-3 frame opens with into the track's
-// ContentCompSettings (header removal, its default then); the frames measure as they did whole.
+// Older mkvmerge stripped the bytes every MP3, AC-3, E-AC-3 and DTS frame opens with into the
+// track's ContentCompSettings (header removal, its default then); the frames measure as they did
+// whole.
 func TestMatroskaHeaderRemovalMeasuresAsWithout(t *testing.T) {
 	for _, c := range []struct {
 		name, codec string
@@ -242,6 +296,8 @@ func TestMatroskaHeaderRemovalMeasuresAsWithout(t *testing.T) {
 		{"MP3, three bytes", "A_MPEG/L3", 44100, mkvPacket(417, mp3Head...), 3, 6 * 1152},
 		{"MP3 at 22.05 kHz, two bytes", "A_MPEG/L3", 22050, mkvPacket(208, 0xFF, 0xF3, 0x90, 0x64), 2, 6 * 576},
 		{"AC-3, its sync word", "A_AC3", 48000, mkvPacket(768, 0x0B, 0x77), 2, 6 * 1536},
+		{"E-AC-3, its sync word", "A_EAC3", 48000, mkvPacket(768, eac3Head...), 2, 6 * 1536},
+		{"DTS, its sync word", "A_DTS", 48000, mkvPacket(1006, dtsHead...), 4, 6 * 512},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			build := func(encodings []byte, frame []byte) []byte {
@@ -343,14 +399,14 @@ func TestMatroskaInfoDurationWhereNoBlockTimesTheTrack(t *testing.T) {
 	}
 }
 
-// A track of a codec whose frames are not counted (E-AC-3), or whose frames are zlib-compressed or
+// A track of a codec whose frames are not counted (TrueHD), or whose frames are zlib-compressed or
 // encrypted, ends where its last block does: its timestamp plus its BlockDuration, which leaves
 // its DiscardPadding out, as ffmpeg writes it, else the track's DefaultDuration a frame less the
 // padding; less the track's CodecDelay.
 func TestMatroskaUncountedTrackEndsWithItsLastBlock(t *testing.T) {
 	flac := testfile.El(testfile.IDCodecPrivate, testfile.FLACPrivate())
-	frame := mkvPacket(300, 0x0B, 0x77)
-	eac3 := testfile.AudioTrack(1, "A_EAC3", 48000, 2, 0, testfile.Uint(testfile.IDDefaultDuration, 32000000))
+	frame := mkvPacket(300, 0xF8, 0x72)
+	truehd := testfile.AudioTrack(1, "A_TRUEHD", 48000, 2, 0, testfile.Uint(testfile.IDDefaultDuration, 32000000))
 	pad := testfile.Int(testfile.IDDiscardPadding, 10000000)
 	for _, c := range []struct {
 		name  string
@@ -359,10 +415,10 @@ func TestMatroskaUncountedTrackEndsWithItsLastBlock(t *testing.T) {
 		rate  int
 		want  time.Duration
 	}{
-		{"E-AC-3 by DefaultDuration", eac3, testfile.SimpleBlock(1, 100, testfile.XiphLacing, frame, frame), 48000, 1164 * time.Millisecond},
-		{"E-AC-3 by DefaultDuration, less its padding", eac3,
+		{"TrueHD by DefaultDuration", truehd, testfile.SimpleBlock(1, 100, testfile.XiphLacing, frame, frame), 48000, 1164 * time.Millisecond},
+		{"TrueHD by DefaultDuration, less its padding", truehd,
 			testfile.BlockGroup(testfile.BlockBody(1, 100, testfile.XiphLacing, frame, frame), pad), 48000, 1154 * time.Millisecond},
-		{"E-AC-3 by BlockDuration", eac3,
+		{"TrueHD by BlockDuration", truehd,
 			testfile.BlockGroup(testfile.BlockBody(1, 100, testfile.NoLacing, frame), testfile.Uint(testfile.IDBlockDuration, 40), pad), 48000, 1140 * time.Millisecond},
 		{"zlib-compressed FLAC by BlockDuration", testfile.AudioTrack(1, "A_FLAC", 44100, 2, 16, flac, testfile.ZlibFrames()),
 			testfile.BlockGroup(testfile.BlockBody(1, 100, testfile.NoLacing, frame), testfile.Uint(testfile.IDBlockDuration, 93)), 44100, 1193 * time.Millisecond},
@@ -379,9 +435,9 @@ func TestMatroskaUncountedTrackEndsWithItsLastBlock(t *testing.T) {
 			}
 		})
 	}
-	// Nothing times a last block of E-AC-3 that states no DefaultDuration, as ffmpeg writes it: Info
+	// Nothing times a last block of TrueHD that states no DefaultDuration, as ffmpeg writes it: Info
 	// Duration stands.
-	bare := testfile.AudioTrack(1, "A_EAC3", 48000, 2, 0)
+	bare := testfile.AudioTrack(1, "A_TRUEHD", 48000, 2, 0)
 	tr := mkvTrack(t, testfile.AudioFile(0, 1132, [][]byte{bare}, testfile.Cluster(0, testfile.SimpleBlock(1, 0, testfile.NoLacing, frame)),
 		testfile.Cluster(1000, testfile.SimpleBlock(1, 100, testfile.NoLacing, frame))))
 	if tr.Duration != 1132*time.Millisecond || tr.TotalSamples != 54336 {
@@ -425,13 +481,13 @@ func TestMatroskaLowDelayAACIsNotCountedAs1024(t *testing.T) {
 	}
 }
 
-// In a file with a video track every audio track ends where its last block does, found from the
-// last cluster back: the clusters ahead are not walked, so a gap in the audio does not count
-// against it. Its frames' samples time a counted codec's last block, less its DiscardPadding, over
-// a BlockDuration that leaves part of the frame out: a decoder plays the frame whole, as ffmpeg
-// plays its AC-3 so; another codec's BlockDuration times it. The timing the track's first block
-// claims past the samples it decodes comes off, as ffmpeg times the first Vorbis packet, which
-// decodes none.
+// In a file with a video track every audio track runs from its first block to the end of its last,
+// found from the last cluster back: the clusters between are not walked, so a gap in the audio
+// counts in its length. Its frames' samples time a counted codec's last block, less its
+// DiscardPadding, over a BlockDuration that leaves part of the frame out: a decoder plays the frame
+// whole, as ffmpeg plays its AC-3 so; an uncounted codec's BlockDuration times it. The timing the
+// track's first block claims past the samples it decodes comes off, as ffmpeg times the first
+// Vorbis packet, which decodes none.
 func TestMatroskaVideoFileTakesTheLastBlockTiming(t *testing.T) {
 	video := testfile.El(testfile.IDTrackEntry, testfile.Uint(testfile.IDTrackNumber, 1), testfile.Uint(testfile.IDTrackType, testfile.TrackVideo),
 		testfile.El(testfile.IDCodecID, []byte("V_VP9")))
@@ -439,8 +495,10 @@ func TestMatroskaVideoFileTakesTheLastBlockTiming(t *testing.T) {
 		testfile.Uint(testfile.IDCodecDelay, 6500000))
 	ac3 := testfile.AudioTrack(2, "A_AC3", 48000, 2, 0, testfile.Uint(testfile.IDCodecDelay, uint64(mkvNs(256, 48000))))
 	eac3 := testfile.AudioTrack(2, "A_EAC3", 48000, 2, 0)
+	truehd := testfile.AudioTrack(2, "A_TRUEHD", 48000, 2, 0)
 	vorbis := testfile.AudioTrack(2, "A_VORBIS", 48000, 2, 0, testfile.El(testfile.IDCodecPrivate, vorbisPrivate()))
 	frame, sync, long, short := make([]byte, 2000), mkvPacket(768, 0x0B, 0x77), mkvPacket(30, 0x02), mkvPacket(20, 0x00)
+	eac3Frame := mkvPacket(768, eac3Head...)
 	block := func(ts int16, frame []byte) []byte { return testfile.SimpleBlock(2, ts, testfile.NoLacing, frame) }
 	for _, c := range []struct {
 		name                string
@@ -454,7 +512,10 @@ func TestMatroskaVideoFileTakesTheLastBlockTiming(t *testing.T) {
 		{"AC-3 by its frame over a shorter BlockDuration", ac3, block(0, sync), block(32, sync),
 			testfile.BlockGroup(testfile.BlockBody(2, 480, testfile.NoLacing, sync), testfile.Uint(testfile.IDBlockDuration, 16)),
 			506667 * time.Microsecond},
-		{"E-AC-3 by its BlockDuration", eac3, block(0, sync), block(32, sync),
+		{"E-AC-3 by its frame over a shorter BlockDuration", eac3, block(0, eac3Frame), block(32, eac3Frame),
+			testfile.BlockGroup(testfile.BlockBody(2, 480, testfile.NoLacing, eac3Frame), testfile.Uint(testfile.IDBlockDuration, 16)),
+			512 * time.Millisecond},
+		{"TrueHD by its BlockDuration", truehd, block(0, sync), block(32, sync),
 			testfile.BlockGroup(testfile.BlockBody(2, 480, testfile.NoLacing, sync), testfile.Uint(testfile.IDBlockDuration, 16)),
 			496 * time.Millisecond},
 		{"Vorbis, its first packet's 3 ms off", vorbis, block(0, long), block(3, long), block(480, long), 498333 * time.Microsecond},
@@ -480,6 +541,141 @@ func TestMatroskaVideoFileTakesTheLastBlockTiming(t *testing.T) {
 	}
 }
 
+// mkvVideo is the video track, number 1, of the movies built here.
+var mkvVideo = testfile.El(testfile.IDTrackEntry, testfile.Uint(testfile.IDTrackNumber, 1),
+	testfile.Uint(testfile.IDTrackType, testfile.TrackVideo), testfile.El(testfile.IDCodecID, []byte("V_VP9")))
+
+// mkvMovie is a movie of mkvVideo and the audio track, number 2, in clusters of a second that each
+// open with two video blocks of size bytes. block makes the audio's ith block, at ms[i]
+// milliseconds, from its timecode in its cluster.
+func mkvMovie(audio []byte, ms []int64, size int, block func(i int, timecode int16) []byte) []byte {
+	bodies := make([][]byte, ms[len(ms)-1]/1000+1)
+	for c := range bodies {
+		bodies[c] = slices.Concat(testfile.SimpleBlock(1, 0, testfile.NoLacing, make([]byte, size)),
+			testfile.SimpleBlock(1, 40, testfile.NoLacing, make([]byte, size)))
+	}
+	for i, at := range ms {
+		c := at / 1000
+		bodies[c] = append(bodies[c], block(i, int16(at-1000*c))...)
+	}
+	clusters := make([][]byte, len(bodies))
+	for c, b := range bodies {
+		clusters[c] = testfile.Cluster(uint64(1000*c), b)
+	}
+	return testfile.AudioFile(0, 0, [][]byte{mkvVideo, audio}, clusters...)
+}
+
+// mkvStamps is n block timestamps in milliseconds as ffmpeg writes them: block i starts i frames of
+// frame samples at rate into the stream, less delay samples, rounded, then moved by offset.
+func mkvStamps(n, frame, delay, rate int, offset int64) []int64 {
+	out := make([]int64, n)
+	for i := range out {
+		out[i] = int64(math.Round(float64(i*frame-delay)*1000/float64(rate))) + offset
+	}
+	return out
+}
+
+// A movie's audio track is timed from its first block to the end of its last. A codec whose frames
+// each hold one count of samples reads its frames: the span between the two blocks, which their
+// millisecond timestamps leave under half a frame off, rounded to whole frames (Opus to the 2.5 ms
+// every frame of it is a multiple of), then the last block's samples less its DiscardPadding, less
+// the track's CodecDelay. Shapes ffmpeg and mkvmerge write: Opus merged by stream copy, as yt-dlp
+// merges, which moves its blocks 7 ms on; AAC from 0 with a CodecDelay of a frame; MP3 laced eight
+// frames a block; E-AC-3 moved 5 ms on by the same merge; DTS; Opus whose first block is two
+// clusters past the video's second. Vorbis, whose packets vary, reads within a millisecond.
+func TestMatroskaMovieAudioReadsItsFrames(t *testing.T) {
+	codecPrivate := func(b []byte) []byte { return testfile.El(testfile.IDCodecPrivate, b) }
+	delay := func(n, rate int) []byte { return testfile.Uint(testfile.IDCodecDelay, uint64(mkvNs(n, rate))) }
+	opus := testfile.AudioTrack(2, "A_OPUS", 48000, 2, 0, codecPrivate(testfile.OpusHead(312)), testfile.Uint(testfile.IDCodecDelay, 6500000))
+	frames := func(frame []byte, lacing testfile.Lacing, n int) func(int, int16) []byte {
+		return func(_ int, tc int16) []byte { return testfile.SimpleBlock(2, tc, lacing, mkvFrames(n, frame)...) }
+	}
+	mp3 := mkvPacket(417, mp3Head...)
+	vorbisAt := mkvStamps(60, 1024, 1024, 48000, 7)
+	vorbisAt[0] = vorbisAt[1] // the first packet decodes none
+	for _, c := range []struct {
+		name   string
+		audio  []byte
+		ms     []int64
+		block  func(int, int16) []byte
+		rate   int
+		want   uint64
+		within uint64
+	}{
+		{"Opus from 7 ms, padding off its last block", opus, mkvStamps(51, 960, 312, 48000, 14), func(i int, tc int16) []byte {
+			if i == 50 {
+				return testfile.BlockGroup(testfile.BlockBody(2, tc, testfile.NoLacing, opus20), testfile.Int(testfile.IDDiscardPadding, 13500000))
+			}
+			return testfile.SimpleBlock(2, tc, testfile.NoLacing, opus20)
+		}, 48000, 51*960 - 312 - 648, 0},
+		{"AAC from 0, its CodecDelay off", testfile.AudioTrack(2, "A_AAC", 44100, 2, 0, codecPrivate([]byte{0x12, 0x10}), delay(1024, 44100)),
+			mkvStamps(45, 1024, 1024, 44100, 23), frames(mkvPacket(200, 0x21), testfile.NoLacing, 1), 44100, 45*1024 - 1024, 0},
+		{"MP3 laced eight frames a block", testfile.AudioTrack(2, "A_MPEG/L3", 44100, 2, 0), mkvStamps(11, 8*1152, 0, 44100, 0),
+			func(i int, tc int16) []byte {
+				if i == 10 {
+					return testfile.SimpleBlock(2, tc, testfile.EBMLLacing, mkvFrames(3, mp3)...)
+				}
+				return testfile.SimpleBlock(2, tc, testfile.EBMLLacing, mkvFrames(8, mp3)...)
+			}, 44100, 83 * 1152, 0},
+		{"E-AC-3 from 5 ms, its CodecDelay off", testfile.AudioTrack(2, "A_EAC3", 48000, 2, 0, delay(256, 48000)),
+			mkvStamps(40, 1536, 256, 48000, 10), frames(mkvPacket(768, eac3Head...), testfile.NoLacing, 1), 48000, 40*1536 - 256, 0},
+		{"DTS", testfile.AudioTrack(2, "A_DTS", 48000, 2, 0), mkvStamps(100, 512, 0, 48000, 0),
+			frames(mkvPacket(1006, dtsHead...), testfile.NoLacing, 1), 48000, 100 * 512, 0},
+		{"Opus from two clusters past the video's second block", opus, mkvStamps(50, 960, 312, 48000, 2014),
+			frames(opus20, testfile.NoLacing, 1), 48000, 50*960 - 312, 0},
+		{"Vorbis from 7 ms", testfile.AudioTrack(2, "A_VORBIS", 48000, 2, 0, codecPrivate(vorbisPrivate())), vorbisAt,
+			frames(mkvPacket(30, 0x02), testfile.NoLacing, 1), 48000, 59 * 1024, 48},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tr := mkvTrack(t, mkvMovie(c.audio, c.ms, 100, c.block))
+			if tr.SampleRate != c.rate || max(tr.TotalSamples, c.want)-min(tr.TotalSamples, c.want) > c.within {
+				t.Errorf("%d Hz, %d samples, %v; want %d Hz, %d samples within %d", tr.SampleRate, tr.TotalSamples, tr.Duration,
+					c.rate, c.want, c.within)
+			}
+			if c.within == 0 && tr.Duration != core.SamplesToDuration(c.want, c.rate) {
+				t.Errorf("%v; want %v", tr.Duration, core.SamplesToDuration(c.want, c.rate))
+			}
+		})
+	}
+}
+
+// The walk looks on for an audio track's first block at most 16 clusters past the one that made the
+// file a movie: a track first seen in the 16th is timed from there, one first seen later from 0, to
+// where its last block ends.
+func TestMatroskaMovieLooksOn16ClustersForTheAudio(t *testing.T) {
+	opus := testfile.AudioTrack(2, "A_OPUS", 48000, 2, 0, testfile.El(testfile.IDCodecPrivate, testfile.OpusHead(312)),
+		testfile.Uint(testfile.IDCodecDelay, 6500000))
+	block := func(_ int, tc int16) []byte { return testfile.SimpleBlock(2, tc, testfile.NoLacing, opus20) }
+	seen := mkvStamps(10, 960, 312, 48000, 16014)
+	if tr := mkvTrack(t, mkvMovie(opus, seen, 100, block)); tr.TotalSamples != 10*960-312 {
+		t.Errorf("first seen 16 clusters on: %d samples, want %d", tr.TotalSamples, 10*960-312)
+	}
+	unseen := mkvStamps(10, 960, 312, 48000, 17014)
+	want := uint64(math.Round((float64(unseen[9]) + 20 - 6.5) * 48))
+	if tr := mkvTrack(t, mkvMovie(opus, unseen, 100, block)); tr.TotalSamples != want {
+		t.Errorf("first seen 17 clusters on: %d samples, want %d, from 0", tr.TotalSamples, want)
+	}
+}
+
+// A movie whose audio shows in its first cluster is read there and at its last cluster, the
+// clusters between left unread: 100 clusters of a second, each of two 20,000-byte video blocks and
+// 50 Opus blocks.
+func TestMatroskaMovieReadsItsFirstAndLastClusters(t *testing.T) {
+	opus := testfile.AudioTrack(2, "A_OPUS", 48000, 2, 0, testfile.El(testfile.IDCodecPrivate, testfile.OpusHead(312)))
+	data := mkvMovie(opus, mkvStamps(100*50, 960, 0, 48000, 0), 20000,
+		func(_ int, tc int16) []byte { return testfile.SimpleBlock(2, tc, testfile.NoLacing, opus20) })
+	src := &countingBytes{ReaderAtSized: wl.BytesSource(data)}
+	doc, err := wl.Parse(context.Background(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster := int64(len(data) / 100)
+	if tr := doc.Properties().First(); tr.TotalSamples != 100*50*960-312 || src.bytes > 3*cluster {
+		t.Errorf("%d samples, %d bytes read of %d; want %d, at most three clusters' %d", tr.TotalSamples, src.bytes, len(data),
+			100*50*960-312, 3*cluster)
+	}
+}
+
 // A video track of one block, the cover art ffmpeg copies from an MP3 into Matroska, makes no
 // movie: every block is still walked, and the audio reads its frames.
 func TestMatroskaCoverArtTrackLeavesTheWalkExact(t *testing.T) {
@@ -495,12 +691,12 @@ func TestMatroskaCoverArtTrackLeavesTheWalkExact(t *testing.T) {
 }
 
 // A file cut short reads what it holds, never more than its Info Duration: a track no block of which
-// the file holds reads nothing, and an untimed last block, as ffmpeg writes E-AC-3, ends where the
+// the file holds reads nothing, and an untimed last block, as ffmpeg writes TrueHD, ends where the
 // spacing from the block before it puts it, beside video too, that block in the cluster ahead, but
 // not past Info Duration.
 func TestMatroskaCutFileReadsNoInfoDuration(t *testing.T) {
-	sync := mkvPacket(300, 0x0B, 0x77)
-	eac3 := testfile.AudioTrack(2, "A_EAC3", 48000, 2, 0)
+	frame := mkvPacket(300, 0xF8, 0x72)
+	truehd := testfile.AudioTrack(2, "A_TRUEHD", 48000, 2, 0)
 	video := testfile.El(testfile.IDTrackEntry, testfile.Uint(testfile.IDTrackNumber, 1), testfile.Uint(testfile.IDTrackType, testfile.TrackVideo),
 		testfile.El(testfile.IDCodecID, []byte("V_VP9")))
 	blocks := func(withVideo bool) []byte {
@@ -509,14 +705,14 @@ func TestMatroskaCutFileReadsNoInfoDuration(t *testing.T) {
 			if withVideo {
 				out = append(out, testfile.SimpleBlock(1, int16(i*32), testfile.NoLacing, make([]byte, 100))...)
 			}
-			out = append(out, testfile.SimpleBlock(2, int16(i*32), testfile.NoLacing, sync)...)
+			out = append(out, testfile.SimpleBlock(2, int16(i*32), testfile.NoLacing, frame)...)
 		}
 		return out
 	}
 	for _, withVideo := range []bool{false, true} {
-		tracks := [][]byte{eac3}
+		tracks := [][]byte{truehd}
 		if withVideo {
-			tracks = [][]byte{video, eac3}
+			tracks = [][]byte{video, truehd}
 		}
 		data := testfile.AudioFile(0, 5000, tracks, testfile.Cluster(0, blocks(withVideo)))
 		doc := mustParseBytes(t, data[:len(data)-100]) // inside the last block: nine whole, the ninth at 256 ms
@@ -526,15 +722,15 @@ func TestMatroskaCutFileReadsNoInfoDuration(t *testing.T) {
 	}
 	// The last block alone in its cluster, a video block behind it cut: the block before it is in the
 	// cluster ahead.
-	data := testfile.AudioFile(0, 5000, [][]byte{video, eac3}, testfile.Cluster(0, blocks(true)),
-		testfile.Cluster(320, testfile.SimpleBlock(2, 0, testfile.NoLacing, sync), testfile.SimpleBlock(1, 0, testfile.NoLacing, make([]byte, 100))))
+	data := testfile.AudioFile(0, 5000, [][]byte{video, truehd}, testfile.Cluster(0, blocks(true)),
+		testfile.Cluster(320, testfile.SimpleBlock(2, 0, testfile.NoLacing, frame), testfile.SimpleBlock(1, 0, testfile.NoLacing, make([]byte, 100))))
 	if tr := mkvTrack(t, data[:len(data)-50]); tr.Duration != 352*time.Millisecond || tr.TotalSamples != 16896 {
 		t.Errorf("alone in its cluster: %d samples, %v; want 352 ms, 16896 samples", tr.TotalSamples, tr.Duration)
 	}
 	// Cut behind its clusters, in Cues ffmpeg writes there: every block is whole, and the spacing
 	// from the block before would run the short last one past the Info Duration that ends it.
 	cues := testfile.El(testfile.IDCues, testfile.El(testfile.IDCuePoint, testfile.Uint(0xB3, 0)))
-	data = testfile.AudioFile(0, 300, [][]byte{eac3}, testfile.Cluster(0, blocks(false)), cues)
+	data = testfile.AudioFile(0, 300, [][]byte{truehd}, testfile.Cluster(0, blocks(false)), cues)
 	if tr := mkvTrack(t, data[:len(data)-1]); tr.Duration != 300*time.Millisecond || tr.TotalSamples != 14400 {
 		t.Errorf("cut behind the clusters: %d samples, %v; want Info Duration's 300 ms, 14400 samples", tr.TotalSamples, tr.Duration)
 	}
@@ -641,6 +837,18 @@ func TestDifferentialMatroskaLength(t *testing.T) {
 			}
 		})
 	}
+	// E-AC-3 and DTS read their frames' samples less the CodecDelay the file states (256 for E-AC-3
+	// from ffmpeg 8, none for DTS), which ffmpeg plays.
+	for _, c := range []struct{ name, file string }{{"eac3", "eac3.mka"}, {"dca", "dts.mka"}} {
+		t.Run(c.name, func(t *testing.T) {
+			path := ffmpegEncode(t, filepath.Join(dir, c.file), "-f", "lavfi", "-i", "sine=f=440:r=48000:d=1", "-ac", "2",
+				"-c:a", c.name, "-strict", "-2")
+			want := ffmpegDecodedSamples(t, path, 2) - ffprobeInitialPadding(t, path)
+			if got := mustParseFile(t, path).Properties().First().TotalSamples; got != uint64(want) {
+				t.Errorf("TotalSamples %d, want %d", got, want)
+			}
+		})
+	}
 	t.Run("libopus to a pipe", func(t *testing.T) {
 		piped, err := exec.Command("ffmpeg", slices.Concat([]string{"-hide_banner", "-loglevel", "error"}, input,
 			[]string{"-c:a", "libopus", "-f", "webm", "pipe:1"})...).Output()
@@ -658,30 +866,57 @@ func TestDifferentialMatroskaLength(t *testing.T) {
 	})
 }
 
-// An ffmpeg file with a video track reads within a millisecond of the samples ffmpeg decodes, less
-// the CodecDelay it plays for MP3, AAC and AC-3: its last block's timestamp is in milliseconds.
+// An ffmpeg file with a video track reads the samples ffmpeg decodes less the CodecDelay the file
+// states where ffmpeg plays it rather than trims it, as it trims Opus's; Vorbis, timed by its
+// blocks' millisecond timestamps alone, within a millisecond of them. Among them yt-dlp's merge of
+// separate VP9 and Opus WebMs by stream copy, and H.264 with AAC.
 func TestDifferentialMatroskaVideoLength(t *testing.T) {
 	requireTool(t, "ffmpeg")
 	requireTool(t, "ffprobe")
 	dir := t.TempDir()
+	video := []string{"-f", "lavfi", "-i", "testsrc2=s=64x36:r=10:d=2"}
+	check := func(t *testing.T, path string, delayed bool, within int) {
+		t.Helper()
+		tr := mustParseFile(t, path).Properties().First()
+		want := ffmpegDecodedSamples(t, path, tr.Channels)
+		if delayed {
+			want -= ffprobeInitialPadding(t, path)
+		}
+		if got := int(tr.TotalSamples); got < want-within || got > want+within {
+			t.Errorf("TotalSamples %d, want %d within %d", got, want, within)
+		}
+	}
 	for _, c := range []struct {
 		codec   string
+		args    []string
 		rate    int
 		delayed bool
-	}{{"libopus", 48000, false}, {"libvorbis", 48000, false}, {"flac", 44100, false}, {"libmp3lame", 44100, true}, {"aac", 44100, true},
-		{"ac3", 48000, true}} {
+	}{
+		{"libopus", []string{"-c:a", "libopus"}, 48000, false},
+		{"libvorbis", []string{"-c:a", "libvorbis"}, 48000, false},
+		{"flac", []string{"-c:a", "flac"}, 44100, false},
+		{"libmp3lame", []string{"-c:a", "libmp3lame"}, 44100, true},
+		{"aac", []string{"-c:a", "aac", "-b:a", "24k"}, 44100, true},
+		{"ac3", []string{"-c:a", "ac3"}, 48000, true},
+		{"eac3", []string{"-c:a", "eac3"}, 48000, true},
+		{"dca", []string{"-c:a", "dca", "-strict", "-2"}, 48000, true},
+	} {
 		t.Run(c.codec, func(t *testing.T) {
-			path := ffmpegEncode(t, filepath.Join(dir, c.codec+".mkv"), "-f", "lavfi", "-i", "testsrc=s=64x64:r=25:d=2",
-				"-f", "lavfi", "-i", "sine=f=440:r="+strconv.Itoa(c.rate)+":d=2", "-ac", "2", "-c:v", "mpeg4", "-c:a", c.codec)
-			want := ffmpegDecodedSamples(t, path, 2)
-			if c.delayed {
-				want -= ffprobeInitialPadding(t, path)
+			path := ffmpegEncode(t, filepath.Join(dir, c.codec+".mkv"), slices.Concat(video,
+				[]string{"-f", "lavfi", "-i", "sine=f=440:r=" + strconv.Itoa(c.rate) + ":d=2", "-c:v", "libx264", "-preset", "ultrafast"}, c.args)...)
+			within := 0
+			if c.codec == "libvorbis" {
+				within = c.rate / 1000
 			}
-			if got := int(mustParseFile(t, path).Properties().First().TotalSamples); got < want-c.rate/1000 || got > want+c.rate/1000 {
-				t.Errorf("TotalSamples %d, want %d within a millisecond", got, want)
-			}
+			check(t, path, c.delayed, within)
 		})
 	}
+	t.Run("yt-dlp merge", func(t *testing.T) {
+		v := ffmpegEncode(t, filepath.Join(dir, "yt-v.webm"), slices.Concat(video,
+			[]string{"-c:v", "libvpx-vp9", "-b:v", "20k", "-deadline", "realtime", "-cpu-used", "8"})...)
+		a := ffmpegEncode(t, filepath.Join(dir, "yt-a.webm"), "-f", "lavfi", "-i", "sine=f=440:r=48000:d=2", "-c:a", "libopus", "-b:a", "16k")
+		check(t, ffmpegEncode(t, filepath.Join(dir, "yt.webm"), "-i", v, "-i", a, "-map", "0:v", "-map", "1:a", "-c", "copy"), false, 0)
+	})
 }
 
 // ffprobeInitialPadding is the CodecDelay ffmpeg reads from a file's first audio track, in samples.

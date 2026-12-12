@@ -61,8 +61,15 @@ func lameIn(f []byte, flags byte, count uint32, encoder string, delay, padding i
 // and the stream's bytes, its own among them, and states delay and padding.
 func headed(n int, frame []byte, delay, padding int) []byte {
 	h := lameFrame(0x03, uint32(n), "LAME3.100", delay, padding)
-	binary.BigEndian.PutUint32(h[48:], uint32(len(h)+n*len(frame)))
+	setBytes(h, uint32(len(h)+n*len(frame)))
 	return slices.Concat(h, frames(frame, n))
+}
+
+// setBytes sets the byte count of the header lameIn wrote into f with flags 0x03, and the music
+// length its extension states, so that the extension vouches for the counts.
+func setBytes(f []byte, n uint32) {
+	binary.BigEndian.PutUint32(f[48:], n)
+	binary.BigEndian.PutUint32(f[52+musicLengthOff:], n)
 }
 
 // The delay and padding an encoder states behind the Xing header are read wherever the header's
@@ -103,6 +110,53 @@ func TestReadVBRReadsEncoderDelays(t *testing.T) {
 	if info.encDelay != 0 || info.encPadding != 0 || info.extension || info.vbrFrames != 100 {
 		t.Errorf("cut frame: delay %d, padding %d, extension %v, frames %d; want the frame count alone", info.encDelay, info.encPadding,
 			info.extension, info.vbrFrames)
+	}
+}
+
+// A Xing or Info header's counts are vouched for by the extension LAME and libav write where its music
+// length is the header's byte count, or the header states none; a VBRI header's always are. A cut is
+// told by the smaller of the byte count and a music length that covers the header's frame.
+func TestReadVBRVouchesByTheMusicLength(t *testing.T) {
+	withBytes := func(encoder string, music uint32) []byte {
+		f := lameFrame(0x03, 100, encoder, 576, 1080)
+		binary.BigEndian.PutUint32(f[48:], 4000)
+		binary.BigEndian.PutUint32(f[52+musicLengthOff:], music)
+		return f
+	}
+	vbri := frame44()
+	copy(vbri[36:], "VBRI")
+	binary.BigEndian.PutUint32(vbri[46:], 4000)
+	binary.BigEndian.PutUint32(vbri[50:], 100)
+	for _, c := range []struct {
+		name    string
+		frame   []byte
+		vouched bool
+		reach   int64
+	}{
+		{"LAME's, its music length the byte count", withBytes("LAME3.100", 4000), true, 4000},
+		{"libav's, its music length the byte count", withBytes("Lavc62.11", 4000), true, 4000},
+		{"a music length unlike the byte count", withBytes("LAME3.101", 48900), false, 4000},
+		{"a music length short of the byte count", withBytes("LAME3.97 ", 3000), false, 3000},
+		{"a music length short of its own frame", withBytes("LAME3.97 ", 416), false, 4000},
+		{"no music length", withBytes("LAME3.100", 0), false, 4000},
+		{"no byte count", lameFrame(0x01, 100, "LAME3.100", 576, 1080), true, 0},
+		{"no extension", withBytes("\x00\x00\x00\x00\x00\x00\x00\x00\x00", 4000), false, 4000},
+		{"an extension ffmpeg does not trust", withBytes("Gogo3.13 ", 4000), false, 4000},
+		{"a music length short of the byte count, in an extension ffmpeg does not trust", withBytes("Gogo3.13 ", 3000), false, 4000},
+		{"the music length cut off", withBytes("LAME3.100", 4000)[:52+musicLengthOff+3], false, 4000},
+		{"VBRI", vbri, true, 4000},
+	} {
+		info, ok := decodeHeader(c.frame)
+		if !ok {
+			t.Fatalf("%s: setup: the frame header does not decode", c.name)
+		}
+		readVBR(c.frame, &info)
+		if !info.vbrHeader || info.vbrFrames != 100 || info.vouched != c.vouched {
+			t.Errorf("%s: header %v counting %d frames, vouched %v; want 100, vouched %v", c.name, info.vbrHeader, info.vbrFrames, info.vouched, c.vouched)
+		}
+		if got := info.reach(); got != c.reach {
+			t.Errorf("%s: reach %d, want %d", c.name, got, c.reach)
+		}
 	}
 }
 
@@ -1134,15 +1188,17 @@ func TestHopStreams(t *testing.T) {
 	long := freeHeaded(300, frameOf(2000, 0x00), 576, 1080) // a frame and the header behind it are more than a probe reads first
 	slong := streams{frames: 300, bytes: 300 * 2000, trim: 1656, rate: 8 * 2000 * 44100 / 1152}
 	shortFree := freeHeaded(300, free500(), 576, 1080)
-	binary.BigEndian.PutUint32(shortFree[48:], 299*500-1) // too small for its frames, though it ends on none
+	setBytes(shortFree, 299*500-1) // too small for its frames, though it ends on none
 	noCount := slices.Concat(lameFrame(0x02, 0, "LAME3.100", 576, 1080), frames(frame44(), 5))
 	binary.BigEndian.PutUint32(noCount[44:], uint32(len(noCount))) // the byte count, with no frame count ahead of it
 	noBytes := slices.Concat(lameFrame(0x01, 5, "LAME3.100", 576, 1080), frames(frame44(), 5))
 	short := headed(40, frame44(), 576, 1080)
-	binary.BigEndian.PutUint32(short[48:], uint32(len(short)-1))
+	setBytes(short, uint32(len(short)-1))
 	tiny := headed(2, frame44(), 0, 0)
 	small := headed(300, frame44(), 576, 1080)
-	binary.BigEndian.PutUint32(small[48:], 281*417) // ends 20 frames short of the stream, on a frame
+	setBytes(small, 281*417) // ends 20 frames short of the stream, on a frame
+	restated := headed(200, frame192(), 1105, 700)
+	binary.BigEndian.PutUint32(restated[52+musicLengthOff:], 48900) // the music length of the stream it was cut from
 	type row struct {
 		name string
 		data []byte
@@ -1178,6 +1234,8 @@ func TestHopStreams(t *testing.T) {
 			int64(maxHops * len(tiny))},
 		{"a byte count too small for its frames", slices.Concat(small, b), 0, streams{}, 0, 0},
 		{"a byte count too small for its frames, in a later stream", slices.Concat(a, small, b), 0, sa, 0, int64(len(a))},
+		{"a header not vouched for", slices.Concat(restated, a), 0, streams{}, 0, 0},
+		{"a header not vouched for, in a later stream", slices.Concat(a, restated, c), 0, sa, 0, int64(len(a))},
 		{"a tag that declares more than the audio holds", slices.Concat(a, wrongTag(make([]byte, 90), 10<<20), b), 0, sa.plus(sb), 1, -1},
 		{"a tag of bytes no frame holds that declares more than the audio holds", slices.Concat(a, wrongTag(junkOf(90), 10<<20), b), 0, streams{}, 0, 0},
 	}

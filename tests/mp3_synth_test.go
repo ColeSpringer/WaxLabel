@@ -47,9 +47,9 @@ func textFrame22(id, text string) []byte {
 }
 
 // mp3XingFrameVariant builds one MPEG-1 Layer 3 frame (128 kbps, 44.1 kHz, 417 bytes) carrying a
-// Xing header with a frame-count field. When crc is set the frame's protection bit is cleared and
-// the Xing sits 2 bytes later, behind the optional MPEG CRC; mono shrinks the side-information
-// block that precedes it.
+// Xing header with a frame-count field and LAME's extension, which vouches for the count and states no
+// delay or padding. When crc is set the frame's protection bit is cleared and the Xing sits 2 bytes
+// later, behind the optional MPEG CRC; mono shrinks the side-information block that precedes it.
 func mp3XingFrameVariant(mono, crc bool, declared uint32) []byte {
 	const frameLen = 417
 	f := make([]byte, frameLen)
@@ -73,6 +73,7 @@ func mp3XingFrameVariant(mono, crc bool, declared uint32) []byte {
 	copy(f[off:off+4], "Xing")
 	f[off+7] = 1 // flags low byte: frame-count present
 	binary.BigEndian.PutUint32(f[off+8:off+12], declared)
+	copy(f[off+12:], "LAME3.100")
 	return f
 }
 
@@ -105,8 +106,9 @@ func TestMP3VBRXingOffsetProbing(t *testing.T) {
 			if doc.Format() != wl.FormatMP3 {
 				t.Fatalf("format = %v, want MP3", doc.Format())
 			}
-			if got := doc.Properties().Tracks[0].TotalSamples; got != uint64(declared)*samplesPerFrame {
-				t.Errorf("TotalSamples = %d, want %d (Xing frame count not read)", got, uint64(declared)*samplesPerFrame)
+			// The decoder's 529 samples come off, as the extension states no delay.
+			if want := uint64(declared)*samplesPerFrame - 529; doc.Properties().Tracks[0].TotalSamples != want {
+				t.Errorf("TotalSamples = %d, want %d (Xing frame count not read)", doc.Properties().Tracks[0].TotalSamples, want)
 			}
 		})
 	}
@@ -456,7 +458,8 @@ func mp3LAMEStream(frames, delay, padding int) []byte {
 
 // mp3InfoStream is n MPEG-1 Layer III frames at 44.1 kHz, of 128 kbps (417 bytes) or 192 (626), behind
 // an Info frame of that bitrate, as LAME writes one for a constant bitrate: it counts the n frames
-// and the stream's bytes, its own frame's among them, and states the encoder's delay and padding.
+// and the stream's bytes, its own frame's among them, and states the encoder's delay and padding and,
+// as its music length, those bytes.
 func mp3InfoStream(n, kbps, delay, padding int) []byte {
 	size, rate := 417, byte(0x90)
 	if kbps == 192 {
@@ -472,7 +475,16 @@ func mp3InfoStream(n, kbps, delay, padding int) []byte {
 	copy(head[52:], "LAME3.100")
 	v := delay<<12 | padding
 	head[73], head[74], head[75] = byte(v>>16), byte(v>>8), byte(v) // 21 bytes into the extension
+	binary.BigEndian.PutUint32(head[80:], uint32((n+1)*size))       // the music length, 28 bytes in
 	return slices.Concat(head, bytes.Repeat(frame, n))
+}
+
+// mp3Recount has the header of s, a stream of mp3InfoStream's, count frames and the stream's bytes, as
+// LAME states them, its music length among them.
+func mp3Recount(s []byte, frames, size int) {
+	binary.BigEndian.PutUint32(s[44:], uint32(frames))
+	binary.BigEndian.PutUint32(s[48:], uint32(size))
+	binary.BigEndian.PutUint32(s[80:], uint32(size))
 }
 
 // mp3FreeFrames is n free-format MPEG-1 Layer III frames at 44.1 kHz, their bitrate unstated, each
@@ -493,7 +505,7 @@ func mp3FreeFrames(n, size int, pads bool) []byte {
 
 // mp3FreeInfoStream is those frames behind a free-format Info frame of their length, as LAME writes
 // one for such a stream: it counts the n frames and the stream's bytes, its own frame's among them,
-// and states the encoder's delay and padding.
+// and states the encoder's delay and padding and, as its music length, those bytes.
 func mp3FreeInfoStream(n, size, delay, padding int, pads bool) []byte {
 	audio := mp3FreeFrames(n, size, pads)
 	head := mp3FreeFrames(1, size, false)
@@ -504,6 +516,7 @@ func mp3FreeInfoStream(n, size, delay, padding int, pads bool) []byte {
 	copy(head[52:], "LAME3.100")
 	v := delay<<12 | padding
 	head[73], head[74], head[75] = byte(v>>16), byte(v>>8), byte(v) // 21 bytes into the extension
+	binary.BigEndian.PutUint32(head[80:], uint32(size+len(audio)))  // the music length, 28 bytes in
 	return slices.Concat(head, audio)
 }
 
@@ -552,7 +565,7 @@ func TestMP3DurationTrimsEncoderDelayAndPadding(t *testing.T) {
 	if tr := doc.Properties().First(); tr.TotalSamples != want || tr.Duration != time.Duration(float64(want)/44100*float64(time.Second)) {
 		t.Errorf("TotalSamples %d, duration %v; want %d samples", tr.TotalSamples, tr.Duration, want)
 	}
-	plain := mustParseBytes(t, mp3VBRStream(frames, frames)).Properties().First()
+	plain := mustParseBytes(t, mp3LAMEStream(frames, 0, 0)).Properties().First()
 	if got := doc.Properties().First().Bitrate; got != plain.Bitrate {
 		t.Errorf("bitrate %d, want the %d the frames average as encoded", got, plain.Bitrate)
 	}
@@ -590,6 +603,189 @@ func TestMP3HeaderWithoutAFrameCountIsWalkedAndTrimmed(t *testing.T) {
 	// With no whole frame behind it the header's stream has no length: its own frame is no audio.
 	if tr := mustParseBytes(t, slices.Concat(head, mp3Frames(1)[:200])).Properties().First(); tr.TotalSamples != 0 || tr.Duration != 0 {
 		t.Errorf("a cut frame alone behind the header: %d samples, %v; want no length", tr.TotalSamples, tr.Duration)
+	}
+}
+
+// mp3Restated is s, a stream of mp3InfoStream's, its header counting count frames, its encoder's
+// extension named name, none where name is empty, and stating music as its music length.
+func mp3Restated(s []byte, count int, name string, music uint32) []byte {
+	s = slices.Clone(s)
+	binary.BigEndian.PutUint32(s[44:], uint32(count))
+	copy(s[52:61], make([]byte, 9))
+	copy(s[52:61], name)
+	binary.BigEndian.PutUint32(s[80:], music) // 28 bytes into the extension
+	return s
+}
+
+// A Xing or Info count stands where the extension LAME and libav write vouches for it: its music
+// length is the header's byte count, or the header states no byte count. GStreamer's xingmux counts
+// its own frame and writes no extension; mp3splt counts a piece one or two frames over and keeps its
+// source's extension, music length and all. Their frames are counted: a stream holding fewer than its
+// header counts is what it holds less the head's trim, and a byte count that is the stream's own
+// warns nothing.
+func TestMP3CountTheExtensionDoesNotVouchForIsCounted(t *testing.T) {
+	const n = 40
+	info := mp3InfoStream(n, 128, 576, 756)
+	xing := slices.Concat(mp3Frames(1), mp3MixedStream(n))
+	copy(xing[36:], "Xing")
+	xing[43] = 3 // flags: frame count and byte count present
+	binary.BigEndian.PutUint32(xing[44:], n+1)
+	binary.BigEndian.PutUint32(xing[48:], uint32(len(xing)))
+	for _, c := range []struct {
+		name string
+		data []byte
+		want int
+	}{
+		{"an Info header counting its own frame, no extension", mp3Restated(info, n+1, "", 0), n * 1152},
+		{"a Xing header counting its own frame, no extension", xing, n * 1152},
+		{"a music length unlike the byte count, one frame over", mp3Restated(info, n+1, "LAME3.101", 48900), n*1152 - 576 - 529},
+		{"a music length unlike the byte count, two frames over", mp3Restated(info, n+2, "LAME3.101", 48900), n*1152 - 576 - 529},
+		{"a music length unlike the byte count, the right count", mp3Restated(info, n, "LAME3.101", 48900), n*1152 - 576 - 756},
+		{"LAME's extension vouching", info, n*1152 - 576 - 756},
+		{"libav's extension vouching", mp3Restated(info, n, "Lavf\x00\x00\x00\x00\x00", uint32(len(info))), n*1152 - 576 - 756},
+	} {
+		doc := mustParseBytes(t, c.data)
+		if got := doc.Properties().First().TotalSamples; got != uint64(c.want) {
+			t.Errorf("%s: TotalSamples %d, want %d", c.name, got, c.want)
+		}
+		if ws := doc.Warnings(); len(ws) > 0 {
+			t.Errorf("%s: warnings %v, want none", c.name, ws)
+		}
+	}
+	// A byte count past the frames held is a cut, as with a count the extension vouches for.
+	cut := mp3Restated(info, n+1, "", 0)
+	binary.BigEndian.PutUint32(cut[48:], uint32(len(cut)+417))
+	if doc := mustParseBytes(t, cut); doc.Properties().First().TotalSamples != n*1152 || !hasWarning(doc, wl.WarnTruncatedAudio) {
+		t.Errorf("a byte count a frame past the file: %d samples, warnings %v; want %d, truncated-audio",
+			doc.Properties().First().TotalSamples, doc.Warnings(), n*1152)
+	}
+}
+
+// A count the extension vouches for is read from its header, a few reads however long the stream;
+// one it does not vouch for has the stream's frames counted, reading them all.
+func TestMP3VouchedCountReadsOnlyTheHeader(t *testing.T) {
+	const n = 10000
+	info := mp3InfoStream(n, 128, 576, 1080)
+	for _, c := range []struct {
+		name    string
+		data    []byte
+		want    int
+		vouched bool
+	}{
+		{"LAME's Info header", info, n*1152 - 576 - 1080, true},
+		{"libav's Info header", mp3Restated(info, n, "Lavc62.11", uint32(len(info))), n*1152 - 576 - 1080, true},
+		{"LAME's Xing header with no byte count", mp3LAMEStream(n+1, 576, 1080), (n+1)*1152 - 576 - 1080, true},
+		{"no extension", mp3Restated(info, n, "", 0), n * 1152, false},
+		{"a music length unlike the byte count", mp3Restated(info, n, "LAME3.101", uint32(len(info)-1)), n*1152 - 576 - 1080, false},
+	} {
+		src := &byteCounter{ReaderAtSized: wl.BytesSource(c.data)}
+		doc, err := wl.Parse(context.Background(), src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := doc.Properties().First().TotalSamples; got != uint64(c.want) {
+			t.Errorf("%s: TotalSamples %d, want %d", c.name, got, c.want)
+		}
+		if c.vouched && src.n > 4*64<<10 {
+			t.Errorf("%s: read %d bytes of %d, want at most %d", c.name, src.n, len(c.data), 4*64<<10)
+		}
+		if !c.vouched && src.n < int64(len(c.data)) {
+			t.Errorf("%s: read %d bytes of %d, want every frame read", c.name, src.n, len(c.data))
+		}
+	}
+}
+
+// A stream whose header xingmux wrote, joined to one whose count LAME's extension vouches for, has its
+// frames counted, while the vouched stream is read from its header alone.
+func TestMP3JoinedXingmuxStreamIsCounted(t *testing.T) {
+	const n = 10000
+	vouched := mp3InfoStream(n, 128, 576, 1080)
+	xingmux := mp3Restated(mp3InfoStream(40, 128, 0, 0), 41, "", 0)
+	want := uint64(n*1152 - 576 - 1080 + 40*1152)
+	src := &byteCounter{ReaderAtSized: wl.BytesSource(slices.Concat(vouched, xingmux))}
+	doc, err := wl.Parse(context.Background(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := doc.Properties().First().TotalSamples; got != want {
+		t.Errorf("vouched then xingmux's: TotalSamples %d, want %d", got, want)
+	}
+	if ws := doc.Warnings(); len(ws) > 0 {
+		t.Errorf("vouched then xingmux's: warnings %v, want none", ws)
+	}
+	if src.n > 4*64<<10 {
+		t.Errorf("vouched then xingmux's: read %d bytes, want at most %d", src.n, 4*64<<10)
+	}
+	doc = mustParseBytes(t, slices.Concat(xingmux, vouched))
+	if got := doc.Properties().First().TotalSamples; got != want {
+		t.Errorf("xingmux's then vouched: TotalSamples %d, want %d", got, want)
+	}
+	if ws := doc.Warnings(); len(ws) > 0 {
+		t.Errorf("xingmux's then vouched: warnings %v, want none", ws)
+	}
+}
+
+// mp3WholeFileCounted is stream between the tags LAME 3.97 and earlier wrote, an ID3v2 tag of 4096
+// bytes, padding included, ahead where v2 and an ID3v1 tag behind where v1, its header's byte count
+// at bytesAt made the whole file's size and its extension's music length at musicAt the stream's
+// bytes, as those encoders state them.
+func mp3WholeFileCounted(stream []byte, bytesAt, musicAt int, v2, v1 bool) []byte {
+	var front, back []byte
+	if v2 {
+		title := testfile.TextFrame(3, "TIT2", "Rip")
+		front = testfile.ID3v2(3, title, make([]byte, 4096-10-len(title)))
+	}
+	if v1 {
+		back = testfile.ID3v1("Rip", "", "", "", "", 255)
+	}
+	file := slices.Concat(front, stream, back)
+	binary.BigEndian.PutUint32(file[len(front)+bytesAt:], uint32(len(file)))
+	binary.BigEndian.PutUint32(file[len(front)+musicAt:], uint32(len(stream)))
+	return file
+}
+
+// LAME 3.97 and earlier counted the whole file, their own tags included, as the header's bytes, and
+// the stream's own as the extension's music length. Such a file holds every frame it counts, so it
+// reads them less the delay and padding, warning of no cut, alone or joined behind another stream; cut
+// inside its audio, it is truncated by what the smaller count runs past the file.
+func TestMP3ByteCountOfTheWholeFileIsNoCut(t *testing.T) {
+	const n = 40
+	stream := mp3Restated(mp3InfoStream(n, 128, 576, 756), n, "LAME3.97 ", 0)
+	for _, c := range []struct {
+		name   string
+		v2, v1 bool
+	}{
+		{"both tags", true, true},
+		{"an ID3v2 tag alone", true, false},
+		{"an ID3v1 tag alone", false, true},
+	} {
+		doc := mustParseBytes(t, mp3WholeFileCounted(stream, 48, 80, c.v2, c.v1))
+		if got, want := doc.Properties().First().TotalSamples, uint64(n*1152-576-756); got != want {
+			t.Errorf("%s: TotalSamples %d, want %d", c.name, got, want)
+		}
+		for _, w := range doc.Warnings() {
+			if w.Code != wl.WarnTrailingID3v1 {
+				t.Errorf("%s: warnings %v, want none but the ID3v1 tag's", c.name, doc.Warnings())
+				break
+			}
+		}
+	}
+	file := mp3WholeFileCounted(stream, 48, 80, true, true)
+	joined := slices.Concat(mp3InfoStream(1000, 128, 576, 1080), file)
+	doc := mustParseBytes(t, joined)
+	if got, want := doc.Properties().First().TotalSamples, uint64(1000*1152-576-1080+n*1152-576-756); got != want {
+		t.Errorf("joined behind a stream LAME 3.98 wrote: TotalSamples %d, want %d", got, want)
+	}
+	if hasWarning(doc, wl.WarnTruncatedAudio) {
+		t.Errorf("joined behind a stream LAME 3.98 wrote: warnings %v, want no truncated-audio", doc.Warnings())
+	}
+	cut := file[:4096+len(stream)-1000]
+	doc = mustParseBytes(t, cut)
+	if got, want := doc.Properties().First().TotalSamples, uint64(37*1152-576-529); got != want {
+		t.Errorf("cut: TotalSamples %d, want %d", got, want)
+	}
+	if !hasWarning(doc, wl.WarnTruncatedAudio) || !strings.Contains(fmt.Sprint(doc.Warnings()), "by 1000 byte(s)") {
+		t.Errorf("cut: warnings %v, want truncated-audio by the 1000 byte(s) cut", doc.Warnings())
 	}
 }
 
@@ -1570,8 +1766,7 @@ func TestMP3HeadedStreamReportsItsFramesBitrate(t *testing.T) {
 	// An Info frame at 128 kbps that counts frames at 192, as ffmpeg's header frame need not be of
 	// the audio's bitrate.
 	odd := slices.Concat(mp3InfoStream(0, 128, 576, 1080), mp3InfoStream(100, 192, 0, 0)[626:])
-	binary.BigEndian.PutUint32(odd[44:], 100)
-	binary.BigEndian.PutUint32(odd[48:], uint32(len(odd)))
+	mp3Recount(odd, 100, len(odd))
 	free, freePads := mp3FreeInfoStream(500, 653, 576, 1080, false), mp3FreeInfoStream(500, 653, 576, 1080, true)
 	lead, v1 := ffmpegTag(), testfile.ID3v1("V1", "", "", "", "", 255)
 	const xingRate, freeRate = 417 * 8 * 44100 / 1152, 653 * 8 * 44100 / 1152
@@ -1705,7 +1900,7 @@ func TestMP3ByteCountTooSmallForItsFramesIsNoJoin(t *testing.T) {
 	samples := func(b []byte) uint64 { return mustParseBytes(t, b).Properties().First().TotalSamples }
 	const n, held = 300, 300*1152 - 576 - 1080
 	short := mp3InfoStream(n, 128, 576, 1080)
-	binary.BigEndian.PutUint32(short[48:], uint32((n+1-20)*417)) // 20 frames short of the stream
+	mp3Recount(short, n, (n+1-20)*417) // 20 frames short of the stream
 	b := mp3InfoStream(200, 128, 1105, 700)
 	for name, c := range map[string]struct {
 		data []byte
@@ -1728,8 +1923,7 @@ func TestMP3ByteCountTooSmallForItsFramesIsNoJoin(t *testing.T) {
 	for range hour - 20 {
 		count += 417 + int(padded[count+2]>>1&1)
 	}
-	binary.BigEndian.PutUint32(padded[44:], hour)
-	binary.BigEndian.PutUint32(padded[48:], uint32(count))
+	mp3Recount(padded, hour, count)
 	if got, want := samples(padded), uint64(hour*1152-576-1080); got != want {
 		t.Errorf("an hour of frames that pad, the byte count 20 frames short: %d samples, want %d", got, want)
 	}
@@ -1738,15 +1932,12 @@ func TestMP3ByteCountTooSmallForItsFramesIsNoJoin(t *testing.T) {
 	// that pad. Each leads to the next stream, so a join of them is not read whole.
 	const long = 5000
 	info := slices.Concat(mp3InfoStream(0, 192, 576, 1080), mp3Frames(long))
-	binary.BigEndian.PutUint32(info[44:], long)
-	binary.BigEndian.PutUint32(info[48:], uint32(len(info)))
+	mp3Recount(info, long, len(info))
 	xing := slices.Concat(mp3InfoStream(0, 128, 576, 1080), mp3MixedStream(long))
 	copy(xing[36:], "Xing")
-	binary.BigEndian.PutUint32(xing[44:], long)
-	binary.BigEndian.PutUint32(xing[48:], uint32(len(xing)))
+	mp3Recount(xing, long, len(xing))
 	pads := slices.Concat(mp3InfoStream(0, 128, 576, 1080), mp3PaddedFrames(long))
-	binary.BigEndian.PutUint32(pads[44:], long)
-	binary.BigEndian.PutUint32(pads[48:], uint32(len(pads)))
+	mp3Recount(pads, long, len(pads))
 	for name, stream := range map[string][]byte{"an Info frame of a higher bitrate": info, "a Xing frame over two bitrates": xing, "an Info frame over frames that pad": pads} {
 		src := &byteCounter{ReaderAtSized: wl.BytesSource(slices.Concat(stream, stream, stream))}
 		doc, err := wl.Parse(context.Background(), src)
@@ -1798,8 +1989,7 @@ func TestMP3JoinedHeadedStreamsAreNotReadWhole(t *testing.T) {
 	// audio's bitrate, and counting such a stream's frames read all of it.
 	const n = 10000
 	stream := slices.Concat(mp3InfoStream(0, 128, 576, 1080), bytes.Repeat(mp3InfoStream(1, 192, 0, 0)[626:], n))
-	binary.BigEndian.PutUint32(stream[44:], n)
-	binary.BigEndian.PutUint32(stream[48:], uint32(len(stream)))
+	mp3Recount(stream, n, len(stream))
 	one := mustParseBytes(t, stream).Properties().First().TotalSamples
 	if one != n*1152-576-1080 {
 		t.Fatalf("setup: one stream reads %d samples", one)
@@ -1954,16 +2144,15 @@ func TestMP3ByteCountPastTheTagsIsTruncation(t *testing.T) {
 // the encoder's delay and the decoder's 529 samples, and less what those frames hold of the padding
 // a decoder drops past those 529, none where the cut lies before it. The header's byte count runs past
 // the file, at a frame or inside one, at one bitrate or several, so it is what reads truncated, once.
-// A stream with no header warns of its last frame instead, once the cut leaves that frame's header;
-// fewer bytes than a header say nothing.
+// A stream with no header warns of its last frame instead, once the cut leaves that frame's header,
+// and of the header the file ends inside where it leaves fewer bytes.
 func TestMP3CutStreamReadsItsWholeFrames(t *testing.T) {
 	lame, copied := mp3InfoStream(300, 128, 576, 1080), mp3InfoStream(300, 128, 0, 0) // 301 frames of 417 bytes
 	// The lame command line pads up to 2802 samples.
 	cli := mp3InfoStream(300, 128, 576, 2604)
 	xing := slices.Concat(mp3InfoStream(0, 128, 576, 1080), mp3MixedStream(300))
 	copy(xing[36:], "Xing")
-	binary.BigEndian.PutUint32(xing[44:], 300)
-	binary.BigEndian.PutUint32(xing[48:], uint32(len(xing)))
+	mp3Recount(xing, 300, len(xing))
 	bare := slices.Clone(xing)
 	copy(bare[52:], "Gogo3.13 ") // an encoder whose delays no decoder trims by
 	mixedAt := func(frames int) int { return 417 + len(mp3MixedStream(frames)) }
@@ -2003,9 +2192,11 @@ func TestMP3CutStreamReadsItsWholeFrames(t *testing.T) {
 		}
 		w, _ := docWarning(doc, wl.WarnTruncatedAudio)
 		want := fmt.Sprintf("the last MPEG frame, by %d byte(s), declares more audio", 417-keep)
-		if n := countWarnings(doc, wl.WarnTruncatedAudio); keep < 4 && n != 0 || keep >= 4 && (n != 1 || !strings.Contains(w.Message, want)) {
-			t.Errorf("no header, %d bytes of the last frame left: warnings %v, want %d truncated-audio warnings that %s", keep, doc.Warnings(),
-				min(keep/4, 1), want)
+		if keep < 4 {
+			want = fmt.Sprintf("the audio ends %d byte(s) into the header of the last MPEG frame", keep)
+		}
+		if countWarnings(doc, wl.WarnTruncatedAudio) != 1 || !strings.Contains(w.Message, want) {
+			t.Errorf("no header, %d bytes of the last frame left: warnings %v, want one truncated-audio warning that %s", keep, doc.Warnings(), want)
 		}
 	}
 }
@@ -3314,5 +3505,49 @@ func TestMP3PaddingEditOfJunkPadding(t *testing.T) {
 	}
 	if !slices.Contains(plan.Report().Operations, "padding 0 -> 0") || !planWarns(t, plan, wl.WarnMalformedTagEntryDropped) {
 		t.Errorf("operations %v, warnings %v; want padding 0 -> 0 and the junk reported dropped", plan.Report().Operations, plan.Report().Warnings)
+	}
+}
+
+// A headerless MP3 cut 1 to 3 bytes into the header of the frame after its last whole one, as a cut
+// pipe output leaves it, reads its whole frames and warns truncated-audio once, those bytes kept in
+// the audio. Bytes that open no header of the stream stay trailing.
+func TestMP3CutInsideTheLastHeader(t *testing.T) {
+	data := mp3Audio(t)
+	bare := data[mpegFrameStarts(data)[1]:] // without its Info frame
+	starts := mpegFrameStarts(bare)
+	last := starts[len(starts)-1]
+	whole, next := bare[:last], bare[last:last+4]
+	want := uint64(len(starts)-1) * 1152
+	for _, c := range []struct {
+		name string
+		tail []byte
+		cut  bool
+	}{
+		{"1 byte of the header", next[:1], true},
+		{"2 bytes of the header", next[:2], true},
+		{"3 bytes of the header", next[:3], true},
+		{"a zero byte", []byte{0}, false},
+		{"2 zero bytes", []byte{0, 0}, false},
+		{"3 zero bytes", []byte{0, 0, 0}, false},
+		{"FF 00", []byte{0xFF, 0x00}, false},
+		{"another rate index", []byte{next[0], next[1], next[2] ^ 0x04}, false},
+		{"bitrate index 15", []byte{next[0], next[1], next[2] | 0xF0}, false},
+		{"free format", []byte{next[0], next[1], next[2] & 0x0F}, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, slices.Concat(whole, c.tail))
+			if got := doc.Properties().First().TotalSamples; got != want {
+				t.Errorf("TotalSamples %d, want the %d of the whole frames", got, want)
+			}
+			truncated, trailing := countWarnings(doc, wl.WarnTruncatedAudio), countWarnings(doc, wl.WarnTrailingBytes)
+			if c.cut {
+				msg := fmt.Sprintf("the audio ends %d byte(s) into the header of the last MPEG frame; file may be truncated", len(c.tail))
+				if truncated != 1 || trailing != 0 || !slices.ContainsFunc(doc.Warnings(), func(w wl.Warning) bool { return w.Message == msg }) {
+					t.Errorf("warnings %v; want one truncated-audio %q and no trailing-bytes", doc.Warnings(), msg)
+				}
+			} else if truncated != 0 || trailing != 1 {
+				t.Errorf("warnings %v; want trailing-bytes alone", doc.Warnings())
+			}
+		})
 	}
 }

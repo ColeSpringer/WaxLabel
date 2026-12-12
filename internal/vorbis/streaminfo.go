@@ -40,6 +40,24 @@ func ParseStreamInfo(body []byte) (core.AudioTrack, error) {
 	return t, nil
 }
 
+// PlaceholderTotal reports a STREAMINFO body whose total is a piped WAV's placeholder: in a header its
+// encoder never finished (an all-zero MD5 and a minimum frame size of 0), a total whose bytes, at
+// channels x ceil(bits/8) a sample frame, lie below 2^31 or 2^32 by at most 4096 plus one sample
+// frame, the data sizes ffmpeg, lame, sox and arecord write to a pipe. Such a total states nothing.
+func PlaceholderTotal(body []byte) bool {
+	if len(body) < StreamInfoLen || body[4]|body[5]|body[6] != 0 || [16]byte(body[18:34]) != [16]byte{} {
+		return false
+	}
+	frame := uint64(body[12]>>1&0x07+1) * uint64(((body[12]&0x01)<<4|body[13]>>4)/8+1)
+	n := (uint64(body[13]&0x0F)<<32 | uint64(binary.BigEndian.Uint32(body[14:18]))) * frame
+	for _, limit := range []uint64{1 << 31, 1 << 32} {
+		if n < limit && limit-n <= 4096+frame {
+			return true
+		}
+	}
+	return false
+}
+
 // FLAC metadata block type codes, shared by the native stream and the Ogg mapping
 // (where each header packet carries one block).
 const (

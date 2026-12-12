@@ -15,6 +15,23 @@ type adtsHeader struct {
 	rawBlocks   int // number_of_raw_data_blocks_in_frame (0..3); frame holds rawBlocks+1 blocks
 	// protectionAbsent: when clear, a 2-byte CRC follows the fixed header.
 	protectionAbsent bool
+	fixed            [4]byte // the header's first four bytes, as [adtsHeader.opensHeader] compares them
+}
+
+// opensHeader reports whether b, too few bytes for a header, opens one of h's stream: the sync, ID,
+// layer and protection of h's, then its profile, rate index and channel configuration as far as b
+// reaches.
+func (h adtsHeader) opensHeader(b []byte) bool {
+	if len(b) == 0 || len(b) >= adtsHeaderSize || b[0] != 0xFF {
+		return false
+	}
+	mask := [4]byte{1: 0xFF, 2: 0xFD, 3: 0xC0} // the fields named, the private bit and the flags left out
+	for i := 1; i < min(len(b), len(mask)); i++ {
+		if (b[i]^h.fixed[i])&mask[i] != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // sameConfig reports whether two headers agree on object type, rate index and channel config.
@@ -74,5 +91,6 @@ func decodeADTS(b []byte) (adtsHeader, bool) {
 		// Last 2 bits of byte 6: frame holds rawBlocks+1 AAC blocks (1..4).
 		rawBlocks:        int(b[6] & 0x03),
 		protectionAbsent: b[1]&0x01 != 0,
+		fixed:            [4]byte(b),
 	}, true
 }

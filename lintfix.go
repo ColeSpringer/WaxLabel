@@ -18,7 +18,9 @@ type LintFix struct {
 //   - inherited-encoder: remove transcoder-stamp values from ENCODER
 //     ([tag.Encoder]), keeping its other values and any name another store of
 //     the format's own holds, and clearing only when no such value is left;
-//     neutralize vendor string / WAV ISFT via [WithStripEncoderStamp].
+//     neutralize vendor string / WAV ISFT and drop a Matroska stamp the tags
+//     read past (a -c copy's muxer stamp beside the track's encoder) via
+//     [WithStripEncoderStamp].
 //   - stray-leading-id3 / trailing-id3v1 / legacy-ape: strip legacy containers
 //     ([WithLegacyPolicy] [LegacyStrip]) only when fully redundant with the
 //     canonical set: a key, a value under a shared key, or opaque content that

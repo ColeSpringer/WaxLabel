@@ -262,8 +262,15 @@ func FuzzParse(f *testing.F) {
 		f.Add(data)
 		f.Add(data[:len(data)-30])
 	}
-	// Every lacing of MP3 under header removal, Vorbis laced, and an E-AC-3 track beside video.
+	// MP4s whose first samples are read: HE-AAC whose config leaves SBR to its frames, and Opus whose
+	// first sample states its packet short.
+	f.Add(mp4ImplicitAAC(22050, 2, 22050, 1024, []byte{0x13, 0x90}, adtsBlocks(f, heaacAAC, 4)))
+	f.Add(mp4OpusFile(nil, 312, 0xF8, []int{648, 960, 960}))
+	// Every lacing of MP3 under header removal, Vorbis laced, an E-AC-3 track beside video, and Opus
+	// first seen two clusters into a movie.
 	{
+		f.Add(mkvMovie(testfile.AudioTrack(2, "A_OPUS", 48000, 2, 0, testfile.El(testfile.IDCodecPrivate, testfile.OpusHead(312))),
+			mkvStamps(3, 960, 312, 48000, 2014), 16, func(_ int, tc int16) []byte { return testfile.SimpleBlock(2, tc, testfile.NoLacing, opus20) }))
 		mp3 := mkvPacket(417, mp3Head...)[2:]
 		f.Add(testfile.AudioFile(0, 0, [][]byte{testfile.AudioTrack(1, "A_MPEG/L3", 44100, 2, 0, testfile.HeaderRemoval(mp3Head[:2]))},
 			testfile.Cluster(0, testfile.SimpleBlock(1, 0, testfile.XiphLacing, mp3, mp3), testfile.SimpleBlock(1, 52, testfile.EBMLLacing, mp3, mp3[:300], mp3),
@@ -486,6 +493,22 @@ func FuzzParse(f *testing.F) {
 	f.Add([]byte("OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x004\x12\x00\x00\x00\x00\x00\x00\x16\xbb\xdb\t\x01\x13OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x00OggS\x00\x00\xc0\x03\x00\x00\x00\x00\x00\x004\x12\x00\x00\x01\x00\x00\x00\xe3K\x9c\x11\x02\x10\nOpusTags\x00\x00\x00\x00\x00\x00\x00\x00AUDIOPKT!!"))
 	// Ogg Opus whose one audio page holds no byte: no audio, so an edit is refused at Prepare.
 	f.Add([]byte("OggS\x00200000000d\x0f\x06d00000000\x01\x13OpusHead00000000000OggS\x00000000000d\x0f\x06d00000000\x01=OpusTags\f\x00\x00\x00000000000000\x01\x00\x00\x00\x1d\x00\x00\x0000000000000000000000000000000OggS\x00000000000d\x0f\x06d00000000\x00"))
+	// Ogg Opus ended by a page of no segments at one past its last position, as liquidsoap ends a link.
+	f.Add([]byte("OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x9a\x91\xa9\xa1\x01\x13OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x00OggS\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\xd1\xb67D\x01\x11OpusTags\x01\x00\x00\x00v\x00\x00\x00\x00OggS\x00\x00\xc0\x03\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\xf3\xe58\xde\x01\x01\x08OggS\x00\x04\xc1\x03\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00\xf0\xccs\xf9\x00"))
+	// Ogg Opus chain whose first link ends in a page header with its body gone, the next link beginning inside the bytes it claims.
+	f.Add([]byte("OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x9a\x91\xa9\xa1\x01\x13OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x00OggS\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\xd1\xb67D\x01\x11OpusTags\x01\x00\x00\x00v\x00\x00\x00\x00OggS\x00\x00\xc0\x03\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x00\xf3\xe58\xde\x01\x01\x08OggS\x00\x04\x80\x07\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x03\x00\x00\x00P\x02\xaaZ\x01(OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x0fU\xa9X\x01\x13OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x00OggS\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00Y\xa2\xa5&\x01\x11OpusTags\x01\x00\x00\x00v\x00\x00\x00\x00OggS\x00\x00\xc0\x03\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00\xd2\xdb\xe9\xbd\x01\x01\x08OggS\x00\x04\xc1\x03\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00H+^\xc4\x00"))
+	// Ogg Opus chain whose first link holds header pages and an empty end page alone, so the next link is read in its place.
+	f.Add([]byte("OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x9a\x91\xa9\xa1\x01\x13OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x00OggS\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\xd1\xb67D\x01\x11OpusTags\x01\x00\x00\x00v\x00\x00\x00\x00OggS\x00\x04\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x02\x00\x00\x002\x8e5\x90\x00OggS\x00\x02\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x00\x00\x00\x00\x0fU\xa9X\x01\x13OpusHead\x01\x02\x00\x00\x80\xbb\x00\x00\x00\x00\x00OggS\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x01\x00\x00\x00Y\xa2\xa5&\x01\x11OpusTags\x01\x00\x00\x00v\x00\x00\x00\x00OggS\x00\x00\xc0\x03\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00\xd2\xdb\xe9\xbd\x01\x01\x08OggS\x00\x04\x80\x07\x00\x00\x00\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\xe5\xa7\xb8N\x01\x01\x08"))
+	// MP3 whose Info header counts its own frame, no extension vouching for it, as xingmux writes one.
+	f.Add(mp3Restated(mp3InfoStream(2, 128, 0, 0), 3, "", 0))
+	// WMA cut after five packets sent ahead of their presentation, as Windows Media Foundation sends them.
+	if b, err := os.ReadFile(sampleWMA); err == nil {
+		f.Add(wmfShaped(b)[:sampleWMAPackets+5*sampleWMAPacketLen])
+		// The same cut, its first packet's replicated data length a dword with its top bit set.
+		cut := slices.Clone(b[:sampleWMAPackets+5*sampleWMAPacketLen])
+		copy(cut[sampleWMAPackets:], []byte{0x82, 0, 0, 0x01, 0x43, 0, 0, 0, 0, 0, 0, 0x42, 0x01, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0})
+		f.Add(cut)
+	}
 	f.Add(relaidJoin)     // Musepack whose audio and trailing bytes a rewrite joins into an APE footer
 	f.Add(relaidOverlap)  // Musepack whose older tag a rewrite uncovers, dropping the duplicate over it
 	f.Add(relaidOverlaps) // the same behind trailing bytes, a Lyrics3 block and an ID3v1 tag
@@ -597,6 +620,14 @@ func FuzzParse(f *testing.F) {
 	if fs, _, _ := mp4Faststart(); len(fs) > 0 {
 		f.Add(fs[:len(fs)*6/10])
 	}
+	// MP4 moovs the end of the file cuts: behind the mdat inside the cover, the chpl, the header of
+	// the udta and the stbl; ahead of it inside the cover.
+	cutLast, cutFirst := mp4CutLayout(false), mp4CutLayout(true)
+	for _, at := range []int{bytes.Index(cutLast, []byte("covr")) + 100, bytes.Index(cutLast, []byte("chpl")) + 8,
+		bytes.Index(cutLast, []byte("udta")) - 2, bytes.Index(cutLast, []byte("stbl")) + 50} {
+		f.Add(cutLast[:at])
+	}
+	f.Add(cutFirst[:bytes.Index(cutFirst, []byte("covr"))+100])
 	f.Add(mp4HugeRun(false, 1))
 	f.Add(mp4HugeRun(true, 1))
 	f.Add([]byte{})

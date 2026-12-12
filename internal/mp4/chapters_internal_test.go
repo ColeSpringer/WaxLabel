@@ -24,7 +24,7 @@ func TestCollectMvhdAgreesWithMovieTimingOf(t *testing.T) {
 	moovBytes := renderAtom(atomName("moov"), renderAtom(atomName("mvhd"), payload))
 	src := core.BytesSource(moovBytes)
 	limit := int64(len(moovBytes))
-	nodes, err := walkAtoms(src, 0, limit, bits.NewDepth(bits.DefaultLimits.MaxDepth), maxMetaChunk, true)
+	nodes, err := walkAtoms(src, 0, limit, bits.NewDepth(bits.DefaultLimits.MaxDepth), maxMetaChunk, regionTop)
 	if err != nil || len(nodes) != 1 {
 		t.Fatalf("walkAtoms: %d nodes, err %v", len(nodes), err)
 	}
@@ -605,7 +605,7 @@ func TestFindChapterTrackSkipsATrefItCannotRead(t *testing.T) {
 		renderAtom(atomName("trak"), slices.Concat(tkhd(1), tref, renderAtom(atomName("mdia"), hdlr("soun")))),
 		renderAtom(atomName("trak"), slices.Concat(tkhd(2), renderAtom(atomName("mdia"), hdlr("text"))))))
 	whole := core.BytesSource(moov)
-	nodes, err := walkAtoms(whole, 0, int64(len(moov)), bits.NewDepth(bits.DefaultLimits.MaxDepth), 1<<20, true)
+	nodes, err := walkAtoms(whole, 0, int64(len(moov)), bits.NewDepth(bits.DefaultLimits.MaxDepth), 1<<20, regionTop)
 	if err != nil || len(nodes) != 1 {
 		t.Fatalf("walk: %d nodes, %v", len(nodes), err)
 	}

@@ -475,8 +475,8 @@ func applyFLACCodecPrivate(t *core.AudioTrack, private []byte) {
 
 // applyAACCodecPrivate names an AAC track's profile and takes the played rate and channels from
 // the AudioSpecificConfig the CodecPrivate holds where it declares or denies SBR; where it is
-// silent, the Audio element's stand until the frames say otherwise ([sbrProbe.played]). It
-// returns that config, nil where none parses.
+// silent, the Audio element's stand until the frames say otherwise
+// ([mpeg4audio.Implicit.Apply]). It returns that config, nil where none parses.
 func applyAACCodecPrivate(t *core.AudioTrack, codecID string, private []byte, haveOutputRate bool) *mpeg4audio.Config {
 	fromID := aacCodecIDProfile(codecID)
 	asc, ok := mpeg4audio.ParseConfig(private)
@@ -1202,7 +1202,7 @@ func projectionOrder(key tag.Key, contribs []scopedContribution) []contributionE
 	if len(contribs) == 0 {
 		return nil
 	}
-	scopes, primary, primaryVals := scopesOf(contribs)
+	scopes, primary := scopesOf(key, contribs)
 	present := map[string]bool{}
 	out := make([]contributionEmit, 0, len(contribs))
 	visit := func(scope core.Scope, dedup bool) {
@@ -1211,7 +1211,7 @@ func projectionOrder(key tag.Key, contribs []scopedContribution) []contributionE
 				continue
 			}
 			f := core.Fold(c.value)
-			if dedup && (present[f] || scope != primary && stampEcho(key, c.value, primaryVals)) {
+			if dedup && (present[f] || scope != primary && stampEcho(key, c.value)) {
 				out = append(out, contributionEmit{index: i})
 				continue
 			}
@@ -1228,34 +1228,35 @@ func projectionOrder(key tag.Key, contribs []scopedContribution) []contributionE
 	return out
 }
 
-// scopesOf returns the scopes one key's contributions stand at, in first-seen order, the
-// primary one (album when present, else the first) and the values at the primary scope.
-func scopesOf(contribs []scopedContribution) (scopes []core.Scope, primary core.Scope, primaryVals []string) {
+// scopesOf returns the scopes one key's contributions stand at, in first-seen order, and the
+// primary one: album when present, else the first. For ENCODER it is the first, album preferred,
+// that holds a value that is no transcoder stamp, where one does: ffmpeg's -c copy stamps its muxer
+// at album scope and carries the source's encoder name at track scope.
+func scopesOf(key tag.Key, contribs []scopedContribution) (scopes []core.Scope, primary core.Scope) {
+	named := map[core.Scope]bool{}
 	for _, c := range contribs {
 		if !slices.Contains(scopes, c.scope) {
 			scopes = append(scopes, c.scope)
 		}
+		named[c.scope] = named[c.scope] || key == tag.Encoder && !core.IsTranscoderStamp(c.value)
 	}
-	primary = scopes[0]
-	if slices.Contains(scopes, core.ScopeAlbum) {
-		primary = core.ScopeAlbum
+	ordered := scopes
+	if i := slices.Index(scopes, core.ScopeAlbum); i > 0 {
+		ordered = slices.Concat([]core.Scope{core.ScopeAlbum}, scopes[:i], scopes[i+1:])
 	}
-	for _, c := range contribs {
-		if c.scope == primary {
-			primaryVals = append(primaryVals, c.value)
-		}
+	if i := slices.IndexFunc(ordered, func(s core.Scope) bool { return named[s] }); i >= 0 {
+		return scopes, ordered[i]
 	}
-	return scopes, primary, primaryVals
+	return scopes, ordered[0]
 }
 
-// stampEcho reports whether value, a contribution of key at a scope other than the key's
-// primary, echoes primary, the values there: an ENCODER transcoder stamp beside a primary scope
-// whose values are all stamps, as ffmpeg writes its muxer at album scope and its encoder at
-// track scope. Such a value reads as a fold-equal echo does: kept in the file and in the family
-// view, neither projected nor counted toward a conflict.
-func stampEcho(key tag.Key, value string, primary []string) bool {
-	return key == tag.Encoder && len(primary) > 0 && core.IsTranscoderStamp(value) &&
-		!slices.ContainsFunc(primary, func(v string) bool { return !core.IsTranscoderStamp(v) })
+// stampEcho reports whether value, a contribution of key at a scope other than the key's primary
+// ([scopesOf]), is an ENCODER transcoder stamp: an echo of the primary's encoder, as ffmpeg writes
+// its muxer at album scope beside its encoder at track scope. Such a value reads as a fold-equal
+// echo does: kept in the file and in the family view, neither projected nor counted toward a
+// conflict.
+func stampEcho(key tag.Key, value string) bool {
+	return key == tag.Encoder && core.IsTranscoderStamp(value)
 }
 
 func btoi(b bool) int {
@@ -1393,10 +1394,10 @@ func buildFamilies(contribs []scopedContribution) []core.FamilyValue {
 	}
 	conflict := map[tag.Key]bool{}
 	for key, cs := range own {
-		_, primary, primaryVals := scopesOf(cs)
+		_, primary := scopesOf(key, cs)
 		scopes, folds := map[core.Scope]bool{}, map[string]bool{}
 		for _, c := range cs {
-			if c.scope != primary && stampEcho(key, c.value, primaryVals) {
+			if c.scope != primary && stampEcho(key, c.value) {
 				continue
 			}
 			scopes[c.scope] = true

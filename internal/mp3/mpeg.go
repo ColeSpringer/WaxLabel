@@ -23,6 +23,10 @@ type mpegInfo struct {
 	nextFree   bool // the frame behind this one states no bitrate, where [readHead] saw it
 	pads       bool // a frame among the stream's first, as far as [readHead] looks, sets the padding bit
 	extension  bool // the VBR header carries the extension LAME and libav write ([readEncoderDelays])
+	// vouched: the VBR header's counts stand for its stream. A Xing or Info header's do where that
+	// extension's music length is the header's byte count, or the header states none; a VBRI
+	// header's always do.
+	vouched bool
 	// encDelay and encPadding are the samples the encoder added before and after the audio, as
 	// that extension states them, else 0.
 	encDelay, encPadding uint16
@@ -36,6 +40,7 @@ type mpegInfo struct {
 	nextBitrate          int    // the bitrate of the frame behind this one, where [readHead] saw it, else 0
 	vbrFrames            uint32 // frame count from a Xing/Info/VBRI header, else 0
 	vbrBytes             uint32 // stream bytes from a Xing/Info/VBRI header, this frame included, else 0
+	musicBytes           uint32 // the stream bytes that extension states, its music length, else 0
 	codec                string
 }
 
@@ -463,6 +468,18 @@ func (f mpegInfo) byteCount() int64 {
 	return 0
 }
 
+// reach is the bytes f's VBR header counts for its stream, as far as they show a cut: its byte count,
+// or the extension's music length where that is smaller and covers f's frame. LAME 3.97 and earlier
+// counted the whole file, the tags they wrote included, as the byte count, and the stream's bytes as
+// the music length.
+func (f mpegInfo) reach() int64 {
+	n, m := f.byteCount(), int64(f.musicBytes)
+	if m >= int64(frameLength(f)) && m < n {
+		return m
+	}
+	return n
+}
+
 // countHolds reports whether the byte count of f's VBR header can hold the frames stated with it,
 // all but one of them. Behind an Info header they are of the bitrate of the frame behind the
 // header's, whatever bitrate that header's own frame is of, and of the length frames of one bitrate
@@ -740,8 +757,8 @@ var (
 
 // vbrSpan is how many bytes of a frame [readVBR] reads at most: the header, a CRC, the stereo side
 // information of MPEG-1, the Xing tag, flags and counts, the seek table, the quality, and the
-// encoder's extension through its delays.
-const vbrSpan = 4 + 2 + 32 + 8 + 8 + 100 + 4 + encoderDelaysOff + 3
+// encoder's extension through its music length.
+const vbrSpan = 4 + 2 + 32 + 8 + 8 + 100 + 4 + musicLengthOff + 4
 
 // readVBR looks for a Xing/Info or VBRI header inside a stream's first frame and records
 // the total frame count, which gives an accurate duration for variable-bitrate
@@ -790,7 +807,7 @@ func readVBR(frame []byte, info *mpegInfo) {
 	}
 	// VBRI sits at a fixed offset of 32 bytes after the header.
 	if off := 4 + 32; off+18 <= len(frame) && string(frame[off:off+4]) == "VBRI" {
-		info.vbrHeader = true
+		info.vbrHeader, info.vouched = true, true
 		info.vbrBytes = binary.BigEndian.Uint32(frame[off+10 : off+14])
 		info.vbrFrames = binary.BigEndian.Uint32(frame[off+14 : off+18])
 	}
@@ -798,11 +815,18 @@ func readVBR(frame []byte, info *mpegInfo) {
 
 // encoderDelaysOff is where the delays sit in the extension an encoder writes behind the Xing
 // fields: past its 9-byte name, the revision and lowpass bytes, 8 of ReplayGain, the encoding
-// flags and the bitrate.
-const encoderDelaysOff = 21
+// flags and the bitrate. musicLengthOff is where the music length sits, past the delays, the
+// misc and MP3Gain bytes and the preset: the bytes of the stream the encoder wrote, the header's
+// frame among them, as the header's byte count counts them.
+const (
+	encoderDelaysOff = 21
+	musicLengthOff   = 28
+)
 
-// readEncoderDelays reads the encoder delay and padding, 12 bits each, from that extension. Only
-// LAME and libav names are believed, the ones ffmpeg and mpg123 trim by.
+// readEncoderDelays reads the encoder delay and padding, 12 bits each, from that extension, and
+// whether its music length vouches for info's counts. Only LAME and libav names are believed, the
+// ones ffmpeg and mpg123 trim by. A tool that rewrites the counts and keeps another stream's
+// extension leaves a music length unlike the byte count.
 func readEncoderDelays(ext []byte, info *mpegInfo) {
 	if len(ext) < encoderDelaysOff+3 {
 		return
@@ -811,6 +835,10 @@ func readEncoderDelays(ext []byte, info *mpegInfo) {
 	case "LAME", "Lavf", "Lavc":
 		v := int(ext[encoderDelaysOff])<<16 | int(ext[encoderDelaysOff+1])<<8 | int(ext[encoderDelaysOff+2])
 		info.encDelay, info.encPadding, info.extension = uint16(v>>12), uint16(v&0xFFF), true
+		if len(ext) >= musicLengthOff+4 {
+			info.musicBytes = binary.BigEndian.Uint32(ext[musicLengthOff:])
+		}
+		info.vouched = info.vbrBytes == 0 || info.musicBytes == info.vbrBytes
 	}
 }
 

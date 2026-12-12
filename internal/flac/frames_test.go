@@ -12,6 +12,7 @@ import (
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/vorbis"
 	"github.com/colespringer/waxlabel/waxerr"
 )
 
@@ -269,11 +270,12 @@ func synthBodyFrame(num uint64, block int, body []byte) []byte {
 	return append(fr, byte(c>>8), byte(c))
 }
 
-// A STREAMINFO that states no total, as a pipe-writing encoder leaves it (0, or a count it never
+// A STREAMINFO that states no total (0, or a piped WAV's placeholder in a header its encoder never
 // finished, with an all-zero MD5 and a minimum frame size of 0), or more than the frames hold, reads
 // what the frames hold: the last frame's end where its CRC-16 places it at the end of the audio, else
-// its first sample, the frame cut. A short stated total warns how many samples the frames hold, a
-// cut last frame warns with no total, and the audio end is what the walk placed before.
+// its first sample, the frame cut. A short stated total warns how many samples the frames hold, the
+// true total of an unfinished header as a finished one's, a cut last frame warns with no total, and
+// the audio end is what the walk placed before. With no frame there are no samples.
 func TestFrameSamples(t *testing.T) {
 	const total, block = 44100, 4608
 	stated := fixtureInfo()
@@ -342,7 +344,14 @@ func TestFrameSamples(t *testing.T) {
 		{name: "unfinished overstated, a header spelled in the last frame", audio: withSpelled, si: over, unfinished: true, end: len(withSpelled), samples: total},
 		{name: "unfinished overstated, cut past a zero residue", audio: residueCut, si: over, unfinished: true, end: len(residueCut), samples: 9 * block, warn: cutFrame},
 		{name: "unfinished, total right, whole", audio: clean, si: stated, unfinished: true, end: len(clean), samples: total},
-		{name: "unfinished, total right, cut inside the last frame", audio: clean[:len(clean)-5], si: stated, unfinished: true, end: len(clean) - 5, samples: 9 * block, warn: cutFrame},
+		{name: "unfinished, total right, cut at a frame boundary", audio: clean[:whole8], si: stated, unfinished: true, end: whole8, samples: 8 * block, warn: short(8 * block)},
+		{name: "unfinished, total right, cut inside the last frame", audio: clean[:len(clean)-5], si: stated, unfinished: true, end: len(clean) - 5, samples: 9 * block, warn: short(9 * block)},
+		{name: "stated, no frame", audio: nil, si: stated, end: -1, samples: 0},
+		{name: "unfinished overstated, no frame", audio: nil, si: over, unfinished: true, end: -1, samples: 0},
+		{name: "stated, one byte of a frame", audio: clean[:1], si: stated, end: 1, samples: 0, warn: short(0)},
+		{name: "stated, cut inside the first frame's header", audio: clean[:5], si: stated, end: 5, samples: 0, warn: short(0)},
+		{name: "unfinished overstated, cut inside the first frame's header", audio: clean[:3], si: over, unfinished: true, end: 3, samples: 0, warn: cutFrame},
+		{name: "total 0, cut inside the first frame's header", audio: clean[:3], si: zero, end: -1, samples: 0, warn: cutFrame},
 		{name: "stated, whole", audio: clean, si: stated, end: len(clean), samples: total},
 		{name: "stated, cut at a frame boundary", audio: clean[:whole8], si: stated, end: whole8, samples: 8 * block, warn: short(8 * block)},
 		{name: "stated, cut inside the last frame", audio: clean[:len(clean)-5], si: stated, end: len(clean) - 5, samples: 9 * block, warn: short(9 * block)},
@@ -351,7 +360,8 @@ func TestFrameSamples(t *testing.T) {
 			warn: fmt.Sprintf("STREAMINFO declares %d samples, but the frames hold %d; file may be truncated", 0x3FFFFFFF, total)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			w, err := audioEnd(context.Background(), core.BytesSource(tc.audio), 0, int64(len(tc.audio)), tc.si, tc.unfinished, bits.DefaultLimits.MaxAllocBytes)
+			placeholder := tc.unfinished && vorbis.PlaceholderTotal(unfinishedBody(tc.si))
+			w, err := audioEnd(context.Background(), core.BytesSource(tc.audio), 0, int64(len(tc.audio)), tc.si, placeholder, bits.DefaultLimits.MaxAllocBytes)
 			if err != nil {
 				t.Fatalf("audioEnd: %v", err)
 			}
@@ -369,6 +379,17 @@ func TestFrameSamples(t *testing.T) {
 			}
 		})
 	}
+}
+
+// unfinishedBody is the STREAMINFO body of si as an encoder writing to a pipe leaves it: its MD5 all
+// zeros and its minimum frame size 0.
+func unfinishedBody(si core.AudioTrack) []byte {
+	b := make([]byte, vorbis.StreamInfoLen)
+	b[10], b[11] = byte(si.SampleRate>>12), byte(si.SampleRate>>4)
+	b[12] = byte(si.SampleRate&0x0F)<<4 | byte(si.Channels-1)<<1 | byte(si.BitsPerSample-1)>>4
+	b[13] = byte(si.BitsPerSample-1)<<4 | byte(si.TotalSamples>>32&0x0F)
+	b[14], b[15], b[16], b[17] = byte(si.TotalSamples>>24), byte(si.TotalSamples>>16), byte(si.TotalSamples>>8), byte(si.TotalSamples)
+	return b
 }
 
 // filled returns audio followed by n bytes of fill.

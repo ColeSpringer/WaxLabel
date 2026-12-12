@@ -603,3 +603,49 @@ func TestAACUnknownID3Version(t *testing.T) {
 		t.Errorf("output tag version %d; want an ID3v2.4 tag ahead of the stream", out[3])
 	}
 }
+
+// An ADTS stream cut 1 to 6 bytes into the header of the frame after its last whole one, as a cut
+// download leaves it, reads its whole frames and warns truncated-audio once, those bytes kept in the
+// audio. Bytes that open no header of the stream stay trailing.
+func TestAACCutInsideTheLastHeader(t *testing.T) {
+	data := readFixture(t, notagsAAC)
+	starts := unitStarts("ADTS", data)
+	last := starts[len(starts)-1]
+	whole, next := data[:last], data[last:last+7]
+	want := uint64(len(starts)-1) * 1024
+	type cut struct {
+		name string
+		tail []byte
+		cut  bool
+	}
+	var cases []cut
+	for k := 1; k <= 6; k++ {
+		cases = append(cases, cut{fmt.Sprintf("%d byte(s) of the header", k), next[:k], true})
+	}
+	cases = append(cases,
+		cut{"a zero byte", []byte{0}, false},
+		cut{"6 zero bytes", make([]byte, 6), false},
+		cut{"FF 00", []byte{0xFF, 0x00}, false},
+		cut{"MPEG-2", []byte{next[0], next[1] ^ 0x08}, false},
+		cut{"another profile", []byte{next[0], next[1], next[2] ^ 0x80}, false},
+		cut{"another rate index", []byte{next[0], next[1], next[2] ^ 0x04, next[3]}, false},
+		cut{"another channel configuration", slices.Concat(next[:3], []byte{next[3] ^ 0x80}, next[4:6]), false},
+	)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, slices.Concat(whole, c.tail))
+			if got := doc.Properties().First().TotalSamples; got != want {
+				t.Errorf("TotalSamples %d, want the %d of the whole frames", got, want)
+			}
+			truncated, trailing := countWarnings(doc, wl.WarnTruncatedAudio), countWarnings(doc, wl.WarnTrailingBytes)
+			if c.cut {
+				msg := fmt.Sprintf("the audio ends %d byte(s) into the header of the last ADTS frame; file may be truncated", len(c.tail))
+				if truncated != 1 || trailing != 0 || !slices.ContainsFunc(doc.Warnings(), func(w wl.Warning) bool { return w.Message == msg }) {
+					t.Errorf("warnings %v; want one truncated-audio %q and no trailing-bytes", doc.Warnings(), msg)
+				}
+			} else if truncated != 0 || trailing != 1 {
+				t.Errorf("warnings %v; want trailing-bytes alone", doc.Warnings())
+			}
+		})
+	}
+}

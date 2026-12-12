@@ -113,10 +113,11 @@ func WithUnrecognizedPictures() WriteOption {
 	return func(o *core.WriteOptions) { o.AllowUnrecognizedPictures = true }
 }
 
-// WithStripEncoderStamp drops removable transcoder stamps: WAV ISFT and
-// Ogg/Opus/FLAC vendor string (rewritten to a neutral value; vendor is mandatory).
-// Judged per-field by [IsTranscoderStamp]. Does not override an edit that sets
-// [tag.Encoder].
+// WithStripEncoderStamp drops removable transcoder stamps: WAV ISFT, Ogg/Opus/FLAC
+// vendor string (rewritten to a neutral value; vendor is mandatory) and every
+// file-level Matroska ENCODER SimpleTag holding one (the Info's MuxingApp and
+// WritingApp are no tags and stay). Judged per-field by [IsTranscoderStamp]. Does
+// not override an edit that sets [tag.Encoder].
 func WithStripEncoderStamp() WriteOption {
 	return func(o *core.WriteOptions) { o.StripEncoderStamp = true }
 }

@@ -24,6 +24,9 @@ const (
 	// a zero run, so a header or CRC trailer running into the run reads as it would
 	// with all of the run in the window.
 	maxFrameHeader = 16
+	// minFrameHeader is the shortest: sync and flags, block size and rate, channels and depth, a
+	// one-byte coded number and the CRC-8.
+	minFrameHeader = 6
 )
 
 // errPastEnd is a window past the end of the file, which places no end.
@@ -48,22 +51,31 @@ type tailWalk struct {
 // the end of the file begin. FLAC has no encoded byte length, so the end comes from frames (sync +
 // header CRC-8, coded number, frame CRC-16): the end of the last frame, or boundary when the samples
 // fall short of STREAMINFO's total, so a cut stream stays audio. It is -1 when the walk cannot tell:
-// a total of 0, frames past it, a tail no window up to the cap places, or a zero run at least as long as
-// the scan bound, which it warns.
+// no byte of frames, a total of 0, frames past it, a tail no window up to the cap places, or a zero
+// run at least as long as the scan bound, which it warns.
 //
-// The length is STREAMINFO's total unless that states none (0, or unfinished, as an encoder writing
-// to a pipe leaves it) or more than the frames hold: then it is what they hold, the last frame's end
-// where its CRC-16 places that end at the end of the audio, else its first sample, the frame cut. A
-// short total warns; with none, only a cut last frame does. A read over limit is refused, and one
-// that fails inside the file is an error; ctx is checked before each.
-func audioEnd(ctx context.Context, src core.ReaderAtSized, start, boundary int64, si core.AudioTrack, unfinished bool, limit int64) (tailWalk, error) {
-	w := tailWalk{end: -1, samples: si.TotalSamples}
+// The length is STREAMINFO's total unless that states none (0, or a piped WAV's placeholder in a
+// header its encoder never finished, as placeholder reports) or more than the frames hold: then it
+// is what they hold, the last frame's end where its CRC-16 places that end at the end of the audio,
+// else its first sample, the frame cut. With no byte of frames it is 0; with too few for a frame
+// header, 0 and a cut. Where the walk cannot tell, it is the total, none for a placeholder. A short
+// total warns; with none, only a cut last frame does. A read over limit is refused, and one that
+// fails inside the file is an error; ctx is checked before each.
+func audioEnd(ctx context.Context, src core.ReaderAtSized, start, boundary int64, si core.AudioTrack, placeholder bool, limit int64) (tailWalk, error) {
 	if boundary <= start {
-		return w, nil
+		return tailWalk{end: -1}, nil
 	}
 	claim := si.TotalSamples
-	if unfinished {
+	if placeholder {
 		claim = 0
+	}
+	w := tailWalk{end: -1, samples: claim}
+	if boundary-start < minFrameHeader {
+		if si.TotalSamples > 0 {
+			w.end = boundary
+		}
+		w.samples, w.warnings = 0, walkWarnings(claim, 0, true)
+		return w, nil
 	}
 	bound := max(limit/zeroStep, 1) * zeroStep // whole zeroStep reads within limit
 	run, measured, err := zeroRun(ctx, src, start, boundary, bound, limit)
@@ -94,15 +106,21 @@ func audioEnd(ctx context.Context, src core.ReaderAtSized, start, boundary int64
 	if v.followed {
 		return w, nil
 	}
-	w.samples = v.samples
-	switch {
-	case claim > 0 && v.samples < claim:
-		w.warnings = core.Warn(nil, core.WarnTruncatedAudio, fmt.Sprintf(
-			"STREAMINFO declares %d samples, but the frames hold %d; file may be truncated", claim, v.samples))
-	case claim == 0 && v.cut:
-		w.warnings = core.WarnTruncated(nil, "the last FLAC frame")
-	}
+	w.samples, w.warnings = v.samples, walkWarnings(claim, v.samples, v.cut)
 	return w, nil
+}
+
+// walkWarnings is what frames holding samples of a stream claiming claim warn: a total they fall
+// short of, or with none, a cut last frame.
+func walkWarnings(claim, samples uint64, cut bool) []core.Warning {
+	switch {
+	case claim > 0 && samples < claim:
+		return core.Warn(nil, core.WarnTruncatedAudio, fmt.Sprintf(
+			"STREAMINFO declares %d samples, but the frames hold %d; file may be truncated", claim, samples))
+	case claim == 0 && cut:
+		return core.WarnTruncated(nil, "the last FLAC frame")
+	}
+	return nil
 }
 
 // zeroRun measures the run of zero bytes that ends at boundary, reading back from it in zeroStep

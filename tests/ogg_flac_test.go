@@ -3,6 +3,7 @@ package waxlabel_test
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"testing"
 
 	wl "github.com/colespringer/waxlabel"
@@ -172,5 +173,61 @@ func TestOggFLACWithoutCommentBlock(t *testing.T) {
 	// rewrite, so padding buys nothing), leaving just the new comment block.
 	if got := declaredHeaderPackets(t, out); got != 1 {
 		t.Errorf("declared header packets = %d, want 1", got)
+	}
+}
+
+// withStreamInfoTotal returns an Ogg FLAC stream with STREAMINFO counting total samples, in a
+// header its encoder finished (a minimum frame size and an MD5 set) or never did (both zero).
+func withStreamInfoTotal(t *testing.T, data []byte, total uint32, finished bool) []byte {
+	t.Helper()
+	const body = 27 + 1 + 13 + 4 // page header, one lacing value, mapping and fLaC, block header
+	out := slices.Clone(data)
+	si := out[body : body+vorbis.StreamInfoLen]
+	clear(si[4:7])
+	clear(si[18:34])
+	if finished {
+		si[6], si[18] = 0x10, 0xA5
+	}
+	si[13] &^= 0x0F
+	binary.BigEndian.PutUint32(si[14:18], total)
+	testfile.OggSealPage(out[:oggPages(out)[0].len])
+	return out
+}
+
+// An Ogg FLAC stream whose pages hold no granule of audio, cut before its first audio page ends or
+// holding none, holds no samples, whatever STREAMINFO counts.
+func TestOggFLACHoldingNoAudioHoldsNoSamples(t *testing.T) {
+	data := withStreamInfoTotal(t, readFixture(t, sampleOggFLAC), 66150, true)
+	if got := mustParseBytes(t, data).Properties().First().TotalSamples; got != 66150 {
+		t.Fatalf("setup: %d samples", got)
+	}
+	audio := oggPages(data)[2].off
+	for name, b := range map[string][]byte{"cut in its first audio page": data[:audio+100], "headers only": data[:audio]} {
+		doc := mustParseBytes(t, b)
+		if got := doc.Properties().First(); got.TotalSamples != 0 || got.Duration != 0 || !hasWarning(doc, wl.WarnNoAudioFrames) {
+			t.Errorf("%s: %d samples, %v, warnings %v; want 0 and no-audio", name, got.TotalSamples, got.Duration, doc.Warnings())
+		}
+	}
+}
+
+// A STREAMINFO total that is a piped WAV's placeholder, in a header its encoder never finished,
+// states nothing: the stream is what its pages hold, unwarned. The same total in a finished header
+// is a claim the pages fall short of.
+func TestOggFLACPlaceholderTotalStatesNothing(t *testing.T) {
+	data := readFixture(t, sampleOggFLAC)
+	alone := mustParseBytes(t, data)
+	for _, finished := range []bool{false, true} {
+		b := withStreamInfoTotal(t, data, 0x3FFFFFFF, finished)
+		if vorbis.PlaceholderTotal(b[27+1+13+4:]) == finished {
+			t.Fatalf("setup: finished %v reads as a placeholder %v", finished, !finished)
+		}
+		doc := mustParseBytes(t, b)
+		got := doc.Properties().First().TotalSamples
+		if !finished && (got != 66150 || len(doc.Warnings()) != len(alone.Warnings())) {
+			t.Errorf("placeholder: %d samples, warnings %v; want the pages' 66150, unwarned", got, doc.Warnings())
+		}
+		if finished && (got != 66150 || !hasWarning(doc, wl.WarnTruncatedAudio)) {
+			t.Errorf("finished overstated total: %d samples, warnings %v; want the pages' 66150 and truncated-audio", got, doc.Warnings())
+		}
 	}
 }

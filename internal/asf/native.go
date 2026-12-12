@@ -30,8 +30,10 @@ type doc struct {
 	dataEnd   int64
 	size      int64
 
-	fileSize   uint64
-	duration   time.Duration
+	fileSize uint64
+	duration time.Duration
+	// samples is a cut WMA v1 or v2 file's whole frames, which duration follows from; 0 otherwise.
+	samples    uint64
 	maxBitrate uint32
 	// minPacket and maxPacket bound the data packets' size; equal, every packet is that long.
 	minPacket, maxPacket uint32
@@ -42,6 +44,7 @@ type doc struct {
 	markers []marker
 
 	haveAudio     bool
+	stream        byte // the audio stream's number
 	formatTag     uint16
 	channels      int
 	sampleRate    int

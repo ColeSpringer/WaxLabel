@@ -58,7 +58,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 
 	// The frames, walked up to the tags peeled from the end of the file, end the audio; a last frame
-	// those tags or the end of the file cut short stays audio, so the audio then ends where they begin.
+	// those tags or the end of the file cut short stays audio, so the audio then ends where they begin,
+	// as it does where they cut the header of the frame after the last whole one.
 	// Asked again without the tags, the walk goes on from the last frame the walk over the file
 	// counted, which a tag found inside it cuts there: the bytes before that frame are the same with or
 	// without them. Each such asking starts from that walk, whatever another one read. Joins past ID3
@@ -82,7 +83,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 				claim = walk.over
 			}
 		}
-		if walk.cut {
+		if walk.cut || walk.frag > 0 {
 			return boundary, err
 		}
 		return walk.stop, err
@@ -108,6 +109,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	// tag found inside a frame, which cut it unless the walk without the tag goes on after it.
 	if claim > d.layout.Start && (walk.cut || walk.stop <= d.layout.Start) {
 		warnings = core.WarnTruncated(warnings, fmt.Sprintf("the last ADTS frame, by %d byte(s),", claim-d.layout.Start))
+	} else if walk.frag > 0 {
+		warnings = core.Warn(warnings, core.WarnTruncatedAudio, fmt.Sprintf(
+			"the audio ends %d byte(s) into the header of the last ADTS frame; file may be truncated", walk.frag))
 	}
 	if headed {
 		sbr, ps, err := detectSBR(ctx, src, d.firstFrameOff, d.layout.Start, d.header, limit)
@@ -191,6 +195,7 @@ type adtsWalk struct {
 	stop    int64  // where the walk stopped
 	cut     bool   // the last walk stopped at a frame that runs past its end, as a cut stream's last does
 	over    int64  // where that frame declares it ends
+	frag    int64  // the bytes the last walk ended with, too few for a header, that open one of the stream
 	joins   int    // times the stream went on past ID3 tags
 	tags    int    // the tags it went on past, which stay in the stream
 
@@ -211,11 +216,12 @@ func (w *adtsWalk) rewind() {
 // tags there ([joinedAt]), which stay in the stream: at most maxJoins times, the tags and the
 // headers after them read from the window when it holds them. Trailing non-ADTS is excluded. Honors
 // ctx per window and refuses a window over limit; reads as [bits.FillWithin] does, so a window past
-// the end of the file ends the walk and a read that fails inside it is an error.
+// the end of the file ends the walk and a read that fails inside it is an error. Bytes before end too
+// few for a header that open one of first's stream are the frame a cut left ([adtsWalk.fragment]).
 func (w *adtsWalk) walk(ctx context.Context, src core.ReaderAtSized, end, limit int64, maxJoins int, first adtsHeader) error {
-	w.cut = false
+	w.cut, w.frag = false, 0
 	if end-w.stop < int64(adtsHeaderSize) {
-		return nil
+		return w.fragment(src, end, limit, first)
 	}
 	bufSize := min(end-w.stop, adtsScanChunk)
 	if err := bits.CheckAlloc(bufSize, limit); err != nil {
@@ -282,7 +288,21 @@ windows:
 		}
 		w.stop = off + int64(p)
 	}
-	return nil
+	return w.fragment(src, end, limit, first)
+}
+
+// fragment sets frag to the bytes from where the walk stopped to end where they are too few for a
+// header and open one of first's stream ([adtsHeader.opensHeader]).
+func (w *adtsWalk) fragment(src core.ReaderAtSized, end, limit int64, first adtsHeader) error {
+	n := end - w.stop
+	if n <= 0 || n >= int64(adtsHeaderSize) {
+		return nil
+	}
+	b, err := bits.ReadWithin(src, w.stop, n, limit)
+	if err == nil && first.opensHeader(b) {
+		w.frag = n
+	}
+	return err
 }
 
 // windowAt reads b, a window of the file src at off, and with fill set reads past it from src.

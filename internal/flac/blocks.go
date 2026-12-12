@@ -12,12 +12,6 @@ func parseStreamInfo(body []byte) (core.AudioTrack, error) {
 	return vorbis.ParseStreamInfo(body)
 }
 
-// unfinishedStreamInfo reports a STREAMINFO its encoder never went back to finish, as one writing to
-// a pipe leaves it: an all-zero MD5 and a minimum frame size of 0. Its total states nothing.
-func unfinishedStreamInfo(body []byte) bool {
-	return body[4]|body[5]|body[6] == 0 && [16]byte(body[18:34]) == [16]byte{}
-}
-
 // Comment list, PICTURE codec, projection, and rebuild live in internal/vorbis
 // (shared with Ogg); these name them for the FLAC code.
 

@@ -433,7 +433,7 @@ func chplRoundTrip(chapters []core.Chapter) []core.Chapter {
 // parse would.
 func walkUdta(payload []byte) []node {
 	nodes, err := walkAtoms(core.BytesSource(payload), 0, int64(len(payload)),
-		bits.NewDepth(bits.DefaultLimits.MaxDepth), maxMetaChunk, true)
+		bits.NewDepth(bits.DefaultLimits.MaxDepth), maxMetaChunk, regionTop)
 	if err != nil {
 		return nil
 	}
@@ -445,7 +445,7 @@ func walkUdta(payload []byte) []node {
 // list with a 32-bit zero, and parse keeps that padding).
 func udtaCleanLen(payload []byte) int64 {
 	nodes, err := walkAtoms(core.BytesSource(payload), 0, int64(len(payload)),
-		bits.NewDepth(bits.DefaultLimits.MaxDepth), maxMetaChunk, false)
+		bits.NewDepth(bits.DefaultLimits.MaxDepth), maxMetaChunk, regionWhole)
 	if err != nil {
 		return int64(len(payload))
 	}

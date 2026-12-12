@@ -120,7 +120,12 @@ func plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions)
 		edited = &e
 	}
 
+	strip := stripsStamps(d, base, edited, opts)
+	if strip {
+		edited = withoutStamps(edited)
+	}
 	ch := detectChanges(base, edited)
+	ch.simple = ch.simple || strip
 	report := core.WriteReport{Format: core.FormatMatroska, BytesBefore: edited.Identity.Size}
 
 	// Cover is cover.<ext> or --force octet-stream. Other MIMEs refused before no-op
@@ -141,7 +146,11 @@ func plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions)
 	}
 
 	// Per-tag outcomes for preservation, covered-set, and group render (cross-scope).
-	ed := computeEditDecisions(d.groups, albumGroupIndex(d.groups), base, edited)
+	var rewritten []tag.Key
+	if strip {
+		rewritten = append(rewritten, tag.Encoder)
+	}
+	ed := computeEditDecisions(d.groups, albumGroupIndex(d.groups), base, edited, rewritten...)
 
 	// A title edit drops the TITLE SimpleTags that read as the title (else two titles after the
 	// edit) and writes it to Info.Title; in a file tagged by level that keeps no Info.Title it is
@@ -249,6 +258,9 @@ func plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions)
 			return nil, err
 		}
 	}
+	if strip {
+		pl.Report.Operations = append(pl.Report.Operations, "ENCODER stamp strip")
+	}
 	if otherEditions == 1 {
 		pl.Report.Operations = append(pl.Report.Operations, "Chapters: 1 other edition removed")
 	} else if otherEditions > 1 {
@@ -260,10 +272,48 @@ func plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions)
 	// cannot hold.
 	title, _ := edited.Tags.First(tag.Title)
 	if np := core.DowngradeNoOp(core.FormatMatroska, edited.Identity.Size, base, pl.Result,
-		base.Tags.Equal(pl.Result.Tags), ch.info && title != d.segTitle, pl.Report.Warnings); np != nil {
+		base.Tags.Equal(pl.Result.Tags), ch.info && title != d.segTitle || strip, pl.Report.Warnings); np != nil {
 		return np, nil
 	}
 	return pl, nil
+}
+
+// stripsStamps reports whether a [core.WriteOptions.StripEncoderStamp] write drops the ENCODER
+// SimpleTags of d that hold a transcoder stamp: where the edit leaves ENCODER alone and a
+// file-level tag holds one, projected or not.
+func stripsStamps(d *doc, base, edited *core.Media, opts core.WriteOptions) bool {
+	bv, _ := base.Tags.Get(tag.Encoder)
+	ev, _ := edited.Tags.Get(tag.Encoder)
+	if !opts.StripEncoderStamp || opts.Touched[tag.Encoder] || !slices.Equal(bv, ev) {
+		return false
+	}
+	conv := titleConvention(d.groups)
+	for _, g := range d.groups {
+		for _, st := range g.tags {
+			if !st.hasValue || !g.fileLevel() {
+				continue
+			}
+			if slices.ContainsFunc(projectTag(st, g, conv), func(c scopedContribution) bool {
+				return c.key == tag.Encoder && core.IsTranscoderStamp(c.value)
+			}) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// withoutStamps returns m with its ENCODER values less the transcoder stamps.
+func withoutStamps(m *core.Media) *core.Media {
+	out := *m
+	out.Tags = m.Tags.Clone()
+	vals, _ := m.Tags.Get(tag.Encoder)
+	if left := slices.DeleteFunc(slices.Clone(vals), core.IsTranscoderStamp); len(left) > 0 {
+		out.Tags.Set(tag.Encoder, left...)
+	} else {
+		out.Tags.Delete(tag.Encoder)
+	}
+	return &out
 }
 
 // changes records what an edit touches: the SimpleTag set (any canonical key except Title, and
@@ -490,22 +540,30 @@ func coveredByOtherScopes(groups []tagGroup, ed *editDecisions) (covered, albumO
 		})
 	}
 
-	covered = map[tag.Key][]string{}
 	others = map[tag.Key][]scopedContribution{}
 	for i, g := range groups {
-		if i == ed.albumIdx || !g.fileLevel() {
-			continue
+		if i != ed.albumIdx && g.fileLevel() {
+			forEachSurvivingContribution(g, i, ed, func(c scopedContribution) {
+				others[c.key] = append(others[c.key], c)
+			})
 		}
-		// A second album-scope group contributes to the album canonical. Its values are
-		// covered and subtracted with multiplicity, not carved out as narrower echoes.
-		narrower := ed.albumIdx >= 0 && g.scope != albumScope
-		forEachSurvivingContribution(g, i, ed, func(c scopedContribution) {
-			others[c.key] = append(others[c.key], c)
-			if narrower && (albumFolds[c.key][core.Fold(c.value)] || stampEcho(c.key, c.value, albumOwn[c.key])) {
-				return // a narrower-scope echo of an album value: the album scope owns it
+	}
+	covered = map[tag.Key][]string{}
+	for k, cs := range others {
+		all := slices.Clone(cs)
+		for _, v := range albumOwn[k] {
+			all = append(all, scopedContribution{key: k, value: v, scope: albumScope})
+		}
+		_, primary := scopesOf(k, all)
+		for _, c := range cs {
+			// A second album-scope group contributes to the album canonical. Its values are
+			// covered and subtracted with multiplicity, not carved out as narrower echoes.
+			narrower := ed.albumIdx >= 0 && c.scope != albumScope
+			if narrower && (albumFolds[k][core.Fold(c.value)] || c.scope != primary && stampEcho(k, c.value)) {
+				continue // a narrower-scope echo of an album value: the album scope owns it
 			}
-			covered[c.key] = append(covered[c.key], c.value)
-		})
+			covered[k] = append(covered[k], c.value)
+		}
 	}
 	return covered, albumOwn, others
 }
@@ -673,9 +731,13 @@ type contribDecision struct {
 }
 
 // computeEditDecisions resolves one edit against the parsed groups, once per write:
-// which SimpleTags drop, and per changed key the values the album-scope sync must emit.
-func computeEditDecisions(groups []tagGroup, albumIdx int, base, edited *core.Media) *editDecisions {
+// which SimpleTags drop, and per changed key the values the album-scope sync must emit. The keys
+// of rewritten are decided as changed keys whether their values changed or not.
+func computeEditDecisions(groups []tagGroup, albumIdx int, base, edited *core.Media, rewritten ...tag.Key) *editDecisions {
 	ek := editedKeySet(base, edited)
+	for _, k := range rewritten {
+		ek[k] = true
+	}
 	conv := titleConvention(groups)
 	ed := decideEdit(groups, albumIdx, conv, conv, ek, edited).settle(groups, edited)
 	// No edit starts the convention: outside it none writes a TITLE SimpleTag.

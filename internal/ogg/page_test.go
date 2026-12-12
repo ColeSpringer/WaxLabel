@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -395,5 +396,74 @@ func TestRenumberCopiesEachPageBodyWithTheNextPrefix(t *testing.T) {
 			t.Fatalf("page at %d: checksum %08x, want %08x", off, got, want)
 		}
 		off += n
+	}
+}
+
+// readLog records the reads made of a source.
+type readLog struct {
+	core.ReaderAtSized
+	reads [][2]int64 // offset and length
+}
+
+func (r *readLog) ReadAt(p []byte, off int64) (int, error) {
+	r.reads = append(r.reads, [2]int64{off, int64(len(p))})
+	return r.ReaderAtSized.ReadAt(p, off)
+}
+
+// TestWalkReadsEachHeaderOnce: the walk of pages back to back reads each page's header once, at
+// the page, and nothing else; looking past a page for the next one is that next read.
+func TestWalkReadsEachHeaderOnce(t *testing.T) {
+	sample, err := os.ReadFile("../../testdata/sample.opus")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, stream := range map[string][]byte{"small pages": manyPageOpus(6), "sample.opus": sample} {
+		pages, _, err := collectPages(stream)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want [][2]int64
+		for _, p := range pages {
+			want = append(want, [2]int64{p.off, min(pageFixedHdr+maxSegments, int64(len(stream))-p.off)})
+		}
+		src := &readLog{ReaderAtSized: core.BytesSource(stream)}
+		trust := func(rawPage) (doubt, error) { return trusted, nil }
+		if _, _, err := walkPages(context.Background(), src, 0, src.Size(), bits.DefaultLimits.MaxAllocBytes, trust, func(rawPage) error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(src.reads, want) {
+			t.Errorf("%s: reads %v, want %v", name, src.reads, want)
+		}
+	}
+}
+
+// TestWalkKeepsAPageWithJunkBehindIt: a page followed by bytes that open no page is kept where its
+// checksum holds, and the bytes are a gap ahead of the next page.
+func TestWalkKeepsAPageWithJunkBehindIt(t *testing.T) {
+	stream := manyPageOpus(4)
+	clean, _, err := collectPages(stream)
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := clean[3].off + clean[3].total()
+	junk := []byte("0123456789")
+	pages, end, err := collectPages(slices.Concat(stream[:at], junk, stream[at:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pages) != len(clean) || end != int64(len(stream)+len(junk)) {
+		t.Fatalf("%d pages to %d, want %d to %d", len(pages), end, len(clean), len(stream)+len(junk))
+	}
+	for i, p := range pages {
+		gap, off := int64(0), clean[i].off
+		if i > 3 {
+			off += int64(len(junk))
+		}
+		if i == 4 {
+			gap = int64(len(junk))
+		}
+		if p.off != off || p.gap != gap || p.granule != clean[i].granule {
+			t.Errorf("page %d at %d, gap %d, granule %d; want at %d, gap %d, granule %d", i, p.off, p.gap, p.granule, off, gap, clean[i].granule)
+		}
 	}
 }

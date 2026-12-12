@@ -4306,8 +4306,7 @@ func TestParseResolvesTheLeadingChainOnce(t *testing.T) {
 	}
 	n := (4 << 20) / len(frame)
 	stream := slices.Concat(mp3InfoStream(0, 128, 576, 1080), bytes.Repeat(frame, n))
-	binary.BigEndian.PutUint32(stream[44:], uint32(n))
-	binary.BigEndian.PutUint32(stream[48:], uint32(len(stream)))
+	mp3Recount(stream, n, len(stream))
 	src := slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Tag Title")), len(stream)+1000), stream)
 	walk := &countingSource{ReaderAtSized: core.BytesSource(src)}
 	if _, err := core.ResolveLeading(walk, id3.Leading(bits.DefaultLimits), src[:10]); err != nil {

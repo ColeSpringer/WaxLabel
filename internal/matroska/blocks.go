@@ -18,20 +18,24 @@ import (
 
 // A track's length comes from its blocks. In a file that holds no video every block is walked, and
 // a track whose codec's frames are counted is its frames' samples less its CodecDelay and every
-// DiscardPadding; any other track ends where its last block does. A video track of more than one
-// block makes the file a movie, whose clusters are not walked on: each audio track ends where its
-// last block does, found from the last cluster back.
+// DiscardPadding. Any other track runs from its first block to the end of its last; where its
+// codec's frames each hold one count of samples, the span between the two is rounded to whole
+// frames, and an Opus track's to 2.5 ms, every Opus frame's multiple, as millisecond timestamps
+// leave it under half of that off. A video track of more than one block makes the file a movie,
+// whose clusters are walked on only until each audio track shows its first block, and at most
+// movieClusters on: each audio track's last block is found from the last cluster back, and a track
+// whose first the walk did not see runs from 0.
 
 const (
 	// blockWindow is how much of a cluster a read of its block headers and frame heads takes at once.
 	blockWindow = 64 << 10
 	// headMax is the most of a frame a count reads: the longest FLAC frame header.
 	headMax = 16
-	// maxAACFrame is the longest AAC frame the SBR probe reads, the ADTS frame ceiling; 8 channels
-	// code at most 6144 bytes.
-	maxAACFrame = 8191
 	// tailClusters is how many of the last clusters the walk keeps to find the last blocks in.
 	tailClusters = 1024
+	// movieClusters is how many clusters past the one that made the file a movie the walk looks on
+	// for an audio track's first block.
+	movieClusters = 16
 	// maxTicks bounds timestamps and durations, so their sums and products stay in range.
 	maxTicks = 1 << 52
 )
@@ -61,7 +65,12 @@ type lengthTrack struct {
 	stripped int64  // how many it took
 	opaque   bool   // frames compressed but by header removal, or encrypted
 	head     int    // how many first bytes of a frame its count reads
-	sbr      *sbrProbe
+	sbr      *mpeg4audio.Implicit
+	// unit is the samples at rate that each frame of the track's codec holds, for a codec whose
+	// frames all hold one count (Opus's 120, which every Opus frame is a multiple of); 0 for none.
+	// Where fromFrame is set, the first frame that measures gives it.
+	unit      uint64
+	fromFrame bool
 	// newCounter makes the track's count for a walk, one that starts inside the stream where mid
 	// is set; nil where its codec's frames are not counted.
 	newCounter func(mid bool) counter
@@ -77,9 +86,9 @@ type lengthTrack struct {
 	last    lastBlock
 	// The block before the last, where the walk saw one, and the track's first block and its
 	// second's timestamp, from the forward walk.
-	prev, first        lastBlock
-	hasPrev, hasSecond bool
-	secondAt           int64
+	prev, first                  lastBlock
+	hasPrev, hasFirst, hasSecond bool
+	secondAt                     int64
 }
 
 // lengthWalk reads the tracks' lengths from the blocks of the Segment's clusters.
@@ -89,7 +98,8 @@ type lengthWalk struct {
 	tracks   []lengthTrack // in the order of the doc's tracks
 	byNumber map[uint64]int
 	videos   map[uint64]int // each video track's blocks seen, by track number
-	movie    bool           // a video track of more than one block: the clusters are not walked on
+	movie    bool           // a video track of more than one block: the walk seeks only the audio
+	movieAt  int            // the cluster, counted from 1, whose block made the file a movie
 	read     bool           // the Tracks were read: the forward walk can run
 	early    bool           // a cluster came ahead of the Tracks
 	missed   bool           // a cluster went unwalked
@@ -147,12 +157,15 @@ func (lw *lengthWalk) addTrack(t core.AudioTrack, number uint64, codecID string,
 	coreRate int, delay, perFrame int64, enc encodings) {
 	lt := lengthTrack{rate: t.SampleRate, delay: delay, perFrame: perFrame,
 		strip: enc.strip, stripped: enc.stripped, opaque: enc.opaque}
-	fixed := func(n uint64) func(bool) counter {
-		return func(bool) counter { return func([]byte, int64) (uint64, bool) { return n, true } }
+	fixed := func(n uint64) {
+		lt.unit = n
+		lt.newCounter = func(bool) counter {
+			return func([]byte, int64) (uint64, bool) { return n, true }
+		}
 	}
 	switch {
 	case codecID == "A_OPUS":
-		lt.rate, lt.head = 48000, 2
+		lt.rate, lt.head, lt.unit = 48000, 2, 120
 		if len(private) >= 12 && string(private[:8]) == "OpusHead" {
 			lt.preSkip = uint64(binary.LittleEndian.Uint16(private[10:12]))
 		}
@@ -180,6 +193,10 @@ func (lw *lengthWalk) addTrack(t core.AudioTrack, number uint64, codecID string,
 		}
 	case codecID == "A_FLAC":
 		lt.head = headMax
+		// A STREAMINFO whose least block size is its most states fixed blocking.
+		if t.MinBlockSize > 0 && t.MinBlockSize == t.MaxBlockSize {
+			lt.unit = uint64(t.MaxBlockSize)
+		}
 		lt.newCounter = func(bool) counter {
 			return func(head []byte, _ int64) (uint64, bool) {
 				n, ok := flac.FrameSamples(head, t)
@@ -187,7 +204,7 @@ func (lw *lengthWalk) addTrack(t core.AudioTrack, number uint64, codecID string,
 			}
 		}
 	case codecID == "A_MPEG/L1" || codecID == "A_MPEG/L2" || codecID == "A_MPEG/L3":
-		lt.head = 4
+		lt.head, lt.fromFrame = 4, true
 		lt.newCounter = func(bool) counter {
 			return func(head []byte, _ int64) (uint64, bool) {
 				n, ok := mp3.FrameSamples(head)
@@ -208,13 +225,29 @@ func (lw *lengthWalk) addTrack(t core.AudioTrack, number uint64, codecID string,
 		if core > 0 && t.SampleRate == 2*core { // SBR played at twice the core rate
 			n *= 2
 		}
-		lt.newCounter = fixed(n)
+		fixed(n)
 		lt.sbr = newSBRProbe(asc, enc)
 	case strings.HasPrefix(codecID, "A_AAC"):
 		// mkvmerge states 1024 samples a frame for AAC-ELD's 480 or 512.
 		lt.perFrame = 0
 	case strings.HasPrefix(codecID, "A_AC3"):
-		lt.newCounter = fixed(1536)
+		fixed(1536)
+	case codecID == "A_EAC3":
+		lt.head, lt.fromFrame = 6, true
+		lt.newCounter = func(bool) counter {
+			return func(head []byte, _ int64) (uint64, bool) {
+				n, ok := frames.EAC3(head)
+				return uint64(n), ok
+			}
+		}
+	case strings.HasPrefix(codecID, "A_DTS"):
+		lt.head, lt.fromFrame = 9, true
+		lt.newCounter = func(bool) counter {
+			return func(head []byte, _ int64) (uint64, bool) {
+				n, ok := frames.DTS(head, t.SampleRate)
+				return uint64(n), ok
+			}
+		}
 	case strings.HasPrefix(codecID, "A_PCM/"):
 		if width := int64(t.Channels) * int64((t.BitsPerSample+7)/8); width > 0 {
 			lt.newCounter = func(bool) counter {
@@ -245,49 +278,13 @@ func countedAAC(objectType int) bool {
 	return false
 }
 
-// sbrProbe looks for SBR and parametric stereo in the first frames of an AAC track whose config
-// leaves them to the frames: SBR where it is silent, parametric stereo where it declares SBR but not
-// parametric stereo over a mono core.
-type sbrProbe struct {
-	*mpeg4audio.SBRProbe
-	cfg      mpeg4audio.FrameConfig // how the frames are coded
-	declared bool                   // the config declares SBR
-}
-
 // newSBRProbe is the probe of an AAC track's frames, nil where its config leaves nothing to them or
 // the frames cannot be parsed as they are stored.
-func newSBRProbe(asc *mpeg4audio.Config, enc encodings) *sbrProbe {
-	if asc == nil || asc.ObjectType != 2 || enc.stripped > 0 || enc.opaque {
+func newSBRProbe(asc *mpeg4audio.Config, enc encodings) *mpeg4audio.Implicit {
+	if enc.stripped > 0 || enc.opaque {
 		return nil
 	}
-	if asc.SBRSignalled && !(asc.SBR && asc.ChannelConfig == 1 && !asc.PS) {
-		return nil
-	}
-	idx, ok := mpeg4audio.RateIndex(asc.SampleRate)
-	if !ok {
-		return nil
-	}
-	p, ok := mpeg4audio.NewSBRProbe(idx)
-	if !ok {
-		return nil
-	}
-	return &sbrProbe{SBRProbe: p, cfg: mpeg4audio.FrameConfig{ObjectType: 2, SampleRateIdx: idx, ChannelConfig: asc.ChannelConfig},
-		declared: asc.SBR}
-}
-
-// played sets what a decoder plays an AAC track as where its frames carry what the config left to
-// them: SBR at twice the core rate, parametric stereo in two channels.
-func (p *sbrProbe) played(t *core.AudioTrack) {
-	if p == nil {
-		return
-	}
-	sbr, ps := p.Result()
-	if sbr && !p.declared {
-		t.SampleRate, t.Codec = 2*mpeg4audio.SampleRate(p.cfg.SampleRateIdx), "HE-AAC"
-	}
-	if ps {
-		t.Channels, t.Codec = 2, "HE-AAC v2"
-	}
+	return mpeg4audio.NewImplicit(asc)
 }
 
 // xiphHeaders splits a Vorbis CodecPrivate, its three headers in Xiph lacing, into the
@@ -405,11 +402,25 @@ func (lw *lengthWalk) cluster(ctx context.Context, el element) error {
 		lw.ring[lw.next] = [2]int64{el.dataStart, el.dataEnd}
 	}
 	lw.next = (lw.next + 1) % tailClusters
-	if !lw.read || lw.movie {
+	if !lw.read || lw.movie && !lw.seeking() {
 		lw.missed = true
 		return nil
 	}
 	return lw.walkCluster(el.dataStart, el.dataEnd, false)
+}
+
+// seeking reports whether a movie's forward walk takes the cluster: an audio track has shown no
+// block yet, and the cluster is at most movieClusters past the one that made the file a movie.
+func (lw *lengthWalk) seeking() bool {
+	if lw.clusters-lw.movieAt > movieClusters {
+		return false
+	}
+	for i := range lw.tracks {
+		if !lw.tracks[i].seen {
+			return true
+		}
+	}
+	return false
 }
 
 // cutAt notes an element whose declared size runs past the end of the file, the first one only:
@@ -524,7 +535,9 @@ func (lw *lengthWalk) block(start, end, dur, pad int64, tail bool) error {
 		// A cover-art picture is a video track of one block; a second makes the file a movie.
 		if n, video := lw.videos[number]; video && !tail {
 			lw.videos[number] = n + 1
-			lw.movie, lw.missed = lw.movie || n > 0, lw.missed || n > 0
+			if n > 0 && !lw.movie {
+				lw.movie, lw.missed, lw.movieAt = true, true, lw.clusters
+			}
 		}
 		return nil
 	}
@@ -555,7 +568,7 @@ func (lw *lengthWalk) block(start, end, dur, pad int64, tail bool) error {
 		lt.padding += uint64(nsToSamples(lb.padding, lt.rate))
 		switch {
 		case !lt.seen:
-			lt.first = lb
+			lt.first, lt.hasFirst = lb, true
 		case !lt.hasSecond:
 			lt.secondAt, lt.hasSecond = lb.at, true
 		}
@@ -581,6 +594,9 @@ func (lw *lengthWalk) measure(lt *lengthTrack, count counter, n int, at int64, l
 		}
 		var ok bool
 		s, ok = count(head, size+lt.stripped)
+		if ok && lt.fromFrame && lt.unit == 0 {
+			lt.unit = s
+		}
 		lb.samples += s
 		lb.measured = lb.measured && ok
 		at += size
@@ -595,9 +611,9 @@ func (lw *lengthWalk) measure(lt *lengthTrack, count counter, n int, at int64, l
 
 // probe shows the n frames from at, whose sizes lw.sizes holds, to an AAC track's SBR probe until
 // it has seen its frames. A frame longer than an AAC frame can be, or than the limit, abstains.
-func (lw *lengthWalk) probe(p *sbrProbe, n int, at int64) error {
+func (lw *lengthWalk) probe(p *mpeg4audio.Implicit, n int, at int64) error {
 	if lw.frameBuf == nil {
-		size := int64(maxAACFrame)
+		size := int64(mpeg4audio.MaxFrame)
 		if lw.limit > 0 {
 			size = min(size, lw.limit)
 		}
@@ -614,7 +630,7 @@ func (lw *lengthWalk) probe(p *sbrProbe, n int, at int64) error {
 				return err
 			}
 		}
-		p.Frame(frame, p.cfg)
+		p.Frame(frame)
 		at += size
 	}
 	return nil
@@ -739,9 +755,10 @@ func nsToSamples(ns int64, rate int) int64 {
 	return int64(math.Round(float64(ns) * float64(rate) / 1e9))
 }
 
-// finish sets each audio track's length: from the walk of every block where it ran, else from the
-// last clusters back; where no block times the track, Info Duration, but in a file cut short (cut,
-// or an element the walk found cut) what the file holds. scale is the TimestampScale.
+// finish sets each audio track's length: from the walk of every block where it ran, else from its
+// first block and its last, found from the last clusters back; where no block times the track, Info
+// Duration, but in a file cut short (cut, or an element the walk found cut) what the file holds.
+// scale is the TimestampScale.
 func (lw *lengthWalk) finish(ctx context.Context, tracks []core.AudioTrack, infoNs int64, scale uint64, cut bool) error {
 	exact := !lw.missed
 	if !exact {
@@ -752,13 +769,20 @@ func (lw *lengthWalk) finish(ctx context.Context, tracks []core.AudioTrack, info
 	cut = cut || lw.cut > 0
 	for i := range tracks {
 		t, lt := &tracks[i], &lw.tracks[i]
-		lt.sbr.played(t)
-		if exact && lt.count != nil && !lt.unsure && lt.seen {
+		lt.sbr.Apply(t)
+		var n uint64
+		counted := exact && lt.count != nil && !lt.unsure && lt.seen
+		if counted {
+			n = lt.samples - min(lt.samples, lt.padding)
+		} else {
+			n, counted = lt.framed(scale, !lw.early)
+		}
+		if counted {
 			delay := uint64(nsToSamples(lt.delay, lt.rate))
 			if lt.delay == 0 {
 				delay = lt.preSkip
 			}
-			n := lt.samples - min(lt.samples, delay+lt.padding)
+			n -= min(n, delay)
 			if lt.rate != t.SampleRate && t.SampleRate > 0 {
 				n = uint64(float64(n) * float64(t.SampleRate) / float64(lt.rate))
 			}
@@ -788,9 +812,9 @@ func (lw *lengthWalk) finish(ctx context.Context, tracks []core.AudioTrack, info
 // BlockDuration, which leaves the padding out, as ffmpeg writes it; else the track's
 // DefaultDuration a frame, less the padding. ok is false where no block was seen. timed is false
 // where nothing times that block, which then lasts as the spacing from the block before it gives,
-// or not at all. Where the walk began with the file (fromStart), the timing the track's first
-// block claims past the samples it decodes comes off: ffmpeg times a first Vorbis packet, which
-// decodes none.
+// or not at all. Where the walk began with the file (fromStart) it counts from the track's first
+// block, where it saw that, else from 0; and the timing that block claims past the samples it
+// decodes comes off: ffmpeg times a first Vorbis packet, which decodes none.
 func (lt *lengthTrack) end(scale uint64, fromStart bool) (end float64, timed, ok bool) {
 	lb := lt.last
 	if !lt.seen {
@@ -814,7 +838,11 @@ func (lt *lengthTrack) end(scale uint64, fromStart bool) (end float64, timed, ok
 	if lt.delay == 0 && lt.rate > 0 {
 		delay = float64(lt.preSkip) * 1e9 / float64(lt.rate)
 	}
-	end = float64(lb.at)*float64(scale) + dur - delay
+	at := lb.at
+	if fromStart && lt.hasFirst {
+		at -= lt.first.at
+	}
+	end = float64(at)*float64(scale) + dur - delay
 	if f := lt.first; fromStart && lt.hasSecond && f.measured && lt.rate > 0 {
 		end -= max(0, float64(lt.secondAt-f.at)*float64(scale)-float64(f.samples)*1e9/float64(lt.rate))
 	}
@@ -822,6 +850,24 @@ func (lt *lengthTrack) end(scale uint64, fromStart bool) (end float64, timed, ok
 		return 0, false, false
 	}
 	return end, timed, true
+}
+
+// framed is the samples at rate, before the CodecDelay comes off, of a track whose codec's frames
+// each hold unit samples: the span from its first block to its last rounded to whole units, as
+// millisecond timestamps leave it at most a millisecond off, under half a unit, then the last
+// block's samples less its DiscardPadding. ok is false where the walk, begun with the file
+// (fromStart), saw no first block, or the last block does not measure.
+func (lt *lengthTrack) framed(scale uint64, fromStart bool) (n uint64, ok bool) {
+	f, lb := lt.first, lt.last
+	if lt.unit == 0 || !fromStart || !lt.hasFirst || !lt.seen || !lb.measured || lt.rate <= 0 || lb.at < f.at {
+		return 0, false
+	}
+	span := float64(lb.at-f.at) * float64(scale) * float64(lt.rate) / 1e9
+	if span >= 1<<62 {
+		return 0, false
+	}
+	n = uint64(math.Round(span/float64(lt.unit)))*lt.unit + lb.samples
+	return n - min(n, uint64(nsToSamples(lb.padding, lt.rate))), true
 }
 
 // walkBack finds each audio track's last block from the last cluster back, among those kept.

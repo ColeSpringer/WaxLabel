@@ -56,11 +56,16 @@ type rawPage struct {
 func (p rawPage) total() int64   { return p.hdrLen + p.bodyLen }
 func (p rawPage) bodyOff() int64 { return p.off + p.hdrLen }
 
+// endsPacket reports whether a packet ends on a page of the lacing values segs: one is under 255.
+func endsPacket(segs []byte) bool {
+	return slices.ContainsFunc(segs, func(v byte) bool { return v < maxSegments })
+}
+
 // doubt is what a walk's caller holds against a whole page.
 type doubt uint8
 
 const (
-	trusted doubt = iota // counts unverified
+	trusted doubt = iota // counts unverified where a page opens at its end or the file ends there, else only if its checksum holds
 	opening              // counts if its checksum holds, else unverified only as its stream's own ([walker.ownFirstPage]), else junk
 	forged               // counts only if its checksum holds, else it is junk
 	cut                  // counts only if its checksum holds, else it is a page the file ends inside
@@ -77,21 +82,27 @@ const (
 )
 
 // walkPages hands fn each page of src from start and returns where it ended and at what. A page
-// follows the one before it, verified only where suspect doubts it; where none does, the walk
-// skips to the first page within [core.ResyncWindow] that suspect does not refuse and whose
-// checksum holds. An [opening] page whose checksum fails counts unverified as its stream's own
-// first page ([walker.ownFirstPage]) and is junk otherwise.
+// follows the one before it, verified only where suspect doubts it or where no page opens at its
+// end short of the end of the file; where none does, the walk skips to the first page within
+// [core.ResyncWindow] that suspect does not refuse and whose checksum holds. An [opening] page
+// whose checksum fails counts unverified as its stream's own first page ([walker.ownFirstPage])
+// and is junk otherwise.
 func walkPages(ctx context.Context, src core.ReaderAtSized, start, size, limit int64, suspect func(rawPage) (doubt, error), fn func(rawPage) error) (end int64, at stop, err error) {
 	w, err := newWalker(src, size, limit)
 	if err != nil {
 		return start, stopTail, err
 	}
 	off := start
+	next := peeked{off: -1}
 	for off < size {
 		if err := ctx.Err(); err != nil {
 			return off, stopTail, err
 		}
-		p, whole, opens, err := w.pageAt(off)
+		p, whole, opens, err := next.p, next.whole, next.opens, next.err
+		if next.off != off {
+			p, whole, opens, err = w.pageAt(off)
+		}
+		next.off = -1
 		if err != nil {
 			return off, stopTail, err
 		}
@@ -101,6 +112,13 @@ func walkPages(ctx context.Context, src core.ReaderAtSized, start, size, limit i
 				return off, stopTail, err
 			}
 			switch why {
+			case trusted:
+				if next, whole, err = w.peekPast(p); err != nil {
+					return off, stopTail, err
+				}
+				if !whole {
+					next.off, opens = -1, false
+				}
 			case refused:
 				whole, opens = false, false
 			case opening:
@@ -145,11 +163,20 @@ func walkPages(ctx context.Context, src core.ReaderAtSized, start, size, limit i
 // run of junk nor a page behind it is held whole.
 const scanBytes = 4 << 10
 
+// peeked is the header walkPages read at off ahead of handing over the page before it.
+type peeked struct {
+	off          int64 // -1 for none
+	p            rawPage
+	whole, opens bool
+	err          error
+}
+
 // walker reads page headers for walkPages through buffers it reuses.
 type walker struct {
 	src     core.ReaderAtSized
 	size    int64
 	hdr     []byte // a page header and its segment table
+	spare   []byte // the header buffer hdr takes turns with, so a page's lacing values outlast a read of the next
 	scan    []byte // what a resync searches and checksums through
 	gaps    int
 	misses  int
@@ -165,7 +192,25 @@ func newWalker(src core.ReaderAtSized, size, limit int64) (*walker, error) {
 	if limit > 0 {
 		scan = min(scan, limit)
 	}
-	return &walker{src: src, size: size, hdr: make([]byte, pageFixedHdr+maxSegments), scan: make([]byte, scan)}, nil
+	return &walker{src: src, size: size, hdr: make([]byte, pageFixedHdr+maxSegments), spare: make([]byte, pageFixedHdr+maxSegments), scan: make([]byte, scan)}, nil
+}
+
+// peekPast reads the header at the end of p, a page taken unverified, into the other header
+// buffer, which leaves p's lacing values as they are, and reports whether p holds: a page opens
+// at its end, the file ends there, or its checksum holds.
+func (w *walker) peekPast(p rawPage) (next peeked, holds bool, err error) {
+	end := p.off + p.total()
+	if end >= w.size {
+		return peeked{off: -1}, true, nil
+	}
+	w.hdr, w.spare = w.spare, w.hdr
+	next.off = end
+	next.p, next.whole, next.opens, next.err = w.pageAt(end)
+	if next.err != nil || next.opens {
+		return next, true, nil
+	}
+	holds, err = w.checksumHolds(p)
+	return next, holds, err
 }
 
 // pageAt reads the header of the page at off. whole is false when the bytes there are no page
@@ -355,7 +400,7 @@ func paginate(serial, startSeq uint32, packets [][]byte) (out []byte, pageCount 
 			flags = flagContinued
 		}
 		var granule uint64
-		if !slices.ContainsFunc(pageLac, func(v byte) bool { return v < maxSegments }) {
+		if !endsPacket(pageLac) {
 			granule = math.MaxUint64
 		}
 		out = append(out, buildPage(flags, granule, serial, seq, pageLac, body[bodyPos:bodyPos+pl])...)

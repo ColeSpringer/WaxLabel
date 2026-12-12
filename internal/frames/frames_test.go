@@ -92,3 +92,69 @@ func TestVorbisNext(t *testing.T) {
 		t.Error("an identification header short of its block sizes was taken")
 	}
 }
+
+// TestEAC3: a block's samples are 256 for each audio block of the independent syncframe it opens
+// with; a dependent substream or no syncframe does not measure.
+func TestEAC3(t *testing.T) {
+	// sync, stream type and frame size, fscod and numblkscod, bsid
+	frame := func(strmtyp, fscod, numblkscod, bsid byte) []byte {
+		return []byte{0x0B, 0x77, strmtyp << 6, 0xFF, fscod<<6 | numblkscod<<4 | 0x04, bsid << 3}
+	}
+	for _, c := range []struct {
+		name string
+		head []byte
+		want int
+		ok   bool
+	}{
+		{"one block", frame(0, 0, 0, 16), 256, true},
+		{"two blocks", frame(0, 0, 1, 16), 512, true},
+		{"three blocks", frame(0, 1, 2, 16), 768, true},
+		{"six blocks", frame(0, 0, 3, 16), 1536, true},
+		{"fscod 3 codes six blocks", frame(0, 3, 0, 16), 1536, true},
+		{"converted from AC-3", frame(2, 0, 3, 16), 1536, true},
+		{"an AC-3 syncframe, as Blu-ray carries ahead of a dependent substream", frame(0, 0, 0, 8), 1536, true},
+		{"a dependent substream first", frame(1, 0, 3, 16), 0, false},
+		{"a reserved stream type", frame(3, 0, 3, 16), 0, false},
+		{"a bsid past E-AC-3", frame(0, 0, 3, 17), 0, false},
+		{"no syncframe", []byte{0x0B, 0x78, 0, 0, 0x34, 0x80}, 0, false},
+		{"a short head", frame(0, 0, 3, 16)[:5], 0, false},
+	} {
+		if got, ok := EAC3(c.head); got != c.want || ok != c.ok {
+			t.Errorf("%s: EAC3 = %d, %v, want %d, %v", c.name, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// TestDTS: a frame's samples are 32 for each PCM block its core header states, where the core's
+// rate is the track's.
+func TestDTS(t *testing.T) {
+	// core sync, then FTYPE, SHORT, CPF, NBLKS, FSIZE, AMODE and SFREQ packed from bit 32
+	core := func(nblks, sfreq uint64) []byte {
+		v := uint64(1)<<63 | uint64(31)<<58 | nblks<<50 | uint64(1000)<<36 | uint64(9)<<30 | sfreq<<26
+		h := []byte{0x7F, 0xFE, 0x80, 0x01, 0, 0, 0, 0, 0}
+		for i := range 5 {
+			h[4+i] = byte(v >> (56 - 8*i))
+		}
+		return h
+	}
+	for _, c := range []struct {
+		name string
+		head []byte
+		rate int
+		want int
+		ok   bool
+	}{
+		{"NBLKS 15 at 48 kHz", core(15, 13), 48000, 512, true},
+		{"NBLKS 15 at 44.1 kHz", core(15, 8), 44100, 512, true},
+		{"NBLKS 7", core(7, 13), 48000, 256, true},
+		{"a core rate unlike the track's", core(15, 13), 96000, 0, false},
+		{"a reserved core rate", core(15, 4), 48000, 0, false},
+		{"fewer PCM blocks than a decoder takes", core(4, 13), 48000, 0, false},
+		{"no core, as DTS Express", []byte{0x64, 0x58, 0x20, 0x25, 0, 0, 0, 0, 0}, 48000, 0, false},
+		{"a short head", core(15, 13)[:8], 48000, 0, false},
+	} {
+		if got, ok := DTS(c.head, c.rate); got != c.want || ok != c.ok {
+			t.Errorf("%s: DTS = %d, %v, want %d, %v", c.name, got, ok, c.want, c.ok)
+		}
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"os"
 	"runtime"
 	"slices"
 	"strconv"
@@ -467,5 +468,102 @@ func TestReadThatGaveUpKeepsStreamInfo(t *testing.T) {
 	}
 	if err := d.refuseWrite(); !errors.Is(err, waxerr.ErrInvalidData) {
 		t.Errorf("refuseWrite = %v, want invalid data", err)
+	}
+}
+
+// TestHeaderOnlyPageMidStream: a page whose header stands with its body gone, the next page
+// beginning where the body would, is no page: its checksum fails over the bytes it claims. The
+// read goes on from the page behind its header, which is a gap.
+func TestHeaderOnlyPageMidStream(t *testing.T) {
+	const serial, pages, cut = 0x4F4747, 8, 3
+	pkt := append([]byte{0x08}, make([]byte, 99)...) // a 20 ms packet
+	var clean, damaged []byte
+	for i := range pages {
+		page := buildPage(0, uint64(960*(i+1)), serial, uint32(i+2), []byte{byte(len(pkt))}, pkt)
+		clean = append(clean, page...)
+		if i == cut {
+			// It claims more than the page behind it holds.
+			page = buildPage(0, uint64(960*(i+1)), serial, uint32(i+2), []byte{255, 45}, make([]byte, 300))[:pageFixedHdr+2]
+		}
+		damaged = append(damaged, page...)
+	}
+	head := buildOpusStreamAt(t, 0, 0, 0)
+	want, err := parse(context.Background(), Codec{}, core.BytesSource(slices.Concat(head, clean)), core.DefaultParseOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := parse(context.Background(), Codec{}, core.BytesSource(slices.Concat(head, damaged)), core.DefaultParseOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := m.Native.(*doc)
+	if d.gapCount != 1 || d.gapBytes != pageFixedHdr+2 {
+		t.Errorf("gaps = %d of %d bytes, want the %d-byte header alone", d.gapCount, d.gapBytes, pageFixedHdr+2)
+	}
+	var offs []int64
+	for i, off := 0, int64(len(head)); i < pages; i++ {
+		if i != cut {
+			offs = append(offs, off)
+			off += int64(pageFixedHdr + 1 + len(pkt))
+		} else {
+			off += pageFixedHdr + 2
+		}
+	}
+	got := make([]int64, len(d.audioPages))
+	for i, p := range d.audioPages {
+		got[i] = p.off
+	}
+	if !slices.Equal(got, offs) {
+		t.Errorf("audio pages at %v, want %v", got, offs)
+	}
+	if len(core.WarningsWithCode(m.Warnings, core.WarnPageGap)) != 1 {
+		t.Errorf("warnings = %v, want page-gap", m.Warnings)
+	}
+	if got, want := m.Properties.First().TotalSamples, want.Properties.First().TotalSamples; got != want {
+		t.Errorf("total samples = %d, want %d", got, want)
+	}
+}
+
+// TestLinkHoldingNoAudioIsPassedOver: a link of header pages and an empty end page holds no audio,
+// so the link behind it is read in its place: its stream, essence and audio pages.
+func TestLinkHoldingNoAudioIsPassedOver(t *testing.T) {
+	read := func(name string) []byte {
+		b, err := os.ReadFile("../../testdata/" + name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	notags, sample := read("notags.opus"), read("sample.opus")
+	pages, _, err := collectPages(notags)
+	if err != nil || len(pages) < 2 {
+		t.Fatalf("notags.opus: %d pages, %v", len(pages), err)
+	}
+	head := pages[1].off + pages[1].total()
+	empty := slices.Concat(notags[:head], testfile.OggEmptyPage(flagEOS, 1, pages[0].serial, 2))
+	want, err := parse(context.Background(), Codec{}, core.BytesSource(sample), core.DefaultParseOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := parse(context.Background(), Codec{}, core.BytesSource(slices.Concat(empty, sample)), core.DefaultParseOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	shift := int64(len(empty))
+	ranges := slices.Clone(want.AudioRanges)
+	for i := range ranges {
+		ranges[i][0] += shift
+		ranges[i][1] += shift
+	}
+	if m.AudioStart != want.AudioStart+shift || m.AudioEnd != want.AudioEnd+shift || !slices.Equal(m.AudioRanges, ranges) {
+		t.Errorf("essence %d-%d %v, want %d-%d %v", m.AudioStart, m.AudioEnd, m.AudioRanges, want.AudioStart+shift, want.AudioEnd+shift, ranges)
+	}
+	d, w := m.Native.(*doc), want.Native.(*doc)
+	if d.serial != w.serial || d.page0Len != w.page0Len || d.page0Seq != w.page0Seq || len(d.audioPages) != len(w.audioPages) || d.startGranule != w.startGranule {
+		t.Errorf("stream %x, page 0 of %d bytes numbered %d, %d audio pages, start %d; want %x, %d, %d, %d, %d",
+			d.serial, d.page0Len, d.page0Seq, len(d.audioPages), d.startGranule, w.serial, w.page0Len, w.page0Seq, len(w.audioPages), w.startGranule)
+	}
+	if len(d.audioPages) == 0 || d.audioPages[0].off != w.audioPages[0].off+shift || !d.chained {
+		t.Errorf("audio pages %v, chained %v; want the first at %d, chained", d.audioPages, d.chained, w.audioPages[0].off+shift)
 	}
 }
