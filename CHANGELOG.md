@@ -2,7 +2,7 @@
 
 All notable changes to this project are documented here.
 
-## [1.13.0]
+## [1.13.1]
 
 ### Fixed
 
