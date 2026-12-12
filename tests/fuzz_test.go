@@ -610,6 +610,12 @@ func FuzzParse(f *testing.F) {
 	}
 	if b, err := os.ReadFile(sampleWMA); err == nil {
 		f.Add(b[:sampleWMAPackets+5*sampleWMAPacketLen+1000]) // WMA cut inside a packet
+		f.Add(asfPiped(f, b, asfEndOfStream))                 // WMA written to a pipe, its Data Object's size unset
+		// WMV written to a pipe, its Simple Index Object longer than a packet.
+		f.Add(asfPiped(f, b, slices.Concat(asfSimpleIndex(600), asfEndOfStream), asfVideoStreamProperties()))
+	}
+	if b, err := os.ReadFile(windowsWMA); err == nil {
+		f.Add(b[:windowsWMAPackets+3*windowsWMAPacketLen+1000]) // Windows WMA under the bit reservoir, cut inside a superframe
 	}
 	// MP4 lengths: ffmpeg's fragmented layouts, whole and cut, a faststart file cut, and truns of
 	// default samples declaring 2^32-1.

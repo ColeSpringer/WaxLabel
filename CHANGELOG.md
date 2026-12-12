@@ -6,9 +6,16 @@ All notable changes to this project are documented here.
 
 ### Fixed
 
-- A WMA file cut short, as a Windows Media Player rip or a download cut off, reads the span its
-  whole packets' payloads present: Windows Media Foundation sends packets ahead of their
-  presentation, so the send times read 2.6 s where 1.35 s plays.
+- A WMA file cut short, as a Windows Media Player rip or a download cut off, reads what ffmpeg
+  decodes from it, where it read its packets' send times: Windows Media Foundation sends packets
+  ahead of their presentation, so they read 2.6 s where 1.35 s plays. WMA v1 and v2 count the
+  superframes the file holds whole, in its last packet too, those Windows encodes by the frames each
+  one's header states; WMA Pro, Lossless and Voice, and a copy-protected file, its payloads
+  encrypted, read the span their whole packets present.
+- A WMA or WMV ffmpeg writes to a pipe, its File Properties Broadcast flag set and its Data Object's
+  size and play duration never filled in, reads its packets to the end of the file: it plays what
+  ffmpeg decodes from them and hashes as the file ffmpeg finishes, where it read `no-audio` and
+  `verify` refused it. Cut inside a packet, it warns `truncated-audio`.
 - An M4A whose `moov` the end of the file cuts inside a box the sound track does not need, as a
   partial download cut in its cover, reads what is whole and is read-only, warning
   `truncated-audio`; a library file with its `moov` first reads `no-audio` and the items ahead of
@@ -56,8 +63,6 @@ All notable changes to this project are documented here.
   short. Vorbis, PCM and TrueHD keep their measured span.
 - E-AC-3 and DTS tracks in Matroska are counted by their frames, as AC-3's are, in audio-only files
   as in movies; they ended where their last block did, up to 48 samples off.
-- A cut WMA v1 or v2 file reads whole frames, the nearest to its span: ffmpeg's own cuts move by
-  under 2 ms onto the counts ffmpeg decodes.
 - An unfinished FLAC STREAMINFO's total, as `flac -c` writes it to stdout, is a claim unless it is a
   piped WAV's placeholder, so a stream cut between frames warns `truncated-audio`; 1.12.0 took any
   total there as none.

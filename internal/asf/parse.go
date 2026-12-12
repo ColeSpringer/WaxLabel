@@ -22,9 +22,9 @@ const hundredNS = 100 * time.Nanosecond
 
 // parse reads WMA/ASF metadata from the Header Object into a Media.
 // Read-only: document records what was found, no rewrite base. A file cut short, its Data Object
-// running past the end, is as long as its whole packets span ([packetSpan]), in whole frames for
-// WMA v1 and v2 ([doc.cutSpan]); a whole one plays its File Properties duration, which its packets'
-// span need not match.
+// running past the end, is as long as its packets measure ([doc.packetLength]), and so is one whose
+// Data Object's size is unset ([doc.unsized]), which states no play duration either. A whole one
+// plays its File Properties duration, which its packets need not match.
 func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -59,10 +59,6 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 
 	d := &doc{size: size, headerEnd: headerLen}
-	var cut bool
-	if d.dataStart, d.dataEnd, cut, err = locateData(src, headerLen, size, limit); err != nil {
-		return nil, err
-	}
 	r := &reading{seen: map[[2]string]bool{}, maxElements: opts.Limits.MaxElements,
 		header: parent{name: "Header"}, extension: parent{name: "Header Extension"}}
 
@@ -83,17 +79,19 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 			d.readHeaderExtension(o.body, r)
 		case guidMarker:
 			d.readMarkers(o.body, r)
+		case guidContentEncryption, guidExtContentEncryption:
+			d.encrypted = true
 		}
 		d.objects = append(d.objects, objectSummary{id: o.id, size: len(o.body) + objectHeaderLen})
 	}
 
-	if cut {
-		span, ok, err := packetSpan(src, d.dataStart, d.dataEnd, d.packetSize(), d.stream, int64(d.preroll/time.Millisecond), limit)
-		if err != nil {
+	var cut bool
+	if d.dataStart, d.dataEnd, cut, err = d.locateData(src, limit); err != nil {
+		return nil, err
+	}
+	if cut || d.unsized() {
+		if err := d.packetLength(src, limit); err != nil {
 			return nil, err
-		}
-		if ok {
-			d.cutSpan(span)
 		}
 	}
 
@@ -114,7 +112,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 	warnings := r.warnings
 	if cut {
-		warnings = core.WarnTruncated(warnings, "the Data Object")
+		warnings = core.WarnTruncated(warnings, d.cutPart())
 	}
 	for _, k := range []tag.Key{tag.Encoder, tag.EncodedBy} {
 		if vals, ok := ts.Get(k); ok {
@@ -208,10 +206,12 @@ const dataHeaderLen = objectHeaderLen + 16 + 8 + 2
 
 // locateData finds the Data Object after the Header and returns its packet extent.
 // Bound at declared end so trailing Simple Index is not folded into the digest. One that runs past
-// the end of the file is cut: its extent is the bytes the file holds.
+// the end of the file is cut: its extent is the bytes the file holds. One whose size is unset
+// ([doc.unsized]) runs to [unsizedEnd], cut where it holds its last packet in part.
 // Unknown header length or missing Data Object yields a zero extent; a read that fails fatally
 // ([bits.Fatal]) is the error.
-func locateData(src core.ReaderAtSized, headerEnd, size, limit int64) (start, end int64, cut bool, err error) {
+func (d *doc) locateData(src core.ReaderAtSized, limit int64) (start, end int64, cut bool, err error) {
+	headerEnd, size := d.headerEnd, d.size
 	if headerEnd <= 0 || headerEnd+dataHeaderLen > size {
 		return 0, 0, false, nil
 	}
@@ -224,24 +224,47 @@ func locateData(src core.ReaderAtSized, headerEnd, size, limit int64) (start, en
 	if id != guidData {
 		return 0, 0, false, nil
 	}
+	start = headerEnd + dataHeaderLen
+	if d.unsized() {
+		if end, cut, err = unsizedEnd(src, start, d.packetSize(), d.video, limit); err != nil {
+			return 0, 0, false, bits.Fatal(err)
+		}
+		return start, end, cut, nil
+	}
 	objLen := int64(binary.LittleEndian.Uint64(head[16:24]))
 	if objLen < dataHeaderLen {
 		return 0, 0, false, nil
 	}
 	// Checked by subtraction: headerEnd+objLen can overflow int64.
 	if objLen > size-headerEnd {
-		return headerEnd + dataHeaderLen, size, true, nil
+		return start, size, true, nil
 	}
-	return headerEnd + dataHeaderLen, headerEnd + objLen, false, nil
+	return start, headerEnd + objLen, false, nil
 }
 
-// readFileProperties: play duration, preroll, declared file size, data packet sizes.
+// unsized reports a Data Object whose size is unset: under the File Properties Broadcast flag the file
+// was written as it was sent, as ffmpeg's muxer writes to a pipe, leaving the size at the object's
+// 50-byte header, and ffmpeg's demuxer reads no size there. Its packets, of the one size File
+// Properties states, run to [unsizedEnd].
+func (d *doc) unsized() bool { return d.broadcast && d.packetSize() > 0 }
+
+// cutPart names what the end of a cut file falls in, for its warning: the Data Object, or, where its
+// size is unset, its last packet, by the bytes that packet lacks.
+func (d *doc) cutPart() string {
+	if !d.unsized() {
+		return "the Data Object"
+	}
+	size := d.packetSize()
+	return fmt.Sprintf("the last data packet, by %d byte(s),", size-(d.dataEnd-d.dataStart)%size)
+}
+
+// readFileProperties: play duration, preroll, data packet sizes, and the Broadcast flag, under which
+// the file's size, packet count and durations are unset.
 // Play duration includes preroll; player length is the difference.
 func (d *doc) readFileProperties(b []byte) {
 	if len(b) < 80 {
 		return
 	}
-	d.fileSize = binary.LittleEndian.Uint64(b[16:24])
 	// Range-check before Duration conversion (overflow / negative duration).
 	play, playOK := scaledDuration(binary.LittleEndian.Uint64(b[40:48]), hundredNS)
 	preroll, prerollOK := scaledDuration(binary.LittleEndian.Uint64(b[56:64]), time.Millisecond)
@@ -251,6 +274,7 @@ func (d *doc) readFileProperties(b []byte) {
 	if playOK && prerollOK && play > preroll {
 		d.duration = play - preroll
 	}
+	d.broadcast = b[64]&1 != 0
 	d.minPacket, d.maxPacket = binary.LittleEndian.Uint32(b[68:72]), binary.LittleEndian.Uint32(b[72:76])
 	d.maxBitrate = binary.LittleEndian.Uint32(b[76:80])
 }
@@ -330,14 +354,17 @@ func (d *doc) readMarkers(b []byte, r *reading) {
 // waveFormatWMALossless: depth lives in codec extra bytes, not fixed WAVEFORMATEX.
 const waveFormatWMALossless = 0x0163
 
-// readStreamProperties decodes the first audio stream's number and WAVEFORMATEX.
-// WMA Lossless also reads codec extra for decode depth (16 or 24 only).
+// readStreamProperties decodes the first audio stream's number and WAVEFORMATEX, and notes a video
+// stream. WMA v1 and v2 also read from codec extra whether the stream uses the bit reservoir, as
+// ffmpeg's decoder reads it, the second bit of a word at its third byte for v1 and its fifth for v2;
+// WMA Lossless reads its decode depth (16 or 24 only).
 func (d *doc) readStreamProperties(b []byte) {
 	if len(b) < 54 {
 		return
 	}
 	var streamType guid
 	copy(streamType[:], b[0:16])
+	d.video = d.video || streamType == guidVideoMedia
 	if streamType != guidAudioMedia || d.haveAudio {
 		return
 	}
@@ -355,6 +382,17 @@ func (d *doc) readStreamProperties(b []byte) {
 	d.sampleRate = int(binary.LittleEndian.Uint32(w[4:8]))
 	d.byteRate = int(binary.LittleEndian.Uint32(w[8:12]))
 	d.bitsPerSample = int(binary.LittleEndian.Uint16(w[14:16]))
+	var flagsAt int
+	switch d.formatTag {
+	case 0x0160:
+		flagsAt = 2
+	case 0x0161:
+		flagsAt = 4
+	}
+	if flagsAt > 0 && typeLen >= 18 {
+		extra := w[18:min(typeLen, 18+int(binary.LittleEndian.Uint16(w[16:18])))]
+		d.reservoir = len(extra) >= flagsAt+2 && binary.LittleEndian.Uint16(extra[flagsAt:])&0x0002 != 0
+	}
 	if d.formatTag == waveFormatWMALossless && typeLen >= 18 {
 		if cbSize := int(binary.LittleEndian.Uint16(w[16:18])); cbSize >= 18 && 18+cbSize <= typeLen {
 			if depth := int(binary.LittleEndian.Uint16(w[18:20])); depth == 16 || depth == 24 {

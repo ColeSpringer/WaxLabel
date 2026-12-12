@@ -28,6 +28,10 @@ const (
 	// format at all. Format tag 0x0163, 44100 Hz stereo, wBitsPerSample 24, and 18 codec
 	// extra bytes whose leading word repeats the depth.
 	lossless24WMA = "../testdata/lossless24.wma"
+	// windowsWMA is Media Foundation's WMA 8 (v2) encoder over a synthesized chirp, from WaxFlow's
+	// ASF fixtures, copied here because ffmpeg cannot write the bit reservoir, under which a
+	// superframe holds several frames and the last runs on into the next one.
+	windowsWMA = "../testdata/windows-v2.wma"
 )
 
 // ASF synthesis. ffmpeg writes WMA, but not the WM/Picture descriptor or the Metadata Library
@@ -87,6 +91,10 @@ const (
 	guidNoErrCorrHex   = "00000000000000000000000000000000"
 	guidDataHex        = "3626b2758e66cf11a6d900aa0062ce6c"
 	guidPaddingHex     = "74d40618dfca0945a4ba9aabcb96aae8"
+	guidVideoMediaHex  = "c0ef19bc4d5bcf11a8fd00805f5c442b"
+	guidSimpleIndexHex = "90080033b1e5cf1189f400a0c90349cb"
+	guidEncryptionHex  = "fbb3112223bdd211b4b700a0c955fc6e" // Content Encryption, DRM v1
+	guidExtEncryptHex  = "14e68a292226174cb935dae07ee9289c" // Extended Content Encryption, DRM 7 on
 )
 
 // asfFileProperties builds a File Properties object with the given play duration and
@@ -291,12 +299,13 @@ func TestWMAParse(t *testing.T) {
 const sampleWMAPackets, sampleWMAPacketLen = 854, 3200
 
 // A WMA cut short, its Data Object running past the end of the file, reads the bytes the file holds
-// as audio and the span of its whole packets as its length: from the first's first payload's
-// presentation time to the last's plus its duration, as ffmpeg's muxer sends it (sample.wma's fifth
-// ends 882 ms in, its fourth 696), rounded to the whole 2048-sample frames WMA v2 decodes. A cut
-// inside the first packet holds none, and one of a variable packet size keeps the play duration.
-// Each warns once; the whole file reads its play duration with no warning.
-func TestWMACutReadsItsWholePackets(t *testing.T) {
+// as audio, and as its length the frames ffmpeg decodes from it: of each superframe it holds whole, a
+// media object each, one frame as ffmpeg encodes them, less one, the two the decoder skips net of the
+// one it flushes. sample.wma's packets hold four superframes each: five packets play 19 frames, and
+// a cut 1000 bytes into the sixth holds that packet's first whole; one 1700 bytes into the first
+// holds two. One of a variable packet size keeps the play duration. Each warns once; the whole file
+// reads its play duration with no warning.
+func TestWMACutReadsItsWholeSuperframes(t *testing.T) {
 	data := readFixture(t, sampleWMA)
 	variable := slices.Clone(data)
 	props, _ := hexBytes(guidFilePropsHex)
@@ -310,8 +319,10 @@ func TestWMACutReadsItsWholePackets(t *testing.T) {
 	}{
 		{"at the end of the fifth packet", data, sampleWMAPackets + 5*sampleWMAPacketLen, 38912},
 		{"at the end of the fourth packet", data, sampleWMAPackets + 4*sampleWMAPacketLen, 30720},
-		{"inside the sixth packet", data, sampleWMAPackets + 5*sampleWMAPacketLen + 1000, 38912},
-		{"inside the first packet", data, sampleWMAPackets + 1000, 0},
+		{"1000 bytes into the sixth packet", data, sampleWMAPackets + 5*sampleWMAPacketLen + 1000, 40960},
+		{"3000 bytes into the sixth packet", data, sampleWMAPackets + 5*sampleWMAPacketLen + 3000, 45056},
+		{"1000 bytes into the first packet", data, sampleWMAPackets + 1000, 0},
+		{"1700 bytes into the first packet", data, sampleWMAPackets + 1700, 2048},
 		{"a variable packet size", variable, sampleWMAPackets + 5*sampleWMAPacketLen, 66150},
 		{"whole", data, len(data), 66150},
 	} {
@@ -347,20 +358,221 @@ func wmfShaped(data []byte) []byte {
 	return out
 }
 
-// A cut file whose packets are sent ahead of their presentation ends at its last payload's
-// presentation time plus the step to it: sample.wma's fifth packet holds 20 frames to 4029 ms, 929 ms
-// in, its fourth 16 to 742 ms. Their send times and stated durations count for nothing.
+// A cut WMA v1 or v2 file's packets sent ahead of their presentation, as Windows Media Foundation
+// sends them, play what they would sent as they present: their send times and stated durations count
+// for nothing, as ffmpeg's decoder takes no account of them.
 func TestWMACutSentAhead(t *testing.T) {
 	data := wmfShaped(readFixture(t, sampleWMA))
 	for _, c := range []struct {
 		packets int
 		samples uint64
-	}{{5, 40960}, {4, 32768}} {
+	}{{5, 38912}, {4, 30720}} {
 		doc := mustParseBytes(t, data[:sampleWMAPackets+c.packets*sampleWMAPacketLen])
 		tr := doc.Properties().First()
 		if want := time.Duration(c.samples) * time.Second / 44100; tr.TotalSamples != c.samples || tr.Duration != want || countWarnings(doc, wl.WarnTruncatedAudio) != 1 {
 			t.Errorf("%d packets: TotalSamples %d, Duration %v, warnings %v; want %d, %v, one truncated-audio",
 				c.packets, tr.TotalSamples, tr.Duration, doc.Warnings(), c.samples, want)
+		}
+	}
+}
+
+// windows-v2.wma's layout: its packets start at 1691, 5974 bytes each, 20 of them, each a superframe
+// of 5945 bytes and a byte of padding.
+const windowsWMAPackets, windowsWMAPacketLen = 1691, 5974
+
+// A Windows WMA cut short reads the frames ffmpeg decodes from it: the counts its whole superframes'
+// first bytes state in their low four bits (7, 5, 6, 5, 5, 6, 6, 6, 6, 5, 6, ... in windows-v2.wma),
+// less one for the frame the last of them leaves to the next and one more, the two frames the decoder
+// skips net of the one it flushes. Cut inside a superframe, it reads the ones before; cut in the byte
+// of padding after one, that one too.
+func TestWMAWindowsCut(t *testing.T) {
+	data := readFixture(t, windowsWMA)
+	for _, c := range []struct {
+		name    string
+		at      int
+		samples uint64
+	}{
+		{"one packet", windowsWMAPackets + windowsWMAPacketLen, (7 - 2) * 2048},
+		{"ten packets", windowsWMAPackets + 10*windowsWMAPacketLen, (57 - 2) * 2048},
+		{"inside the eleventh superframe", windowsWMAPackets + 10*windowsWMAPacketLen + 2987, (57 - 2) * 2048},
+		{"in the eleventh packet's padding", windowsWMAPackets + 11*windowsWMAPacketLen - 1, (63 - 2) * 2048},
+		{"nineteen packets", windowsWMAPackets + 19*windowsWMAPacketLen, (127 - 2) * 2048},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, data[:c.at])
+			tr := doc.Properties().First()
+			if want := time.Duration(c.samples) * time.Second / 44100; tr.TotalSamples != c.samples || tr.Duration != want {
+				t.Errorf("TotalSamples %d, Duration %v; want %d, %v", tr.TotalSamples, tr.Duration, c.samples, want)
+			}
+			if n := countWarnings(doc, wl.WarnTruncatedAudio); n != 1 {
+				t.Errorf("warnings %v, want one truncated-audio", doc.Warnings())
+			}
+		})
+	}
+}
+
+// A copy-protected WMA, Windows Media DRM's Content Encryption or Extended Content Encryption object
+// in its header, has its payloads encrypted, its superframes' frame counts with them: cut short, it
+// reads the span its packets' presentation times give. windows-v2.wma's tenth packet presents at
+// 5321 ms, 278 after the ninth, so its ten play from 3000 to 5599 ms, whatever bytes they carry.
+func TestWMAProtectedCut(t *testing.T) {
+	data := readFixture(t, windowsWMA)
+	for k := range 20 {
+		data[windowsWMAPackets+k*windowsWMAPacketLen+28] = 0xFF // a count of 15 frames
+	}
+	for _, guidHex := range []string{guidEncryptionHex, guidExtEncryptHex} {
+		protected := asfWith(data, asfObject(guidHex, make([]byte, 16)))
+		at := len(protected) - len(data) + windowsWMAPackets + 10*windowsWMAPacketLen
+		doc := mustParseBytes(t, protected[:at])
+		if tr := doc.Properties().First(); tr.Duration != 2599*time.Millisecond || countWarnings(doc, wl.WarnTruncatedAudio) != 1 {
+			t.Errorf("%s: Duration %v, warnings %v; want 2.599s, one truncated-audio", guidHex, tr.Duration, doc.Warnings())
+		}
+	}
+}
+
+// A packet of zero-length objects in a compressed payload, a byte each, as a crafted file can make
+// one of any size, allocates its own bytes in a parse and no more: the objects are counted, not
+// listed. sample.wma's header declares one such packet of size bytes, under the Broadcast flag.
+func TestWMACompressedPayloadMemoryIsBounded(t *testing.T) {
+	data := readFixture(t, sampleWMA)
+	headerLen := int(binary.LittleEndian.Uint64(data[16:24]))
+	empty := slices.Clone(data[:headerLen+50])
+	binary.LittleEndian.PutUint64(empty[headerLen+16:], 50)
+	build := func(size int) []byte {
+		packet := slices.Concat([]byte{0x82, 0, 0, 0x00, 0x5D, 0, 0, 0, 0, 0, 0, 0x81, 0, 0x1C, 0x0C, 0, 0, 1, 23}, make([]byte, size-19))
+		file := asfPiped(t, empty, packet)
+		props, _ := hexBytes(guidFilePropsHex)
+		at := bytes.Index(file, props) + 24 + 68
+		binary.LittleEndian.PutUint32(file[at:], uint32(size))
+		binary.LittleEndian.PutUint32(file[at+4:], uint32(size))
+		return file
+	}
+	small, large := build(1<<16), build(1<<22)
+	grown, packet := int64(parseAllocs(t, large))-int64(parseAllocs(t, small)), int64(len(large)-len(small))
+	if grown > 2*packet {
+		t.Errorf("%d more packet bytes allocate %d more bytes, want at most twice as many", packet, grown)
+	}
+}
+
+// asfEndOfStream is the chunk ffmpeg's muxer closes a file it cannot seek back in with.
+var asfEndOfStream = []byte{'$', 'E', 8, 0, 0, 0, 0, 0, 0, 0, 8, 0}
+
+// asfVideoStreamProperties is a video stream's Stream Properties object, stream 2, its type-specific
+// data left out.
+func asfVideoStreamProperties() []byte {
+	g, _ := hexBytes(guidVideoMediaHex)
+	b := slices.Concat(g, make([]byte, 16+8+4+4)) // error correction type, time offset, two data lengths
+	b = binary.LittleEndian.AppendUint16(b, 2)
+	return asfObject(guidStreamPropsHex, binary.LittleEndian.AppendUint32(b, 0))
+}
+
+// asfSimpleIndex is a Simple Index Object of n entries, as ffmpeg's muxer writes one after a video's
+// packets: a file ID, the time between entries, the most packets an entry spans, the entry count,
+// then each entry's packet number and packet count.
+func asfSimpleIndex(n int) []byte {
+	b := binary.LittleEndian.AppendUint64(make([]byte, 16), 10000000)
+	b = binary.LittleEndian.AppendUint32(b, 1)
+	b = binary.LittleEndian.AppendUint32(b, uint32(n))
+	for k := range n {
+		b = binary.LittleEndian.AppendUint32(b, uint32(k))
+		b = binary.LittleEndian.AppendUint16(b, 1)
+	}
+	return asfObject(guidSimpleIndexHex, b)
+}
+
+// asfWith adds objects to an ASF file's Header Object.
+func asfWith(data []byte, objects ...[]byte) []byte {
+	headerLen := int(binary.LittleEndian.Uint64(data[16:24]))
+	out := slices.Concat(data[:headerLen], slices.Concat(objects...), data[headerLen:])
+	binary.LittleEndian.PutUint64(out[16:24], uint64(len(out)-len(data)+headerLen))
+	binary.LittleEndian.PutUint32(out[24:28], binary.LittleEndian.Uint32(out[24:28])+uint32(len(objects)))
+	return out
+}
+
+// asfPiped is a finished ASF file as ffmpeg's muxer leaves it on a pipe it cannot seek back in: the
+// File Properties Broadcast flag set, the file size, send duration and packet counts 0, the play
+// duration the preroll alone, and the Data Object's size its 50-byte header; objects added to its
+// header, and after its packets what the muxer writes there.
+func asfPiped(t testing.TB, data, after []byte, objects ...[]byte) []byte {
+	t.Helper()
+	headerLen := int(binary.LittleEndian.Uint64(data[16:24]))
+	head := asfWith(data[:headerLen], objects...)
+	props, _ := hexBytes(guidFilePropsHex)
+	p := head[bytes.Index(head, props)+24:]
+	if flags := binary.LittleEndian.Uint32(p[64:68]); flags != 2 {
+		t.Fatalf("setup: File Properties flags %#x, want the seekable file's 2", flags)
+	}
+	clear(p[16:24]) // file size
+	clear(p[32:40]) // packet count
+	binary.LittleEndian.PutUint64(p[40:48], binary.LittleEndian.Uint64(p[56:64])*10000)
+	clear(p[48:56]) // send duration
+	binary.LittleEndian.PutUint32(p[64:68], 3)
+	dataLen := int(binary.LittleEndian.Uint64(data[headerLen+16:]))
+	dataHead := slices.Clone(data[headerLen : headerLen+50])
+	binary.LittleEndian.PutUint64(dataHead[16:24], 50)
+	clear(dataHead[40:48]) // packet count
+	return slices.Concat(head, dataHead, data[headerLen+50:headerLen+dataLen], after)
+}
+
+// A WMA ffmpeg wrote to a pipe it could not seek back in carries the File Properties Broadcast flag,
+// and states neither its Data Object's size nor its play duration. Its packets run to the end of the
+// file, less the end-of-stream chunk the muxer closes it with, or, in a WMV, to the Simple Index Object
+// the muxer writes after them, shorter or longer than a packet. They play what ffmpeg decodes from
+// them, the 32 frames of sample.wma's 33 superframes, and hash as the file ffmpeg finished; the file
+// warns as that one does.
+func TestWMABroadcastReadsItsPackets(t *testing.T) {
+	data := readFixture(t, sampleWMA)
+	finished := mustParseBytes(t, data)
+	for _, c := range []struct {
+		name string
+		file []byte
+	}{
+		{"WMA", asfPiped(t, data, asfEndOfStream)},
+		{"WMV, its index shorter than a packet", asfPiped(t, data, slices.Concat(asfSimpleIndex(10), asfEndOfStream), asfVideoStreamProperties())},
+		{"WMV, its index longer than a packet", asfPiped(t, data, slices.Concat(asfSimpleIndex(600), asfEndOfStream), asfVideoStreamProperties())},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, c.file)
+			tr := doc.Properties().First()
+			if want := 65536 * time.Second / 44100; tr.TotalSamples != 65536 || tr.Duration != want {
+				t.Errorf("TotalSamples %d, Duration %v; want 65536, %v", tr.TotalSamples, tr.Duration, want)
+			}
+			if got, want := warningCodes(doc), warningCodes(finished); !slices.Equal(got, want) {
+				t.Errorf("warnings %v, want the finished file's %v", doc.Warnings(), want)
+			}
+			if got := nativeSize(doc, "data"); got != 9*sampleWMAPacketLen {
+				t.Errorf("native view %+v, want the nine packets' %d bytes", doc.Native().Describe(), 9*sampleWMAPacketLen)
+			}
+			if !essenceOf(t, c.file).Equal(essenceOf(t, data)) {
+				t.Error("the packets hash apart from the finished file's")
+			}
+		})
+	}
+}
+
+// A WMA written to a pipe and cut short has no end-of-stream chunk. Cut at a packet boundary, nothing
+// shows the cut: sample.wma's first five packets read the 19 frames ffmpeg decodes from them, and the
+// file warns as the finished one does. Cut inside a packet, it reads as the finished file cut at the
+// same byte, and warns of the bytes its last packet lacks.
+func TestWMABroadcastCut(t *testing.T) {
+	data := readFixture(t, sampleWMA)
+	pipe := asfPiped(t, data, asfEndOfStream)
+	at := sampleWMAPackets + 5*sampleWMAPacketLen
+	doc := mustParseBytes(t, pipe[:at])
+	if tr := doc.Properties().First(); tr.TotalSamples != 38912 || !slices.Equal(warningCodes(doc), warningCodes(mustParseBytes(t, data))) {
+		t.Errorf("at a boundary: TotalSamples %d, warnings %v; want 38912, the finished file's", tr.TotalSamples, doc.Warnings())
+	}
+	for _, held := range []int{1000, 3000} {
+		got, want := mustParseBytes(t, pipe[:at+held]), mustParseBytes(t, data[:at+held])
+		gt, wt := got.Properties().First(), want.Properties().First()
+		if gt.TotalSamples != wt.TotalSamples || gt.Duration != wt.Duration || nativeSize(got, "data") != nativeSize(want, "data") ||
+			!slices.Equal(warningCodes(got), warningCodes(want)) {
+			t.Errorf("%d bytes into the sixth packet: TotalSamples %d, Duration %v, native view %+v, warnings %v; want the finished file's %d, %v, %+v, %v",
+				held, gt.TotalSamples, gt.Duration, got.Native().Describe(), got.Warnings(), wt.TotalSamples, wt.Duration, want.Native().Describe(), want.Warnings())
+		}
+		lacks := fmt.Sprintf("the last data packet, by %d byte(s),", sampleWMAPacketLen-held)
+		if ws := got.Warnings(); countWarnings(got, wl.WarnTruncatedAudio) != 1 || !strings.Contains(fmt.Sprint(ws), lacks) {
+			t.Errorf("%d bytes into the sixth packet: warnings %v, want one truncated-audio naming %q", held, ws, lacks)
 		}
 	}
 }

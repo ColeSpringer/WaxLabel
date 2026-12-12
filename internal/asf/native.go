@@ -24,27 +24,38 @@ type doc struct {
 	objects   []objectSummary
 	pictures  []core.Picture
 	headerEnd int64
-	// dataStart/dataEnd: Data Object media packets, those the file holds of one it cuts. Zero when
-	// not located (unknown extent; do not guess rest-of-file).
+	// dataStart/dataEnd: Data Object media packets, those the file holds of one it cuts, and to
+	// [unsizedEnd] of one whose size is unset. Zero when not located (unknown extent; do not guess
+	// rest-of-file).
 	dataStart int64
 	dataEnd   int64
 	size      int64
 
-	fileSize uint64
 	duration time.Duration
-	// samples is a cut WMA v1 or v2 file's whole frames, which duration follows from; 0 otherwise.
+	// samples is the frames ffmpeg decodes from a WMA v1 or v2 file its packets measure, which
+	// duration follows from; 0 otherwise.
 	samples    uint64
 	maxBitrate uint32
 	// minPacket and maxPacket bound the data packets' size; equal, every packet is that long.
 	minPacket, maxPacket uint32
+	// broadcast is the File Properties Broadcast flag: the file was written as it was sent, its sizes,
+	// packet counts and durations unset.
+	broadcast bool
 
 	// preroll from File Properties; subtracted when projecting markers.
 	preroll time.Duration
 	// markers as stored (preroll still in presentation times). Chapters projects them.
 	markers []marker
 
-	haveAudio     bool
-	stream        byte // the audio stream's number
+	haveAudio bool
+	video     bool // a video stream shares the packets
+	stream    byte // the audio stream's number
+	// reservoir reports a WMA v1 or v2 stream whose superframes hold several frames, the last running
+	// on into the next.
+	reservoir bool
+	// encrypted reports Windows Media DRM's Content Encryption or Extended Content Encryption object in
+	// the header: the payloads are ciphertext.
+	encrypted     bool
 	formatTag     uint16
 	channels      int
 	sampleRate    int
