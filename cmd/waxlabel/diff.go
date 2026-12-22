@@ -56,7 +56,7 @@ func newDiffCmd() *cobra.Command {
 				return err
 			}
 			defer cleanup()
-			docs, err := parseOperands(cmd, ctx, realOf, operandErrors(true, stdinErr, args...), args...)
+			docs, err := parseOperands(cmd, ctx, realOf, operandErrors(true, stdinErr, args...), nil, args...)
 			if err != nil {
 				return err
 			}

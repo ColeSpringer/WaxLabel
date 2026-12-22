@@ -109,7 +109,18 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d.strayRead = read
 	warnings = append(warnings, projected...)
 
-	if h.streamVersion == 7 {
+	switch {
+	case h.streamVersion != 7:
+	case opts.Unmeasured:
+		// Where the header counts nothing, a first frame shows there is audio.
+		if total == 0 || h.placeholder {
+			frames, err := sv7Frames(ctx, src, d.streamAt, d.trailer.Start, 1, limit)
+			if err != nil {
+				return nil, err
+			}
+			total = uint64(frames) * frameSamples
+		}
+	default:
 		counted := total / frameSamples
 		frames, err := sv7Frames(ctx, src, d.streamAt, d.trailer.Start, int64(counted), limit)
 		if err != nil {

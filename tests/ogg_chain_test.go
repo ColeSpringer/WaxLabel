@@ -1,6 +1,7 @@
 package waxlabel_test
 
 import (
+	"context"
 	"encoding/binary"
 	"os"
 	"path/filepath"
@@ -232,6 +233,22 @@ func TestOggChainPassesOverLinksHoldingNoAudio(t *testing.T) {
 		if cut.Fields().Title != "" || cut.Properties().First() != emptyAlone.Properties().First() || !hasWarning(cut, wl.WarnNoAudioFrames) {
 			t.Errorf("%s, an empty link then one cut in its headers: %+v, title %q, warnings %v; want the empty link's %+v and no-audio",
 				pair[0], cut.Properties().First(), cut.Fields().Title, cut.Warnings(), emptyAlone.Properties().First())
+		}
+	}
+}
+
+// A chained file, as a rip of an Icecast stream is, is read by its page headers, not whole: none of
+// its links' audio is hashed to tell the file from a changed one.
+func TestOggChainIsNotReadWhole(t *testing.T) {
+	for _, pair := range oggChainPairs {
+		data := slices.Concat(longOgg(t, pair[0], 20, 60000), withSerial(longOgg(t, pair[1], 20, 60000), 0x7E57))
+		src := &countingBytes{ReaderAtSized: wl.BytesSource(data)}
+		doc, err := wl.Parse(context.Background(), src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !hasWarning(doc, wl.WarnChainedStream) || src.bytes > int64(len(data)/20) {
+			t.Errorf("%s: %d bytes read of %d, warnings %v; want at most a twentieth, and chained-stream", pair[0], src.bytes, len(data), doc.Warnings())
 		}
 	}
 }

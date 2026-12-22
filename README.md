@@ -74,6 +74,11 @@ write by executing the `Plan`. Destinations:
 - `SaveAsFile(path)` writes a complete new file.
 - `WriteTo(w, source)` streams a complete output to an `io.Writer`.
 
+A caller that wants tags, pictures, chapters or lyrics and no length parses with
+`WithUnmeasuredAudio()`, which reads none of the audio to measure it. Lengths and
+bitrates read 0, and the `Document` is for reading only: a write, a transfer or an
+audio hash refuses with `waxerr.ErrUnmeasured`.
+
 ## CLI
 
 ```sh
@@ -147,7 +152,7 @@ an exit status:
 | --- | --- | --- |
 | 0 | none, or `broken-pipe` | Success, or a closed output pipe (`... \| head`) |
 | 1 | `error`, or none | Unclassified failure; `lint` found warnings; `diff` found a difference |
-| 2 | `usage`, `invalid-key`, `needs-file` | Bad invocation, invalid canonical key, or `--strict` refusal |
+| 2 | `usage`, `invalid-key`, `needs-file`, `unmeasured` | Bad invocation, invalid canonical key, or `--strict` refusal |
 | 3 | `unsupported-format`, `unsupported-tag`, `unsupported-stream`, `unsupported-alignment`, `unsupported-fragmentation`, `picture-too-large`, `content-too-large` | Unsupported format, or file reads but format refuses the write |
 | 4 | `invalid-data`, or none | Corrupt file or format violation; `lint` found an error-severity issue |
 | 5 | `source-changed` | File changed between read and save-back |
@@ -160,7 +165,7 @@ Multi-file runs exit with the most-severe class (not numeric max):
 `unsupported-format` > `unsupported-tag` > `unsupported-stream` >
 `unsupported-alignment` > `unsupported-fragmentation` >
 `picture-too-large`/`content-too-large` > `io` > `not-found` >
-`usage`/`invalid-key`/`needs-file` > `error` > `broken-pipe`.
+`usage`/`invalid-key`/`needs-file`/`unmeasured` > `error` > `broken-pipe`.
 A corrupt file (exit 4) outranks a mistyped path (exit 6).
 
 A closed output pipe ends a read early. It never stops a write: `set`, `copy`,

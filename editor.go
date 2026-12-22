@@ -356,8 +356,12 @@ func (e *Editor) Native() NativeEditor {
 // codecForFormat finds the codec Prepare plans with. Tests replace it.
 var codecForFormat = core.ForFormat
 
-// Prepare resolves mutations into a [Plan]. No I/O; Report matches Execute.
+// Prepare resolves mutations into a [Plan]. No I/O; Report matches Execute. A Document parsed with
+// [WithUnmeasuredAudio] is refused with [waxerr.ErrUnmeasured], whatever the edit.
 func (e *Editor) Prepare(opts ...WriteOption) (*Plan, error) {
+	if err := refuseUnmeasured(e.base); err != nil {
+		return nil, err
+	}
 	plan, err := e.prepare(opts)
 	// A copy onto a file with no audio (see prepare) is refused for that unless its plan writes
 	// nothing: a copy that finds everything already there has nothing to refuse. No audio is
@@ -387,7 +391,7 @@ func (e *Editor) prepare(opts []WriteOption) (*Plan, error) {
 		if !ok {
 			return fmt.Errorf("%w: no writer for %s", waxerr.ErrUnsupportedFormat, e.base.Format)
 		}
-		codec, caps = c, c.Capabilities(e.base, wo)
+		codec, caps = c, capabilitiesOf(c, e.base, wo)
 		return nil
 	}
 	// Under the drop option the items no writer stores as given leave the edit here, and the

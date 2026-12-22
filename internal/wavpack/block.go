@@ -385,7 +385,7 @@ func blockChainEnd(ctx context.Context, src core.ReaderAtSized, start int64, fir
 	if err := ctx.Err(); err != nil {
 		return chain{}, err
 	}
-	if c, ok, err := finalBlock(src, start, first, boundary, limit); err != nil || ok {
+	if c, ok, err := finalBlock(src, start, first, boundary, limit, tailWindow, false); err != nil || ok {
 		if err != nil {
 			return c, err
 		}
@@ -397,19 +397,32 @@ func blockChainEnd(ctx context.Context, src core.ReaderAtSized, start int64, fir
 	return walkBlocks(ctx, src, start, first, boundary, limit, maxBlocks)
 }
 
+// settledEnd is [blockChainEnd] with the blocks ahead of an end [finalBlock] settles left unread, and
+// so any damaged one unnamed. The settle then saves a read a block, so it takes in as much of the
+// tail as a block of first's samples fills unpacked, and blocks that state no total, as all but the
+// first of ffmpeg's do.
+func settledEnd(ctx context.Context, src core.ReaderAtSized, start int64, first blockHeader, boundary, limit int64, maxBlocks int) (chain, error) {
+	block := int64(first.blockSamples)*int64(first.channels())*int64(first.flags&flagBytesPerSampleMask+1) + blockHeaderLen
+	window := min(max(tailWindow, block), core.MaxStatedUnit)
+	if c, ok, err := finalBlock(src, start, first, boundary, limit, window, true); err != nil || ok {
+		return c, err
+	}
+	return walkBlocks(ctx, src, start, first, boundary, limit, maxBlocks)
+}
+
 // finalBlock settles the end of a stream whose first block, first at start, is at index 0, holds
-// samples and states the total, from the tailWindow bytes before boundary alone. The first block
+// samples and states the total, from the window bytes before boundary alone. The first block
 // header among them decides: from there the blocks, each of the first one's version and stating its
-// total, must run back to back to boundary, the first of them holding samples, follow one another
-// as a walk requires, open no stream past start at index 0, and end with the group that first
-// reaches the total, which starts before it. Then the stream ends at boundary, as a walk ends it
-// when the blocks before that header lead into it. Anything else, or a window that would read over
-// limit, leaves it to the walk; ok is false then.
-func finalBlock(src core.ReaderAtSized, start int64, first blockHeader, boundary, limit int64) (chain, bool, error) {
+// total, or with unstated none, must run back to back to boundary, the first of them holding
+// samples, follow one another as a walk requires, open no stream past start at index 0, and end with
+// the group that first reaches the total, which starts before it. Then the stream ends at boundary,
+// as a walk ends it when the blocks before that header lead into it. Anything else, or a window that
+// would read over limit, leaves it to the walk; ok is false then.
+func finalBlock(src core.ReaderAtSized, start int64, first blockHeader, boundary, limit, window int64, unstated bool) (chain, bool, error) {
 	if first.blockIndex != 0 || first.blockSamples == 0 || !first.statesTotal() {
 		return chain{}, false, nil
 	}
-	lo := max(start, boundary-tailWindow)
+	lo := max(start, boundary-window)
 	if boundary-lo > limit {
 		return chain{}, false, nil
 	}
@@ -426,7 +439,7 @@ func finalBlock(src core.ReaderAtSized, start int64, first blockHeader, boundary
 		if _, err := parseBlockHeader(w[i:min(i+blockHeaderLen, len(w))], 0); err != nil {
 			continue // no block header opens here
 		}
-		hs := backToBack(w[i:], first)
+		hs := backToBack(w[i:], first, unstated)
 		if hs == nil {
 			return chain{}, false, nil
 		}
@@ -452,15 +465,19 @@ func finalBlock(src core.ReaderAtSized, start int64, first blockHeader, boundary
 }
 
 // backToBack decodes the headers of the blocks w holds back to back from its start, each of first's
-// version and stating its total, and returns them when the last ends at w's end, else nil.
-func backToBack(w []byte, first blockHeader) []blockHeader {
+// version and stating its total, or with unstated none, and returns them when the last ends at w's
+// end, else nil.
+func backToBack(w []byte, first blockHeader, unstated bool) []blockHeader {
 	var hs []blockHeader
 	for i := 0; i < len(w); {
 		if len(w)-i < blockHeaderLen {
 			return nil
 		}
 		h, err := parseBlockHeader(w[i:i+blockHeaderLen], int64(len(w)-i))
-		if err != nil || h.version != first.version || !h.statesTotal() || h.totalSamples != first.totalSamples {
+		if err != nil || h.version != first.version {
+			return nil
+		}
+		if h.statesTotal() && h.totalSamples != first.totalSamples || !h.statesTotal() && !unstated {
 			return nil
 		}
 		hs = append(hs, h)

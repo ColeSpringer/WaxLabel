@@ -70,7 +70,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	walk := adtsWalk{stop: d.firstFrameOff, last: -1}
 	var overFile adtsWalk                 // the walk over the file, where every later asking starts
 	claim, peeled := int64(-1), int64(-1) // what the first walk's frames claim, and where its tags begin
-	audioEnd := func(in core.ReaderAtSized, boundary int64) (int64, error) {
+	var audioEnd tail.AudioEnd = func(in core.ReaderAtSized, boundary int64) (int64, error) {
 		if !headed {
 			return -1, nil
 		}
@@ -91,6 +91,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		}
 		return walk.stop, err
 	}
+	if opts.Unmeasured {
+		audioEnd = nil // the audio is taken to run to the tags
+	}
 	if d.layout, err = tail.ScanLegacy(src, size, d.firstFrameOff, floor, limit, opts.Limits.MaxElements, audioEnd); err != nil {
 		return nil, err
 	}
@@ -106,8 +109,12 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		media.SyncedLyrics, media.Families = proj.SyncedLyrics, proj.Families
 		media.Comments, media.Lyrics = proj.Comments, proj.Lyrics
 	}
-	ws, essence := d.layout.Project(media, d.firstFrameOff, "after the ADTS stream")
-	warnings = id3.WarnJoinedTags(append(warnings, ws...), walk.tags, "ADTS")
+	essence, told := d.layout.SetEssence(media, d.firstFrameOff), d.layout
+	if opts.Unmeasured {
+		told = told.Without(tail.KindJunk) // only where the frames end tells junk from audio
+	}
+	warnings = append(warnings, told.ProjectLegacy(media, "after the ADTS stream")...)
+	warnings = id3.WarnJoinedTags(warnings, walk.tags, "ADTS")
 	// Audio that ends before the first walk's claim ends at the end of the file, a tag at the end, or a
 	// tag found inside a frame, which cut it unless the walk without the tag goes on after it.
 	if claim > d.layout.Start && (walk.cut || walk.stop <= d.layout.Start) {
@@ -123,9 +130,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		}
 		d.track = buildTrack(d.header, walk.samples, walk.bytes, sbr, ps)
 	}
-	// Non-empty essence with zero TotalSamples: not ADTS audio. Shared no-audio
+	// Non-empty essence that opens with no whole frame: not ADTS audio. Shared no-audio
 	// code (see internal/mp3/parse.go); dump/lint flag, set/plan/verify refuse.
-	if d.track.TotalSamples == 0 && essence > 0 {
+	if (!headed || floor > d.layout.Start) && essence > 0 {
 		warnings = core.Warn(warnings, core.WarnNoAudioFrames,
 			"no ADTS audio frames found; file may not be audio")
 	}

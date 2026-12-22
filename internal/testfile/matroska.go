@@ -51,6 +51,9 @@ const (
 	idContentCompAlgo  = 0x4254
 	idContentCompSet   = 0x4255
 	idContentEncrypt   = 0x5035
+	idCueClusterPos    = 0xF1
+	idCueRelativePos   = 0xF0
+	idCueDuration      = 0xB2
 	IDBlockGroup       = 0xA0
 	IDBlock            = 0xA1
 	IDBlockDuration    = 0x9B
@@ -140,10 +143,30 @@ func MultiCluster(frontCues, minimalSegment bool) []byte {
 	return slices.Concat(EBMLHeader("matroska"), segment)
 }
 
-// MinWidthSegment is a Segment whose size VINT has the shortest valid width.
-func MinWidthSegment(body []byte) []byte {
-	return slices.Concat(IDBytes(IDSegment), minWidthSize(len(body)), body)
+// ManyCues is a three-cluster Matroska titled "x" whose Cues, behind the clusters, hold n cue points
+// as mkvmerge writes one for each line of subtitles, the i-th at cluster i%3 through a 2-byte
+// position. tail ends the Segment.
+func ManyCues(n int, tail ...[]byte) []byte {
+	pre := slices.Concat(El(IDInfo, El(IDSegTitle, []byte("x"))),
+		El(IDTracks, El(IDTrackEntry, Uint(IDTrackType, 2), El(IDCodecID, []byte("A_PCM/INT/LIT")))))
+	cluster := AudioCluster(0)
+	var points []byte
+	for i := range n {
+		points = append(points, minWidthEl(IDCuePoint, minWidthEl(idCueTime, BE32(i)),
+			minWidthEl(IDCueTrackPos, minWidthEl(idCueTrack, []byte{1}), minWidthEl(idCueClusterPos, BE16(len(pre)+i%3*len(cluster))),
+				minWidthEl(idCueRelativePos, []byte{17}), minWidthEl(idCueDuration, BE16(2000))))...)
+	}
+	return slices.Concat(EBMLHeader("matroska"),
+		El(IDSegment, pre, cluster, cluster, cluster, El(IDCues, points), slices.Concat(tail...)))
 }
+
+func minWidthEl(id uint64, payload ...[]byte) []byte {
+	p := slices.Concat(payload...)
+	return slices.Concat(IDBytes(id), minWidthSize(len(p)), p)
+}
+
+// MinWidthSegment is a Segment whose size VINT has the shortest valid width.
+func MinWidthSegment(body []byte) []byte { return minWidthEl(IDSegment, body) }
 
 func fullSize(n int) []byte {
 	b := binary.BigEndian.AppendUint64(nil, uint64(n))

@@ -278,15 +278,15 @@ func (e *operandError) Error() string { return jsonFileName(e.path) + ": " + per
 func (e *operandError) Unwrap() error { return e.err }
 
 // parseOperands parses the operands of a command that takes a fixed few, under ctx, which a
-// closed output pipe does not cancel. Every failure is reported, not only the first: a line
-// each in text, and the worst as the error returned, for the exit code and the JSON envelope.
-func parseOperands(cmd *cobra.Command, ctx context.Context, realOf func(string) string, pathErrors map[string]error, operands ...string) ([]*wl.Document, error) {
+// closed output pipe does not cancel, with opts. Every failure is reported, not only the first: a
+// line each in text, and the worst as the error returned, for the exit code and the JSON envelope.
+func parseOperands(cmd *cobra.Command, ctx context.Context, realOf func(string) string, pathErrors map[string]error, opts []wl.ParseOption, operands ...string) ([]*wl.Document, error) {
 	docs := make([]*wl.Document, len(operands))
 	var worst error
 	for i, p := range operands {
 		err := pathErrors[p]
 		if err == nil {
-			docs[i], err = parseInput(ctx, realOf(p), p)
+			docs[i], err = parseInput(ctx, realOf(p), p, opts...)
 		}
 		if err == nil {
 			continue

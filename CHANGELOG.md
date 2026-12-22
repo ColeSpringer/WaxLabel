@@ -2,6 +2,40 @@
 
 All notable changes to this project are documented here.
 
+## [1.15.0]
+
+### Added
+
+- `WithUnmeasuredAudio()`, for a caller that wants tags, pictures, chapters or lyrics and no length:
+  a parse reads none of the audio to measure it, and lengths and bitrates read 0. An hour of WMA
+  takes 6 reads where it took 19,386, one of ADTS or headerless MP3 some 200 KiB at most where it
+  was read whole, and a Matroska movie one read a cluster. Such a document is for reading only:
+  `Document.Unmeasured` reports it, and a write, a transfer or an audio hash refuses with
+  `waxerr.ErrUnmeasured` (exit 2, `unmeasured`).
+
+### Changed
+
+- `copy` leaves out an encoder's settings and the encoding person under the names other tools give
+  them: `ENCODER SETTINGS` (dBpoweramp), `ENCODING SETTINGS` and `ENCODED BY` (foobar2000),
+  `ENCODERSETTINGS` (Mp3tag, Picard), and `ENCODER_SETTINGS` and `ENCODING_SETTINGS` (Matroska).
+- `export-picture` no longer measures the audio. A Matroska file of low bitrate can take longer from
+  a disk that streams faster than it seeks: an hour of Opus, not in the page cache, took 0.1 s where
+  it took 0.02.
+- A chained Ogg file, as an Icecast rip is, is no longer read whole: a parse reads its page headers.
+  Its `Identity` fingerprint is a new one, so a caller that keeps them sees such a file change once.
+- A Matroska or WebM file takes about a sixth fewer reads to parse, a third fewer in an audio file.
+
+## [1.14.1]
+
+### Fixed
+
+- A long film with a few subtitle tracks reads: past some 14,000 cue points in its Matroska index,
+  one a line of subtitles, a file `mkvmerge` wrote was `invalid-data`. In one ffmpeg wrote, an edit
+  that moved the clusters left the later cue points where they were, so a seek landed seconds off;
+  all of them move now. A file an earlier version edited so needs a remux.
+- An edit that writes a Matroska index anew takes memory by the index's size: one of 7 MB packed with
+  the smallest cue points took 290 MB, and takes 70.
+
 ## [1.14.0]
 
 ### Fixed

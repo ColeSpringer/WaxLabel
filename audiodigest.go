@@ -57,12 +57,16 @@ func WithHashSource(src ReaderAtSized) HashOption {
 // Distinct from [Document.HashFile] and from a decoded-PCM hash. A file read in
 // part is refused, as its digest would stand for part of its audio: a chained
 // Ogg file ([ErrChainedStream], whose later links count toward its length and
-// bitrate but not its essence), or one too damaged to read to its end.
+// bitrate but not its essence), or one too damaged to read to its end. So is one
+// parsed with [WithUnmeasuredAudio] ([waxerr.ErrUnmeasured]).
 func (d *Document) HashAudioEssence(ctx context.Context, opts ...HashOption) (AudioDigest, error) {
 	if err := checkContext(ctx); err != nil {
 		return AudioDigest{}, err
 	}
 	if !d.zero() {
+		if err := refuseUnmeasured(d.media); err != nil {
+			return AudioDigest{}, err
+		}
 		if r, ok := d.media.Native.(core.EssenceRefuser); ok {
 			if err := r.RefuseEssence(); err != nil {
 				return AudioDigest{}, err

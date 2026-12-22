@@ -235,6 +235,7 @@ func TestMatroskaHEAACReadsThePlayedGeometry(t *testing.T) {
 			if got, want := essenceOf(t, c.file).String(), "sha256/matroska-clusters-v2:"+c.digest; got != want {
 				t.Errorf("digest = %s, want %s, which folds the geometry the Audio element states", got, want)
 			}
+			checkUnmeasured(t, c.file)
 		})
 	}
 }

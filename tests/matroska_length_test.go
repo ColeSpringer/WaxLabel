@@ -992,13 +992,14 @@ func TestMatroskaBlockWalkIsLinear(t *testing.T) {
 	}
 }
 
-// countingBytes counts the bytes a parse reads of its source.
+// countingBytes counts the reads a parse makes of its source and the bytes they take.
 type countingBytes struct {
 	wl.ReaderAtSized
-	bytes int64
+	reads, bytes int64
 }
 
 func (s *countingBytes) ReadAt(p []byte, off int64) (int, error) {
+	s.reads++
 	s.bytes += int64(len(p))
 	return s.ReaderAtSized.ReadAt(p, off)
 }

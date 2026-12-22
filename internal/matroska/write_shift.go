@@ -1,6 +1,7 @@
 package matroska
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -41,7 +42,7 @@ func (m offsetMap) lookup(abs int64) (int64, bool) {
 }
 
 // directOffsetMap wraps an original-to-new map as an offsetMap with no cluster runs.
-// Tests use it to drive rebuildCues or patchPositions; computeShiftLayout builds runs.
+// Tests use it to drive the index rewrites; computeShiftLayout builds runs.
 func directOffsetMap(m map[int64]int64) offsetMap {
 	return offsetMap{direct: m}
 }
@@ -71,22 +72,20 @@ func planShift(d *doc, base, edited *core.Media, ch changes, ed *editDecisions, 
 // shiftIndex wraps one segment-relative index, either SeekHead or Cues.
 type shiftIndex struct {
 	itemIdx int // its outItem index; <0 if the index is absent
-	raw     []byte
-	crc     *crcSpot
-	entries []seekEntry // flat slots driving the in-place patch fast path
+	// patch repoints every position where it stands, at its own width; ok is false where it cannot.
+	patch   func(om offsetMap, inSeg, outSeg int64) ([]byte, bool)
 	rebuild func(om offsetMap, inSeg, outSeg int64) ([]byte, int64, bool)
 	force   bool // monotone latch: once a rebuild was needed, stays set
 }
 
 // emit returns the index bytes for the current layout iteration. It patches in place
-// while possible; after force is set, or if a slot cannot fit or its target is gone, it
-// calls rebuild.
+// while possible; after force is set, or where that fails, it calls rebuild.
 func (ix *shiftIndex) emit(om offsetMap, inSeg, outSeg int64) (out []byte, n int64, rebuilt, ok bool) {
 	if ix.itemIdx < 0 {
 		return nil, 0, false, true
 	}
 	if !ix.force {
-		if patched, ok := patchPositions(ix.raw, ix.crc, ix.entries, om, inSeg, outSeg); ok {
+		if patched, ok := ix.patch(om, inSeg, outSeg); ok {
 			return patched, int64(len(patched)), false, true
 		}
 	}
@@ -101,9 +100,8 @@ func buildShiftIndexes(wb *writeBase, seekIdx, cuesIdx int) []*shiftIndex {
 	seek := &shiftIndex{itemIdx: seekIdx}
 	if seekIdx >= 0 {
 		sh := wb.seek
-		seek.raw, seek.entries = sh.raw, sh.entries
-		if !sh.cut {
-			seek.crc = sh.crc
+		seek.patch = func(om offsetMap, inSeg, outSeg int64) ([]byte, bool) {
+			return patchSeekHead(sh, om, inSeg, outSeg)
 		}
 		seek.rebuild = func(om offsetMap, inSeg, outSeg int64) ([]byte, int64, bool) {
 			return rebuildSeekHead(sh, om, inSeg, outSeg)
@@ -116,28 +114,12 @@ func buildShiftIndexes(wb *writeBase, seekIdx, cuesIdx int) []*shiftIndex {
 	cues := &shiftIndex{itemIdx: cuesIdx}
 	if cuesIdx >= 0 {
 		ci := wb.cues
-		cues.raw, cues.entries = ci.raw, ci.clusters
-		if !ci.cut {
-			cues.crc = ci.crc
+		cues.patch = func(om offsetMap, inSeg, outSeg int64) ([]byte, bool) {
+			return patchCues(ci, om, inSeg, outSeg)
 		}
-		var (
-			points   []cuePoint
-			pointsOK bool
-			parsed   bool
-		)
 		cues.rebuild = func(om offsetMap, inSeg, outSeg int64) ([]byte, int64, bool) {
-			if !parsed {
-				points, pointsOK = buildCuePoints(ci) // parse ci.raw once per edit
-				parsed = true
-			}
-			if !pointsOK {
-				return nil, 0, false
-			}
-			return encodeCues(points, ci.crc, len(ci.raw), om, inSeg, outSeg)
+			return rebuildCues(ci, om, inSeg, outSeg)
 		}
-		// Nested CuePoint and CueTrackPositions CRCs cannot be patched in place,
-		// since only the master CRC is recomputed. encodeCues recalculates them.
-		cues.force = ci.hasNestedCRC
 	}
 
 	return []*shiftIndex{seek, cues}
@@ -303,53 +285,123 @@ func rebuildSeekHead(sh *seekHead, om offsetMap, inSegStart, outSegStart int64) 
 	return out, int64(len(out)), true
 }
 
-// rebuildCues re-encodes the Cues element at minimal width. ok is false when the tree
-// cannot be captured or the result would be an invalid empty Cues.
-func rebuildCues(ci *cuesIndex, om offsetMap, inSegStart, outSegStart int64) ([]byte, int64, bool) {
-	points, ok := buildCuePoints(ci)
-	if !ok {
-		return nil, 0, false
-	}
-	return encodeCues(points, ci.crc, len(ci.raw), om, inSegStart, outSegStart)
+// errCues ends a walk of the Cues that cannot be rewritten as it goes.
+var errCues = errors.New("matroska: the Cues cannot be rewritten so")
+
+// cuesRebuild renders captured Cues again as it walks them ([rebuildCues]).
+type cuesRebuild struct {
+	*cuesIndex
+	rs            core.ReaderAtSized // raw
+	depth         *bits.Depth
+	om            offsetMap
+	inSeg, outSeg int64
 }
 
-// encodeCues re-encodes a Cues element from a captured CuePoint tree with every
-// CueClusterPosition at minimal width. A cluster offset fits in eight bytes, so
-// overflow is not possible here.
-func encodeCues(points []cuePoint, crc *crcSpot, sizeHint int, om offsetMap, inSeg, outSeg int64) (out []byte, length int64, ok bool) {
-	// Size the accumulator from the captured bytes; the rebuild is usually close in size.
-	content := make([]byte, 0, sizeHint)
-	for _, p := range points {
-		// Clone prefix/pre so the appends below never write into the captured tree,
-		// which may be reused across fixpoint iterations.
-		pc := slices.Clone(p.prefix)
-		tracks := 0
-		for _, tp := range p.tracks {
-			tc := slices.Clone(tp.pre)
-			if tp.hasPos {
-				newOff, present := om.lookup(inSeg + int64(tp.target))
-				if !present {
-					continue // target cluster dropped: omit this CueTrackPositions
-				}
-				if newOff < outSeg {
-					return nil, 0, false // (unreachable) a target before the segment data start would underflow
-				}
-				tc = append(tc, uintElement(idCueClusterPos, uint64(newOff-outSeg))...)
-			}
-			tc = append(tc, tp.post...)
-			pc = append(pc, masterElement(idCueTrackPos, tc, tp.hasCRC)...)
-			tracks++
+// rebuildCues renders the Cues again with every CueClusterPosition at minimal width, each cue point
+// as the walk meets it, as a tree of them takes many times the bytes it is read from. A CRC-32 that
+// leads an element is recomputed. Padding goes, as do a CueTrackPositions whose cluster was dropped
+// and a CuePoint left with none; every other child is kept as it is. ok is false for Cues that cannot
+// be reproduced so, and where nothing would be left, as empty Cues are invalid.
+func rebuildCues(ci *cuesIndex, om offsetMap, inSegStart, outSegStart int64) (out []byte, length int64, ok bool) {
+	r := cuesRebuild{cuesIndex: ci, rs: core.BytesSource(ci.raw), depth: bits.NewDepth(ci.maxDepth), om: om, inSeg: inSegStart, outSeg: outSegStart}
+	content := make([]byte, 0, len(ci.raw)) // about what it comes to
+	err := r.children(ci.root, func(c element) error {
+		if c.id != idCuePoint {
+			return errCues
 		}
-		if tracks == 0 {
-			continue // a CuePoint with no surviving CueTrackPositions disappears
-		}
-		content = append(content, masterElement(idCuePoint, pc, p.hasCRC)...)
+		point, err := r.point(c)
+		content = append(content, point...)
+		return err
+	})
+	if err != nil || len(content) == 0 {
+		return nil, 0, false
 	}
-	if len(content) == 0 {
-		return nil, 0, false // an empty Cues is invalid; refuse rather than write one
-	}
-	out = masterElement(idCues, content, crc != nil)
+	out = masterElement(idCues, content, ci.crc != nil)
 	return out, int64(len(out)), true
+}
+
+// children hands fn each child of el to render again: not a CRC-32 that leads it, nor padding. A
+// child cut short, or a CRC-32 elsewhere, is one no render reproduces.
+func (r *cuesRebuild) children(el element, fn func(c element) error) error {
+	leads := true
+	return eachChild(r.rs, el.dataStart, el.dataEnd, r.depth, r.limit, func(c element) error {
+		lead := leads
+		leads = false
+		switch {
+		case c.overruns() || c.id == idCRC32 && !lead:
+			return errCues
+		case c.id == idCRC32 || c.id == idVoid:
+			return nil
+		}
+		return fn(c)
+	})
+}
+
+// master renders el again around content.
+func (r *cuesRebuild) master(el element, content []byte) []byte {
+	crc, _ := firstChildIsCRC(r.rs, el, r.limit) // in memory: no read fails
+	return masterElement(el.id, content, crc)
+}
+
+// point renders the CuePoint cp again, nil where no cluster it points at is left. Anything behind its
+// first CueTrackPositions but another is out of place.
+func (r *cuesRebuild) point(cp element) ([]byte, error) {
+	var content []byte
+	met, kept := false, false
+	err := r.children(cp, func(c element) error {
+		if c.id != idCueTrackPos {
+			if met {
+				return errCues
+			}
+			content = append(content, r.raw[c.start:c.dataEnd]...)
+			return nil
+		}
+		met = true
+		track, err := r.track(c)
+		content, kept = append(content, track...), kept || track != nil
+		return err
+	})
+	switch {
+	case err != nil:
+		return nil, err
+	case !met:
+		return nil, errCues
+	case !kept:
+		return nil, nil
+	}
+	return r.master(cp, content), nil
+}
+
+// track renders the CueTrackPositions tp again, nil where its cluster was dropped. It holds one
+// CueClusterPosition.
+func (r *cuesRebuild) track(tp element) ([]byte, error) {
+	var content []byte
+	met, kept := false, false
+	err := r.children(tp, func(c element) error {
+		if c.id != idCueClusterPos {
+			content = append(content, r.raw[c.start:c.dataEnd]...)
+			return nil
+		}
+		if met || c.dataLen() <= 0 || c.dataLen() > 8 {
+			return errCues
+		}
+		met = true
+		target, _ := readUint(r.rs, c, r.limit) // in memory: no read fails
+		var at int64
+		if at, kept = r.om.lookup(r.inSeg + int64(target)); kept {
+			content = append(content, uintElement(idCueClusterPos, uint64(at-r.outSeg))...)
+		}
+		return nil
+	})
+	switch {
+	case err != nil:
+		return nil, err
+	case !met:
+		return nil, errCues
+	case !kept:
+		return nil, nil
+	}
+	return r.master(tp, content), nil
 }
 
 func copyItem(c l1elem) outItem {
@@ -395,25 +447,71 @@ func segmentLead(wb *writeBase, declared int64) ([]bits.Segment, int64) {
 	return lead, wb.segSizeOff + int64(len(sz))
 }
 
-// patchPositions rewrites each position whose target moved (per oldToNew) in
-// place at its original width and recomputes the CRC. ok is false if a value
-// overflows its slot or its target was dropped (not in oldToNew).
-func patchPositions(raw []byte, crc *crcSpot, entries []seekEntry, om offsetMap, inSegStart, outSegStart int64) ([]byte, bool) {
-	out := make([]byte, len(raw))
-	copy(out, raw)
-	for _, e := range entries {
-		newOff, ok := om.lookup(inSegStart + int64(e.target))
-		if !ok {
+// patchSeekHead repoints each SeekPosition in a copy of the SeekHead and recomputes its CRC-32. ok
+// is false for one [patchPosition] cannot repoint.
+func patchSeekHead(sh *seekHead, om offsetMap, inSegStart, outSegStart int64) ([]byte, bool) {
+	out := slices.Clone(sh.raw)
+	for _, e := range sh.entries {
+		if !patchPosition(out, e, om, inSegStart, outSegStart) {
 			return nil, false
 		}
-		val := uintDataWidth(uint64(newOff-outSegStart), e.valLen)
-		if val == nil {
-			return nil, false
-		}
-		copy(out[e.valOff:e.valOff+e.valLen], val)
 	}
-	recomputeCRC(out, crc)
+	if !sh.cut {
+		recomputeCRC(out, sh.crc)
+	}
 	return out, true
+}
+
+// patchCues is [patchSeekHead] for the CueClusterPositions, met on a walk of the Cues. ok is false
+// too where a CuePoint or CueTrackPositions leads with a CRC-32, which only a rebuild recomputes, or
+// the depth limit cuts the walk short of a position.
+func patchCues(ci *cuesIndex, om offsetMap, inSegStart, outSegStart int64) ([]byte, bool) {
+	rs, out := core.BytesSource(ci.raw), slices.Clone(ci.raw)
+	depth := bits.NewDepth(ci.maxDepth)
+	var walk func(el element) error
+	walk = func(el element) error {
+		return eachChild(rs, el.dataStart, el.dataEnd, depth, ci.limit, func(c element) error {
+			switch c.id {
+			case idCuePoint, idCueTrackPos:
+				if crc, _ := firstChildIsCRC(rs, c, ci.limit); crc { // in memory: no read fails
+					return errCues
+				}
+				return walk(c)
+			case idCueClusterPos:
+				if c.overruns() || c.dataLen() <= 0 || c.dataLen() > 8 {
+					return nil
+				}
+				target, _ := readUint(rs, c, ci.limit) // in memory: no read fails
+				e := seekEntry{valOff: int(c.dataStart), valLen: int(c.dataLen()), target: target}
+				if !patchPosition(out, e, om, inSegStart, outSegStart) {
+					return errCues
+				}
+			}
+			return nil
+		})
+	}
+	if walk(ci.root) != nil {
+		return nil, false
+	}
+	if !ci.cut {
+		recomputeCRC(out, ci.crc)
+	}
+	return out, true
+}
+
+// patchPosition writes where the target of e now lies into out, at its original width. ok is false
+// if the value overflows its slot or the target was dropped (om does not hold it).
+func patchPosition(out []byte, e seekEntry, om offsetMap, inSegStart, outSegStart int64) (ok bool) {
+	newOff, ok := om.lookup(inSegStart + int64(e.target))
+	if !ok {
+		return false
+	}
+	val := uintDataWidth(uint64(newOff-outSegStart), e.valLen)
+	if val == nil {
+		return false
+	}
+	copy(out[e.valOff:e.valOff+e.valLen], val)
+	return true
 }
 
 // assembleShift builds the shift segment list (the recomputed Segment lead, each

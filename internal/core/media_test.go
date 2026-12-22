@@ -22,6 +22,13 @@ func TestCloneDetachesTextItems(t *testing.T) {
 	}
 }
 
+// A clone of media for reading only is for reading only.
+func TestCloneKeepsUnmeasured(t *testing.T) {
+	if !(&Media{Unmeasured: true}).Clone().Unmeasured {
+		t.Error("the clone lost Unmeasured")
+	}
+}
+
 // TestCloneDetachesLegacyContent: a clone's legacy content is its own, picture data shared.
 func TestCloneDetachesLegacyContent(t *testing.T) {
 	m := &Media{Legacy: []LegacyContent{{

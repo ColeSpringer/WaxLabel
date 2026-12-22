@@ -75,9 +75,13 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	// asked first, not over a layout a rewrite leaves.
 	var walk chain
 	walked := false
+	end := blockChainEnd
+	if opts.Unmeasured && headErr == nil {
+		end = settledEnd
+	}
 	d.trailer, err = tail.ScanTrailer(src, size, d.streamAt, d.streamAt+h.totalLen(), limit, opts.Limits.MaxElements,
 		func(src core.ReaderAtSized, boundary int64) (int64, error) {
-			w, err := blockChainEnd(ctx, src, d.streamAt, h, boundary, limit, opts.Limits.MaxElements)
+			w, err := end(ctx, src, d.streamAt, h, boundary, limit, opts.Limits.MaxElements)
 			if !walked {
 				walk, walked = w, true
 			}

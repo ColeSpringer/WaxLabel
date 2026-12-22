@@ -113,183 +113,25 @@ func seekFromRaw(raw []byte, fileStart int64, depth *bits.Depth, limit int64) *s
 	return sh
 }
 
-// captureCues records the CueClusterPosition slots (segment-relative cluster
-// offsets) the same way, so a tag edit that shifts the clusters can repoint them.
-func captureCues(src core.ReaderAtSized, el element, depth *bits.Depth, limit int64) (*cuesIndex, error) {
+// captureCues keeps the Cues' bytes without walking them: a long film's hold more elements than a
+// parse may walk, and only a write that moves the clusters needs them ([patchCues], [rebuildCues]).
+func captureCues(src core.ReaderAtSized, el element, maxDepth int, limit int64) (*cuesIndex, error) {
 	raw, err := captureHeld(src, el, limit)
 	if raw == nil {
 		return nil, err
 	}
-	return cuesFromRaw(raw, el.start, depth, limit), nil
+	return cuesFromRaw(raw, maxDepth, limit), nil
 }
 
-func cuesFromRaw(raw []byte, fileStart int64, depth *bits.Depth, limit int64) *cuesIndex {
-	rs := core.BytesSource(raw)
-	root, ok, err := readElement(rs, 0, int64(len(raw)), limit)
+func cuesFromRaw(raw []byte, maxDepth int, limit int64) *cuesIndex {
+	root, ok, err := readElement(core.BytesSource(raw), 0, int64(len(raw)), limit)
 	if !ok || err != nil {
 		return nil
 	}
-	ci := &cuesIndex{
-		start: fileStart, end: fileStart + int64(len(raw)), raw: raw,
-		crc: rawCRC(raw, int(root.dataStart)), maxDepth: depth.Max(), limit: limit, cut: root.clamped,
+	return &cuesIndex{
+		raw: raw, root: root, crc: rawCRC(raw, int(root.dataStart)),
+		maxDepth: maxDepth, limit: limit, cut: root.clamped,
 	}
-	// Record only the flat position list used by patchPositions.
-	var walk func(start, end int64)
-	walk = func(start, end int64) {
-		_ = eachChild(rs, start, end, depth, limit, func(c element) error {
-			switch c.id {
-			case idCuePoint, idCueTrackPos:
-				// A leading CRC-32 on CuePoint or CueTrackPositions is valid but is not
-				// recomputed by patchPositions. Latch the flag once and rebuild instead.
-				if !ci.hasNestedCRC {
-					ci.hasNestedCRC, _ = firstChildIsCRC(rs, c, limit) // in memory: no read fails
-				}
-				walk(c.dataStart, c.dataEnd) // descend to the CueClusterPosition leaves
-			case idCueClusterPos:
-				if !c.overruns() && c.dataLen() > 0 && c.dataLen() <= 8 {
-					target, _ := readUint(rs, c, limit) // in memory: no read fails
-					ci.clusters = append(ci.clusters, seekEntry{
-						valOff: int(c.dataStart), valLen: int(c.dataLen()), target: target,
-					})
-				}
-			}
-			return nil
-		})
-	}
-	walk(root.dataStart, root.dataEnd)
-	return ci
-}
-
-// buildCuePoints parses a captured Cues element into the tree needed for a full
-// rebuild.
-func buildCuePoints(ci *cuesIndex) (points []cuePoint, ok bool) {
-	rs := core.BytesSource(ci.raw)
-	root, found, err := readElement(rs, 0, int64(len(ci.raw)), ci.limit)
-	if !found || err != nil {
-		return nil, false
-	}
-	// Use a fresh Depth.
-	points, ok = capturePoints(rs, ci.raw, root, bits.NewDepth(ci.maxDepth), ci.limit)
-	// The tree must hold exactly the positions of the flat list, or a rebuild cannot trust it.
-	if countTrackPos(points) != len(ci.clusters) {
-		ok = false
-	}
-	return points, ok
-}
-
-// capturePoints parses the Cues element's CuePoint children into the rebuild tree.
-func capturePoints(rs core.ReaderAtSized, raw []byte, root element, depth *bits.Depth, limit int64) ([]cuePoint, bool) {
-	var points []cuePoint
-	ok := true
-	idx := 0
-	err := eachChild(rs, root.dataStart, root.dataEnd, depth, limit, func(c element) error {
-		switch {
-		case c.overruns():
-			ok = false // cut short: not a child a rebuild can render again
-		case c.id == idCRC32:
-			if idx > 0 {
-				ok = false // a non-leading CRC ci.crc does not reproduce
-			}
-		case c.id == idVoid:
-			// padding: dropped on rebuild (the flat clusters walk ignores it too)
-		case c.id == idCuePoint:
-			pt, pok := capturePoint(rs, raw, c, depth, limit)
-			points = append(points, pt)
-			ok = ok && pok
-		default:
-			ok = false // an unexpected top-level Cues child the rebuild cannot reproduce
-		}
-		idx++
-		return nil
-	})
-	return points, ok && err == nil
-}
-
-// capturePoint parses one CuePoint: its CueTrackPositions into the tracks list and
-// every other meaningful child (CueTime, unmodeled fields) verbatim into prefix, with a
-// leading CRC stripped (re-added via hasCRC) and Void dropped as padding.
-func capturePoint(rs core.ReaderAtSized, raw []byte, cp element, depth *bits.Depth, limit int64) (cuePoint, bool) {
-	hasCRC, _ := firstChildIsCRC(rs, cp, limit) // in memory: no read fails
-	pt := cuePoint{hasCRC: hasCRC}
-	ok := true
-	seenTrack := false
-	idx := 0
-	err := eachChild(rs, cp.dataStart, cp.dataEnd, depth, limit, func(c element) error {
-		switch {
-		case c.overruns():
-			ok = false
-		case c.id == idCRC32:
-			if idx > 0 {
-				ok = false // a non-leading CRC hasCRC does not reproduce
-			}
-		case c.id == idVoid:
-			// padding: dropped on rebuild
-		case c.id == idCueTrackPos:
-			tp, tok := captureTrackPos(rs, raw, c, depth, limit)
-			pt.tracks = append(pt.tracks, tp)
-			ok = ok && tok
-			seenTrack = true
-		case seenTrack:
-			ok = false // a non-position child after the tracks: a flat render reorders it
-			pt.prefix = append(pt.prefix, raw[c.start:c.dataEnd]...)
-		default:
-			pt.prefix = append(pt.prefix, raw[c.start:c.dataEnd]...)
-		}
-		idx++
-		return nil
-	})
-	return pt, ok && err == nil && len(pt.tracks) > 0
-}
-
-// captureTrackPos parses one CueTrackPositions, keeping the children before the
-// CueClusterPosition in pre and those after it in post (both verbatim) and recording
-// the position target.
-func captureTrackPos(rs core.ReaderAtSized, raw []byte, ctp element, depth *bits.Depth, limit int64) (cueTrackPos, bool) {
-	hasCRC, _ := firstChildIsCRC(rs, ctp, limit) // in memory: no read fails
-	tp := cueTrackPos{hasCRC: hasCRC}
-	positions, bad := 0, false
-	idx := 0
-	err := eachChild(rs, ctp.dataStart, ctp.dataEnd, depth, limit, func(c element) error {
-		switch {
-		case c.overruns():
-			bad = true
-		case c.id == idCRC32:
-			if idx > 0 {
-				bad = true // a non-leading CRC hasCRC does not reproduce
-			}
-		case c.id == idVoid:
-			// padding: dropped on rebuild
-		case c.id == idCueClusterPos:
-			positions++
-			if c.dataLen() > 0 && c.dataLen() <= 8 {
-				tp.target, _ = readUint(rs, c, limit) // in memory: no read fails
-				tp.hasPos = true
-			} else {
-				bad = true
-			}
-		case !tp.hasPos:
-			tp.pre = append(tp.pre, raw[c.start:c.dataEnd]...)
-		default:
-			tp.post = append(tp.post, raw[c.start:c.dataEnd]...)
-		}
-		idx++
-		return nil
-	})
-	return tp, err == nil && positions == 1 && !bad
-}
-
-// countTrackPos totals the positions held across a captured CuePoint tree, used to
-// cross-check the tree against the flat clusters list.
-func countTrackPos(points []cuePoint) int {
-	n := 0
-	for _, p := range points {
-		for _, t := range p.tracks {
-			if t.hasPos {
-				n++
-			}
-		}
-	}
-	return n
 }
 
 // captureInfo records the Info element's bytes, CRC, and Title-child location, so a

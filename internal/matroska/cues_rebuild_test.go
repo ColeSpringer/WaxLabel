@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"runtime"
+	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
@@ -46,11 +50,17 @@ func cat(parts ...[]byte) []byte { return bytes.Join(parts, nil) }
 
 func parseCues(t *testing.T, raw []byte) *cuesIndex {
 	t.Helper()
-	ci := cuesFromRaw(raw, 0, bits.NewDepth(64), maxElement)
+	ci := cuesFromRaw(raw, 64, maxElement)
 	if ci == nil {
 		t.Fatal("cuesFromRaw returned nil")
 	}
 	return ci
+}
+
+// emitCues gives ci's bytes with its clusters moved, as a layout pass of a write does.
+func emitCues(ci *cuesIndex, moved map[int64]int64) (out []byte, rebuilt, ok bool) {
+	out, _, rebuilt, ok = buildShiftIndexes(&writeBase{cues: ci}, -1, 0)[1].emit(directOffsetMap(moved), 0, 0)
+	return out, rebuilt, ok
 }
 
 // collectCueUint returns, in document order, the values of every element with id
@@ -114,13 +124,6 @@ func TestRebuildCuesToleratesVoid(t *testing.T) {
 	raw := cuesBytes(true, point, void)
 
 	ci := parseCues(t, raw)
-	points, ok := buildCuePoints(ci)
-	if !ok {
-		t.Fatal("Void padding must not make the capture unrebuildable")
-	}
-	if len(ci.clusters) != 1 || len(points) != 1 || len(points[0].tracks) != 1 {
-		t.Fatalf("capture: clusters=%d points=%d", len(ci.clusters), len(points))
-	}
 	out, _, ok := rebuildCues(ci, directOffsetMap(map[int64]int64{872: 70000}), 0, 0)
 	if !ok {
 		t.Fatal("rebuildCues refused a Void-padded Cues")
@@ -140,47 +143,42 @@ func TestRebuildCuesToleratesVoid(t *testing.T) {
 	}
 }
 
-// TestRebuildCuesRefusesNonLeadingCRC: a CRC-32 that is not the leading child (which
-// the leading-only hasCRC cannot reproduce) marks the capture unrebuildable.
-func TestRebuildCuesRefusesNonLeadingCRC(t *testing.T) {
-	crc := []byte{idCRC32 & 0xFF, 0x84, 0, 0, 0, 0} // a well-formed CRC element, mis-placed
-	point := encElement(idCuePoint, cat(uintElement(idCueTime, 0), cueTrackPosBytes(1, 872, 2), crc))
-	ci := parseCues(t, cuesBytes(false, point))
-
-	if _, ok := buildCuePoints(ci); ok {
-		t.Error("a non-leading CRC-32 should make the capture unrebuildable")
-	}
-	if _, _, ok := rebuildCues(ci, directOffsetMap(map[int64]int64{872: 70000}), 0, 0); ok {
-		t.Error("rebuildCues should refuse a non-leading CRC")
+// TestRebuildCuesRefusesWhatItCannotReproduce: beside a cue point that rebuilds, each shape a render
+// would drop, move or double is refused, by a layout pass too.
+func TestRebuildCuesRefusesWhatItCannotReproduce(t *testing.T) {
+	position := encElement(idCueClusterPos, uintDataWidth(872, 2))
+	crc := []byte{idCRC32 & 0xFF, 0x84, 0, 0, 0, 0}
+	for name, bad := range map[string][]byte{
+		"a child of the Cues that is no CuePoint": uintElement(idCueTime, 1),
+		"a CRC-32 behind a CuePoint":              crc,
+		"a CRC-32 behind a CueTime":               encElement(idCuePoint, cat(uintElement(idCueTime, 1), crc, cueTrackPosBytes(1, 872, 2))),
+		"a CuePoint with no CueTrackPositions":    cuePointBytes(1),
+		"a child behind a CueTrackPositions":      encElement(idCuePoint, cat(cueTrackPosBytes(1, 872, 2), uintElement(idCueTime, 1))),
+		"a CueTrackPositions with no position":    cuePointBytes(1, encElement(idCueTrackPos, uintElement(idCueTrack, 1))),
+		"a CueTrackPositions with two":            cuePointBytes(1, encElement(idCueTrackPos, cat(position, position))),
+	} {
+		ci := parseCues(t, cuesBytes(false, cuePointBytes(0, cueTrackPosBytes(1, 872, 2)), bad))
+		moved := map[int64]int64{872: 70000} // past its two bytes, so no patch in place
+		if out, _, ok := rebuildCues(ci, directOffsetMap(moved), 0, 0); ok {
+			t.Errorf("%s: rebuilt as % x", name, out)
+		}
+		if _, _, ok := emitCues(ci, moved); ok {
+			t.Errorf("%s: written", name)
+		}
 	}
 }
 
-// TestCuesCaptureFidelity confirms the parse populates the flat fast-path list and the
-// lazy buildCuePoints walk produces the rebuild tree, splitting each CueTrackPositions
-// at its position.
-func TestCuesCaptureFidelity(t *testing.T) {
-	raw := cuesBytes(true, cuePointBytes(0, cueTrackPosBytes(1, 872, 2)))
-	ci := parseCues(t, raw)
-
-	points, ok := buildCuePoints(ci)
-	if !ok {
-		t.Fatal("buildCuePoints ok = false for a well-formed Cues")
-	}
-	if len(ci.clusters) != 1 || ci.clusters[0].target != 872 {
-		t.Fatalf("flat clusters = %+v, want one target 872", ci.clusters)
-	}
-	if len(points) != 1 || len(points[0].tracks) != 1 {
-		t.Fatalf("points = %+v, want one point with one track", points)
-	}
-	if ci.crc == nil {
-		t.Error("CRC not captured")
-	}
-	tp := points[0].tracks[0]
-	if !tp.hasPos || tp.target != 872 {
-		t.Errorf("track target = %d hasPos=%v, want 872/true", tp.target, tp.hasPos)
-	}
-	if len(tp.pre) == 0 || len(tp.post) == 0 {
-		t.Errorf("pre/post not captured: pre=%d post=%d bytes (CueTrack/CueRelativePosition)", len(tp.pre), len(tp.post))
+// TestRebuildCuesInPlace: with every cluster where it was, Cues of minimal width come out as they
+// were, each child in its place.
+func TestRebuildCuesInPlace(t *testing.T) {
+	for _, crc := range []bool{true, false} {
+		raw := cuesBytes(crc,
+			cuePointBytes(0, cueTrackPosBytes(1, 872, 2), cueTrackPosBytes(2, 900, 2)),
+			cuePointBytes(1000, cueTrackPosBytes(1, 5000, 2)))
+		out, _, ok := rebuildCues(parseCues(t, raw), directOffsetMap(map[int64]int64{872: 872, 900: 900, 5000: 5000}), 0, 0)
+		if !ok || !bytes.Equal(out, raw) {
+			t.Errorf("crc %v: ok %v, rebuilt\n% x\nwant\n% x", crc, ok, out, raw)
+		}
 	}
 }
 
@@ -190,10 +188,6 @@ func TestRebuildCuesMultiTrack(t *testing.T) {
 		cueTrackPosBytes(1, 872, 2),
 		cueTrackPosBytes(2, 900, 2)))
 	ci := parseCues(t, raw)
-	if pts, ok := buildCuePoints(ci); !ok || len(ci.clusters) != 2 {
-		t.Fatalf("capture: ok=%v clusters=%d points=%d", ok, len(ci.clusters), len(pts))
-	}
-
 	out, _, ok := rebuildCues(ci, directOffsetMap(map[int64]int64{872: 70000, 900: 80000}), 0, 0)
 	if !ok {
 		t.Fatal("rebuildCues failed")
@@ -207,9 +201,8 @@ func TestRebuildCuesMultiTrack(t *testing.T) {
 	if got := collectCueUint(t, out, idCueRelPos); !slices.Equal(got, []uint64{7, 7}) {
 		t.Errorf("CueRelativePosition (post) = %v, want [7 7]", got)
 	}
-	ci2 := parseCues(t, out)
-	if pts, ok := buildCuePoints(ci2); !ok || len(pts) != 1 || len(pts[0].tracks) != 2 {
-		t.Errorf("rebuilt re-parse: ok=%v points=%+v", ok, pts)
+	if points, tracks := countCueElem(t, out, idCuePoint), countCueElem(t, out, idCueTrackPos); points != 1 || tracks != 2 {
+		t.Errorf("rebuilt: %d CuePoints and %d CueTrackPositions, want 1 and 2", points, tracks)
 	}
 }
 
@@ -220,10 +213,6 @@ func TestRebuildCuesMultiCluster(t *testing.T) {
 		cuePointBytes(0, cueTrackPosBytes(1, 872, 2)),
 		cuePointBytes(1000, cueTrackPosBytes(1, 5000, 2)))
 	ci := parseCues(t, raw)
-	if pts, ok := buildCuePoints(ci); !ok || len(pts) != 2 {
-		t.Fatalf("capture: ok=%v points=%d", ok, len(pts))
-	}
-
 	out, _, ok := rebuildCues(ci, directOffsetMap(map[int64]int64{872: 70000, 5000: 130000}), 0, 0)
 	if !ok {
 		t.Fatal("rebuildCues failed")
@@ -253,9 +242,8 @@ func TestRebuildCuesDroppedTarget(t *testing.T) {
 	if got := collectCueUint(t, out, idCueClusterPos); !slices.Equal(got, []uint64{70000}) {
 		t.Errorf("positions = %v, want [70000] (dropped targets omitted)", got)
 	}
-	ci2 := parseCues(t, out)
-	if pts, ok := buildCuePoints(ci2); !ok || len(pts) != 1 || len(pts[0].tracks) != 1 {
-		t.Errorf("rebuilt = %+v, want one point with one surviving track", pts)
+	if points, tracks := countCueElem(t, out, idCuePoint), countCueElem(t, out, idCueTrackPos); points != 1 || tracks != 1 {
+		t.Errorf("rebuilt: %d CuePoints and %d CueTrackPositions, want the one with one surviving track", points, tracks)
 	}
 }
 
@@ -265,29 +253,6 @@ func TestRebuildCuesEmptyRefused(t *testing.T) {
 	ci := parseCues(t, cuesBytes(true, cuePointBytes(0, cueTrackPosBytes(1, 872, 2))))
 	if _, _, ok := rebuildCues(ci, directOffsetMap(map[int64]int64{}), 0, 0); ok {
 		t.Error("rebuildCues should refuse to emit an empty Cues")
-	}
-}
-
-// TestRebuildCuesUncaptured: a CueTrackPositions with no CueClusterPosition cannot be
-// modeled, so buildCuePoints reports the tree unrebuildable and both rebuildCues and a
-// forced shiftIndex.emit refuse rather than emit a wrong index.
-func TestRebuildCuesUncaptured(t *testing.T) {
-	bad := encElement(idCueTrackPos, encElement(idCueTrack, uintData(1))) // no position
-	raw := cuesBytes(true, encElement(idCuePoint, append(uintElement(idCueTime, 0), bad...)))
-	ci := parseCues(t, raw)
-
-	if _, ok := buildCuePoints(ci); ok {
-		t.Fatal("buildCuePoints should be unrebuildable for a position-less CueTrackPositions")
-	}
-	if _, _, ok := rebuildCues(ci, directOffsetMap(map[int64]int64{}), 0, 0); ok {
-		t.Error("rebuildCues should refuse an uncaptured tree")
-	}
-	// Exercise the same refusal through the write machinery by forcing the rebuild
-	// path and skipping the in-place patch.
-	cues := buildShiftIndexes(&writeBase{cues: ci}, -1, 0)[1] // [0]=SeekHead (absent), [1]=Cues
-	cues.force = true
-	if _, _, _, ok := cues.emit(directOffsetMap(map[int64]int64{}), 0, 0); ok {
-		t.Error("a forced shiftIndex.emit should report ok=false for an uncaptured Cues")
 	}
 }
 
@@ -306,20 +271,20 @@ func TestRebuildCuesCRCPresence(t *testing.T) {
 	}
 }
 
-// TestCuesCaptureDepthTruncated verifies that a depth-limited walk refuses a rebuild
-// before it can produce a partial tree.
+// TestCuesCaptureDepthTruncated verifies that a depth-limited walk refuses a rebuild and a patch
+// rather than leave a position it did not reach.
 func TestCuesCaptureDepthTruncated(t *testing.T) {
 	raw := cuesBytes(true, cuePointBytes(0, cueTrackPosBytes(1, 872, 2)))
 	// A budget too small to reach CueClusterPosition (Cues > CuePoint > CueTrackPositions).
-	ci := cuesFromRaw(raw, 0, bits.NewDepth(2), maxElement)
+	ci := cuesFromRaw(raw, 2, maxElement)
 	if ci == nil {
 		t.Fatal("cuesFromRaw returned nil")
 	}
-	if _, ok := buildCuePoints(ci); ok {
-		t.Error("buildCuePoints should refuse when the depth bound truncates the walk")
-	}
 	if _, _, ok := rebuildCues(ci, directOffsetMap(map[int64]int64{872: 70000}), 0, 0); ok {
 		t.Error("rebuildCues should refuse a depth-truncated capture")
+	}
+	if out, _, ok := emitCues(ci, map[int64]int64{872: 900}); ok {
+		t.Errorf("emit wrote Cues whose position the depth bound kept out of reach: % x", out)
 	}
 }
 
@@ -377,28 +342,80 @@ func synthLargeCues(n int) []byte {
 	return cuesBytes(true, points...)
 }
 
-// BenchmarkCuesParseAlloc measures the parse cost of capturing a large Cues.
-func BenchmarkCuesParseAlloc(b *testing.B) {
-	raw := synthLargeCues(20000)
+// BenchmarkPatchCues measures one layout pass over a large Cues.
+func BenchmarkPatchCues(b *testing.B) {
+	ci := cuesFromRaw(synthLargeCues(20000), 64, maxElement)
+	om := offsetMap{runs: []clusterRun{{start: 0, end: 1 << 30, shift: 100}}}
 	b.ReportAllocs()
 	for b.Loop() {
-		if cuesFromRaw(raw, 0, bits.NewDepth(64), maxElement) == nil {
-			b.Fatal("cuesFromRaw returned nil")
+		if _, ok := patchCues(ci, om, 0, 0); !ok {
+			b.Fatal("patchCues refused")
 		}
 	}
 }
 
-// TestCuesParseAllocBudget keeps the parse path from eagerly building the rebuild tree.
+// TestCuesParseAllocBudget keeps the parse from walking the Cues, which costs several allocations a
+// CuePoint.
 func TestCuesParseAllocBudget(t *testing.T) {
 	const n = 4000
 	raw := synthLargeCues(n)
 	avg := testing.AllocsPerRun(3, func() {
-		if cuesFromRaw(raw, 0, bits.NewDepth(64), maxElement) == nil {
+		if cuesFromRaw(raw, 64, maxElement) == nil {
 			t.Fatal("cuesFromRaw returned nil")
 		}
 	})
-	if budget := float64(20 * n); avg > budget {
-		t.Errorf("parse allocs/run = %.0f for %d CuePoints, want <= %.0f (eager rebuild tree reintroduced?)", avg, n, budget)
+	if avg > n {
+		t.Errorf("parse allocs/run = %.0f for %d CuePoints, want at most one each (are they walked?)", avg, n)
+	}
+}
+
+// peakHeap is the most heap fn holds at once over what was held before it, as a sampler sees it.
+func peakHeap(fn func()) int64 {
+	defer debug.SetGCPercent(debug.SetGCPercent(20))
+	runtime.GC()
+	heap := func() int64 {
+		m := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
+		metrics.Read(m)
+		return int64(m[0].Value.Uint64())
+	}
+	base, peak := heap(), int64(0)
+	done, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			peak = max(peak, heap()-base)
+			select {
+			case <-done:
+				return
+			case <-time.After(time.Millisecond):
+			}
+		}
+	}()
+	fn()
+	close(done)
+	<-stopped
+	return peak
+}
+
+// A rebuild takes memory by the Cues' bytes, not by how many cue points those hold: of the smallest,
+// seven bytes each, a tree took some 40 times their size, 10 GB for Cues at the allocation limit.
+func TestRebuildCuesMemoryIsBounded(t *testing.T) {
+	point := encElement(idCuePoint, encElement(idCueTrackPos, uintElement(idCueClusterPos, 1)))
+	const n = 300_000
+	raw := cuesBytes(false, bytes.Repeat(point, n))
+	ci := parseCues(t, raw)
+	var out []byte
+	peak := peakHeap(func() {
+		var ok bool
+		if out, _, ok = rebuildCues(ci, directOffsetMap(map[int64]int64{1: 70000}), 0, 0); !ok {
+			t.Fatal("rebuildCues refused")
+		}
+	})
+	if want := bytes.Repeat(encElement(idCuePoint, encElement(idCueTrackPos, uintElement(idCueClusterPos, 70000))), n); !bytes.HasSuffix(out, want) {
+		t.Errorf("the rebuilt Cues are %d bytes, want the %d of every cue point repointed", len(out), len(want))
+	}
+	if most := 12 * int64(len(raw)); peak > most {
+		t.Errorf("%d KiB held to rebuild %d KiB of Cues, want at most %d", peak>>10, len(raw)>>10, most>>10)
 	}
 }
 
@@ -435,22 +452,34 @@ func validateNestedCRCs(t *testing.T, raw []byte) int {
 	return checked
 }
 
-// TestCuesFromRawDetectsNestedCRC checks that a leading CRC on CuePoint or
-// CueTrackPositions sets hasNestedCRC, while a Cues master CRC alone does not.
-func TestCuesFromRawDetectsNestedCRC(t *testing.T) {
-	pointCRC := encElement(idCuePoint, withCRC(cat(uintElement(idCueTime, 0), cueTrackPosBytes(1, 872, 2))))
-	if ci := parseCues(t, cuesBytes(true, pointCRC)); !ci.hasNestedCRC {
-		t.Error("a leading CuePoint CRC was not detected as nested")
-	}
+// TestNestedCuesCRCForcesRebuild checks that a leading CRC on CuePoint or CueTrackPositions
+// rebuilds the Cues, every CRC recomputed, while a Cues master CRC alone is patched in place.
+func TestNestedCuesCRCForcesRebuild(t *testing.T) {
 	tpCRC := encElement(idCueTrackPos, withCRC(cat(
 		encElement(idCueTrack, uintData(1)),
 		encElement(idCueClusterPos, uintDataWidth(872, 2)),
 	)))
-	if ci := parseCues(t, cuesBytes(true, encElement(idCuePoint, cat(uintElement(idCueTime, 0), tpCRC)))); !ci.hasNestedCRC {
-		t.Error("a leading CueTrackPositions CRC was not detected as nested")
-	}
-	if ci := parseCues(t, cuesBytes(true, cuePointBytes(0, cueTrackPosBytes(1, 872, 2)))); ci.hasNestedCRC {
-		t.Error("a master-only Cues CRC was wrongly flagged nested (would needlessly force rebuild)")
+	for _, tc := range []struct {
+		name    string
+		point   []byte
+		rebuilt bool
+		crcs    int
+	}{
+		{"CuePoint", encElement(idCuePoint, withCRC(cat(uintElement(idCueTime, 0), cueTrackPosBytes(1, 872, 2)))), true, 2},
+		{"CueTrackPositions", encElement(idCuePoint, cat(uintElement(idCueTime, 0), tpCRC)), true, 2},
+		{"Cues alone", cuePointBytes(0, cueTrackPosBytes(1, 872, 2)), false, 1},
+	} {
+		out, rebuilt, ok := emitCues(parseCues(t, cuesBytes(true, tc.point)), map[int64]int64{872: 900})
+		if !ok || rebuilt != tc.rebuilt {
+			t.Errorf("%s: rebuilt=%v ok=%v, want rebuilt=%v", tc.name, rebuilt, ok, tc.rebuilt)
+			continue
+		}
+		if got := collectCueUint(t, out, idCueClusterPos); !slices.Equal(got, []uint64{900}) {
+			t.Errorf("%s: positions = %v, want [900]", tc.name, got)
+		}
+		if n := validateNestedCRCs(t, out); n != tc.crcs {
+			t.Errorf("%s: validated %d CRCs, want %d", tc.name, n, tc.crcs)
+		}
 	}
 }
 
@@ -471,16 +500,8 @@ func TestSeekFromRawDetectsNestedCRC(t *testing.T) {
 }
 
 // TestBuildShiftIndexesForcesRebuildOnNestedCRC checks that the parse-time
-// hasNestedCRC flag latches shiftIndex.force, sending emit to rebuild.
+// hasNestedCRC flag of a SeekHead latches shiftIndex.force, sending emit to rebuild.
 func TestBuildShiftIndexesForcesRebuildOnNestedCRC(t *testing.T) {
-	ciPlain := parseCues(t, cuesBytes(true, cuePointBytes(0, cueTrackPosBytes(1, 872, 2))))
-	if buildShiftIndexes(&writeBase{cues: ciPlain}, -1, 0)[1].force {
-		t.Error("a plain Cues should not force rebuild")
-	}
-	ciNested := parseCues(t, cuesBytes(true, encElement(idCuePoint, withCRC(cat(uintElement(idCueTime, 0), cueTrackPosBytes(1, 872, 2))))))
-	if !buildShiftIndexes(&writeBase{cues: ciNested}, -1, 0)[1].force {
-		t.Error("a nested-CRC Cues should force rebuild")
-	}
 	shNested := seekFromRaw(masterElement(idSeekHead, encElement(idSeek, withCRC(cat(
 		encElement(idSeekID, idBytes(idCues)),
 		encElement(idSeekPosition, uintDataWidth(100, 8))))), true), 0, bits.NewDepth(64), maxElement)
@@ -503,11 +524,7 @@ func TestRebuildCuesRecomputesNestedCRCs(t *testing.T) {
 		t.Fatalf("source validated %d CRCs, want 3 (Cues, CuePoint, CueTrackPositions)", n)
 	}
 
-	ci := parseCues(t, raw)
-	if !ci.hasNestedCRC {
-		t.Fatal("nested CRC not detected")
-	}
-	out, _, ok := rebuildCues(ci, directOffsetMap(map[int64]int64{872: 70000}), 0, 0)
+	out, _, ok := rebuildCues(parseCues(t, raw), directOffsetMap(map[int64]int64{872: 70000}), 0, 0)
 	if !ok {
 		t.Fatal("rebuildCues refused a nested-CRC Cues")
 	}
@@ -519,21 +536,17 @@ func TestRebuildCuesRecomputesNestedCRCs(t *testing.T) {
 	}
 }
 
-// TestRebuildCuesNestedCRCIdempotent checks that a rebuilt Cues still parses as having
-// nested CRCs, so the next edit rebuilds again instead of using the in-place path.
+// TestRebuildCuesNestedCRCIdempotent checks that a rebuilt Cues keeps its nested CRCs, so the next
+// edit rebuilds again instead of using the in-place path.
 func TestRebuildCuesNestedCRCIdempotent(t *testing.T) {
 	raw := cuesBytes(true, encElement(idCuePoint, withCRC(cat(uintElement(idCueTime, 0), cueTrackPosBytes(1, 872, 2)))))
 	out1, _, ok := rebuildCues(parseCues(t, raw), directOffsetMap(map[int64]int64{872: 70000}), 0, 0)
 	if !ok {
 		t.Fatal("first rebuild failed")
 	}
-	ci2 := parseCues(t, out1)
-	if !ci2.hasNestedCRC {
-		t.Fatal("the rebuilt Cues lost its nested CRC flag; a second edit would fast-path a stale CRC")
-	}
-	out2, _, ok := rebuildCues(ci2, directOffsetMap(map[int64]int64{70000: 70000}), 0, 0)
-	if !ok {
-		t.Fatal("second rebuild failed")
+	out2, rebuilt, ok := emitCues(parseCues(t, out1), map[int64]int64{70000: 70000})
+	if !ok || !rebuilt {
+		t.Fatalf("second edit: rebuilt=%v ok=%v, want a rebuild", rebuilt, ok)
 	}
 	if !bytes.Equal(out1, out2) {
 		t.Error("rebuild is not idempotent on a nested-CRC Cues")
@@ -549,16 +562,8 @@ func TestRebuildCuesNestedCRCIdempotent(t *testing.T) {
 func TestRebuildCuesNestedCRCUnrebuildableRefused(t *testing.T) {
 	badPoint := encElement(idCuePoint, withCRC(uintElement(idCueTime, 0))) // no CueTrackPositions
 	raw := cuesBytes(true, badPoint, cuePointBytes(1000, cueTrackPosBytes(1, 872, 2)))
-	ci := parseCues(t, raw)
-	if !ci.hasNestedCRC {
-		t.Fatal("nested CRC not detected on the zero-track CuePoint")
-	}
-	cues := buildShiftIndexes(&writeBase{cues: ci}, -1, 0)[1]
-	if !cues.force {
-		t.Fatal("nested CRC did not force rebuild")
-	}
-	if _, _, _, ok := cues.emit(directOffsetMap(map[int64]int64{872: 70000}), 0, 0); ok {
-		t.Error("a forced emit on an unrebuildable nested-CRC Cues must refuse (ok=false), not write stale")
+	if _, _, ok := emitCues(parseCues(t, raw), map[int64]int64{872: 900}); ok {
+		t.Error("an emit of an unrebuildable nested-CRC Cues must refuse (ok=false), not write stale")
 	}
 }
 

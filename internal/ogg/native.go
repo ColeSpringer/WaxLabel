@@ -100,6 +100,9 @@ type doc struct {
 	audioEnd    int64 // one past the last audio page
 	pagesEnd    int64 // one past the last page of any stream
 	gaveUp      bool  // the read stopped there at its resync bounds, pages behind it unread
+	// headOnly: a parse that wants no length read the pages up to the first that holds audio, which
+	// audioEnd and pagesEnd are one past.
+	headOnly bool
 	// layout is what follows the pages, every tag in it legacy. With truncatedTail the file
 	// ends inside a page, whose bytes run from pagesEnd to layout.Start.
 	layout        tail.Layout
@@ -204,8 +207,10 @@ func (d *doc) Describe() []core.NativeEntry {
 			out = append(out, core.NativeEntry{Kind: "METADATA_BLOCK_PICTURE", Note: "embedded picture"})
 		}
 	}
-	out = append(out, core.NativeEntry{Kind: "audio pages", Size: len(d.audioPages), Unit: "pages"})
-	if d.gapCount > 0 {
+	if !d.headOnly {
+		out = append(out, core.NativeEntry{Kind: "audio pages", Size: len(d.audioPages), Unit: "pages"})
+	}
+	if d.gapCount > 0 && !d.headOnly {
 		out = append(out, core.NativeEntry{Kind: "bytes between pages", Size: int(d.gapBytes),
 			Note: fmt.Sprintf("in %d place(s), preserved", d.gapCount)})
 	}

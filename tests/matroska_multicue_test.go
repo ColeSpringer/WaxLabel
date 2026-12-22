@@ -1,6 +1,7 @@
 package waxlabel_test
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -152,5 +153,53 @@ func TestMatroskaMultiClusterRebuildsAllCues(t *testing.T) {
 				essenceUnchanged(t, src, out2)
 			})
 		}
+	}
+}
+
+// manyCuePoints is a long film's cue points, one a line of subtitles: at seven elements each, more
+// than the parse's budget of metadata elements.
+const manyCuePoints = 20000
+
+func TestMatroskaTagsBehindManyCuesRead(t *testing.T) {
+	src := testfile.ManyCues(manyCuePoints, testfile.El(testfile.IDTags, testfile.TagGroup(0, testfile.SimpleTag("ARTIST", "A"))))
+	if got, _ := mustParseBytes(t, src).Get(tag.Artist); !slices.Equal(got, []string{"A"}) {
+		t.Errorf("ARTIST = %q, want [A]", got)
+	}
+}
+
+// Every cue of a long index is repointed to its own cluster, in place and where the positions
+// outgrow their slots.
+func TestMatroskaEditRepointsEveryOfManyCues(t *testing.T) {
+	src := testfile.ManyCues(manyCuePoints)
+	for name, title := range map[string]string{
+		"in-place-patch": strings.Repeat("T", 40),
+		"width-rebuild":  strings.Repeat("T", 70000),
+	} {
+		t.Run(name, func(t *testing.T) {
+			out, _ := saveMatroska(t, src, mustParseBytes(t, src).Edit().Set(tag.Title, title))
+			_, segData, segEnd, ok := elemRange(out, 0, len(out), testfile.IDSegment, nil)
+			if !ok {
+				t.Fatal("no Segment in output")
+			}
+			var clusters []int
+			collectSegChildren(out, segData, segEnd, testfile.IDCluster, &clusters)
+			var positions []int64
+			collectCuePositions(out, segData, segEnd, &positions)
+			if len(clusters) != 3 || len(positions) != manyCuePoints {
+				t.Fatalf("%d clusters and %d cue positions, want 3 and %d", len(clusters), len(positions), manyCuePoints)
+			}
+			stale, first := 0, -1
+			for i, pos := range positions {
+				if segData+int(pos) != clusters[i%3] {
+					if stale++; first < 0 {
+						first = i
+					}
+				}
+			}
+			if stale > 0 {
+				t.Errorf("%d of %d cues do not point at their cluster, the first of them cue %d", stale, len(positions), first)
+			}
+			essenceUnchanged(t, src, out)
+		})
 	}
 }

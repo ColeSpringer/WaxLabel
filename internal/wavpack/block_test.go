@@ -474,6 +474,7 @@ func TestBlockChainEnd(t *testing.T) {
 		{"a stream that opens in the window past the first", opens, int64(len(big)), false, 0, 0},
 		{"a stream that opens on the window's first header", second, int64(len(big)), false, 0, 0},
 		{"later blocks stating no total", unstated, int64(len(unstated)), false, 0, 0},
+		{"an equal stream joined behind, its later blocks stating no total", slices.Concat(unstated, unstated), int64(len(unstated)), false, 0, 0},
 		{"another stream's block on the window's first header", stray, int64(len(two)), false, 0, 0},
 		{"a block with samples behind the window's leading metadata block", behind, 3000*96 + int64(len(md5)), false, 0, 0},
 		{"a first block of no samples", empty, int64(len(empty)), false, 0, 0},
@@ -513,7 +514,7 @@ func TestBlockChainEnd(t *testing.T) {
 			if err != nil || got.end != c.end || !got.audio || c.samples > 0 && got.samples != c.samples || got.damaged.n != c.damaged {
 				t.Fatalf("blockChainEnd = %+v, %v; want end %d with audio, %d samples, %d damaged blocks", got, err, c.end, c.samples, c.damaged)
 			}
-			if _, settled, err := finalBlock(core.BytesSource(c.data), 0, head(t, c.data), int64(len(c.data)), 1<<20); err != nil || settled != c.settled {
+			if _, settled, err := finalBlock(core.BytesSource(c.data), 0, head(t, c.data), int64(len(c.data)), 1<<20, tailWindow, false); err != nil || settled != c.settled {
 				t.Errorf("settled from the tail %v, %v; want %v", settled, err, c.settled)
 			}
 			walk, err := walkBlocks(context.Background(), core.BytesSource(c.data), 0, head(t, c.data), int64(len(c.data)), 1<<20, 0)
@@ -590,7 +591,7 @@ func agreesWithWalk(t *testing.T, path string) bool {
 	if err != nil || werr != nil || got != walk || got.end < 0 {
 		t.Errorf("end %+v, %v; the walk's %+v, %v", got, err, walk, werr)
 	}
-	_, settled, err := finalBlock(src, 0, head(t, data), boundary, 1<<30)
+	_, settled, err := finalBlock(src, 0, head(t, data), boundary, 1<<30, tailWindow, false)
 	if err != nil {
 		t.Fatal(err)
 	}

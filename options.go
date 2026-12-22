@@ -53,6 +53,34 @@ func WithSourceName(name string) ParseOption {
 	return func(o *core.ParseOptions) { o.SourceName = name }
 }
 
+// WithUnmeasuredAudio reads the metadata without measuring the audio, for a caller that wants the
+// tags, pictures, chapters or lyrics and no length: no cluster, packet, page, block or frame is read
+// for one. TotalSamples, Duration and Bitrate read 0 in every format. Tags, families, legacy
+// content, pictures, chapters, lyrics and their warnings read as without it, and so do a track's
+// codec, profile, rate and channels.
+//
+// Not reported, since only a walk of the audio shows it: [WarnTruncatedAudio] and
+// [WarnTrailingBytes] that frames, packets, pages or blocks show; the count of ID3 tags between
+// joined MP3 streams; [WarnPageGap]; [WarnChainedStream]; lint's chapter-past-duration. An Ogg
+// file's stray-leading-id3 warning does not say what a write would do. Where only a walk finds the
+// audio's end (ADTS, Ogg), the audio is taken to run to the tags that end the file, so a file with
+// other bytes there has another fingerprint ([Document.Identity]). An ID3 chapter at or past the end
+// of the audio keeps its stored end where only frames give the length.
+//
+// Still stepped are the headers that lead to metadata or to the audio's end: a Matroska file's
+// top-level elements, one read a Cluster, and every child of a Cluster of unknown size, as a
+// browser's recording has; a Musepack SV8 stream's packets, its chapters among them; and a WavPack
+// stream's blocks where the last ones do not settle its end. An MP4's sample tables and fragments,
+// metadata themselves, are read as without it. A Matroska file of low bitrate has many small
+// Clusters, so from a disk that streams faster than it seeks it can take longer than with its audio
+// measured, unless it is cached.
+//
+// The Document is for reading ([Document.Unmeasured]): [Editor.Prepare], a transfer from or onto it
+// and [Document.HashAudioEssence] refuse with [waxerr.ErrUnmeasured].
+func WithUnmeasuredAudio() ParseOption {
+	return func(o *core.ParseOptions) { o.Unmeasured = true }
+}
+
 // WithPadding sets post-metadata padding and marks it explicit so a
 // padding-only change is still realized. Where padding needs a structure the
 // file lacks (an MP4 with no ilst), only a floor (Min) creates it.

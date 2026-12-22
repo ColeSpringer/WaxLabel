@@ -29,15 +29,15 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 	size := src.Size()
 	limit := opts.Limits.MaxAllocBytes
-	// Element headers are read in windows of at most min(size, 8) bytes, the first at offset 0,
-	// so a limit that cannot hold that window refuses the file here.
-	if err := bits.CheckAlloc(min(size, 8), limit); err != nil {
+	// Element headers are read in windows of at most min(size, maxHeadLen) bytes, the first at offset
+	// 0, so a limit that cannot hold that window refuses the file here.
+	if err := bits.CheckAlloc(min(size, maxHeadLen), limit); err != nil {
 		return nil, err
 	}
 	// The depth guard also carries the per-parse breadth budget: eachChild counts every
 	// metadata element against MaxElements, so a flat run of empty EBML elements cannot
 	// amplify into descriptors and OOM. Clusters, walked by walkSegment, and their blocks are
-	// exempt; see eachChild and TestMatroska*Clusters.
+	// exempt, as are the Cues, which only a write walks; see eachChild and TestMatroska*Clusters.
 	depth := bits.NewDepth(opts.Limits.MaxDepth).WithElementCap(opts.Limits.MaxElements, "Matroska metadata elements")
 
 	d := &doc{}
@@ -76,7 +76,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	var audioStart int64 = -1
 	var audioEnd, durationNs int64
 	var scale uint64 = 1000000 // no Info: the spec's default
-	lengths := newLengthWalk(src, limit)
+	lengths := newLengthWalk(src, limit, opts.Unmeasured)
 	var chapters []core.Chapter
 	var tagsSeen bool // capture the Tags CRC framing from the first master only (later masters merge)
 	var last element
@@ -124,7 +124,10 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		case idSeekHead:
 			wb.seek, err = captureSeekHead(src, el, depth, limit)
 		case idCues:
-			wb.cues, err = captureCues(src, el, depth, limit)
+			// Only a write reads them, and unmeasured media is not written: they are no failed capture.
+			if wb.cues = new(cuesIndex); !opts.Unmeasured {
+				wb.cues, err = captureCues(src, el, opts.Limits.MaxDepth, limit)
+			}
 		case idInfo:
 			if wb.info, err = captureInfo(src, el, depth, limit); err == nil {
 				durationNs, scale, err = parseInfo(src, el, depth, limit, d)

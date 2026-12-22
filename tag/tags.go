@@ -790,6 +790,15 @@ var fileStampKeys = map[Key]bool{
 	// opusenc; flac and ffmpeg on multichannel FLAC.
 	"ENCODER_OPTIONS":                   true,
 	"WAVEFORMATEXTENSIBLE_CHANNEL_MASK": true,
+	// The encoder's settings, as named by dBpoweramp; by foobar2000 for an ID3v2 TSSE; by Mp3tag for
+	// one, and Picard; and by Matroska. ffmpeg's muxer of it spells the first two with an underscore.
+	"ENCODER SETTINGS":  true,
+	"ENCODING SETTINGS": true,
+	"ENCODERSETTINGS":   true,
+	"ENCODER_SETTINGS":  true,
+	"ENCODING_SETTINGS": true,
+	// foobar2000, for an ID3v2 TENC.
+	"ENCODED BY": true,
 	// What ffmpeg copies off an MP4 into any other format, Matroska spelling a space otherwise.
 	"ITUNSMPB":          true,
 	"ITUNNORM":          true,

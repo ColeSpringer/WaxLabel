@@ -4,12 +4,12 @@ import (
 	"hash/crc32"
 )
 
-// This file is the EBML writer: the inverse of the readVINT/readElement decoders in
+// This file is the EBML writer: the inverse of the decodeVINT/readElement decoders in
 // ebml.go. Values (SeekPosition, CueClusterPosition) are plain big-endian unsigned
 // integers, not VINTs.
 
 // idBytes returns an element ID's on-wire bytes. The ID carries its length-descriptor
-// bits, so its magnitude fixes the byte count, as readVINT(keepMarker=true) decoded it.
+// bits, so its magnitude fixes the byte count, as decodeVINT(keepMarker=true) decoded it.
 func idBytes(id uint64) []byte {
 	switch {
 	case id <= 0xFF:

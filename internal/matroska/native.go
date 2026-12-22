@@ -193,36 +193,15 @@ type seekEntry struct {
 	target uint64 // the stored segment-relative position
 }
 
-// cuesIndex is a captured Cues element with its CueClusterPosition values (each a
-// segment-relative cluster offset).
+// cuesIndex is a captured Cues element, its cue points not walked until a write needs them. root is
+// its header within raw.
 type cuesIndex struct {
-	start, end int64
-	raw        []byte
-	crc        *crcSpot
-	clusters   []seekEntry // in-place patchPositions fast path (kept byte-identical to the source)
-	maxDepth   int         // depth budget for the lazy buildCuePoints walk (write-once at parse)
-	limit      int64       // alloc limit for that walk (write-once at parse)
-	// hasNestedCRC records that a CuePoint or CueTrackPositions child starts with
-	// CRC-32. patchPositions only recomputes the Cues CRC, so this forces encodeCues,
-	// which recalculates nested CRCs.
-	hasNestedCRC bool
-	cut          bool // as seekHead.cut
-}
-
-// cuePoint is one CuePoint produced by buildCuePoints for a rebuild. It is transient
-// and is not stored on the document.
-type cuePoint struct {
-	prefix []byte
-	tracks []cueTrackPos
-	hasCRC bool
-}
-
-// cueTrackPos is one CueTrackPositions produced by buildCuePoints.
-type cueTrackPos struct {
-	pre, post []byte
-	target    uint64
-	hasPos    bool
-	hasCRC    bool
+	raw      []byte
+	root     element
+	crc      *crcSpot
+	maxDepth int   // depth budget for a walk of raw
+	limit    int64 // alloc limit for that walk
+	cut      bool  // as seekHead.cut
 }
 
 // infoBlock is a captured Info element: raw bytes, optional CRC, and the Title

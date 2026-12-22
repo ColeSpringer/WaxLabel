@@ -74,9 +74,19 @@ func TestSmallLimitsRefuseEveryFixture(t *testing.T) {
 	}
 }
 
-// limitDrift names what got reads differently from ref: tags, pictures, chapters, synced lyrics,
-// families, properties, and each warning code got gains (+) or loses (-).
+// limitDrift names what got reads differently from ref: what contentDrift names, properties, and each
+// warning code got gains (+) or loses (-).
 func limitDrift(ref, got *wl.Document) []string {
+	drift := contentDrift(ref, got)
+	if !reflect.DeepEqual(ref.Properties(), got.Properties()) {
+		drift = append(drift, "properties")
+	}
+	return append(drift, warningDrift(ref, got, func(w wl.Warning) string { return w.Code.String() })...)
+}
+
+// contentDrift names which of the metadata got reads differently from ref: tags, pictures, chapters,
+// synced lyrics, comments, lyrics, families and legacy content.
+func contentDrift(ref, got *wl.Document) []string {
 	var drift []string
 	add := func(differs bool, what string) {
 		if differs {
@@ -87,17 +97,27 @@ func limitDrift(ref, got *wl.Document) []string {
 	add(!core.EqualPictures(ref.Pictures(), got.Pictures()), "pictures")
 	add(!core.EqualChapters(ref.Chapters(), got.Chapters()), "chapters")
 	add(!core.EqualSyncedLyrics(ref.SyncedLyrics(), got.SyncedLyrics()), "synced lyrics")
+	add(!slices.Equal(ref.Comments(), got.Comments()), "comments")
+	add(!slices.Equal(ref.Lyrics(), got.Lyrics()), "lyrics")
 	add(!reflect.DeepEqual(ref.Families(), got.Families()), "families")
-	add(!reflect.DeepEqual(ref.Properties(), got.Properties()), "properties")
-	codes := map[string]int{}
+	add(!reflect.DeepEqual(ref.LegacyContent(), got.LegacyContent()), "legacy content")
+	add(ref.HasOpaqueLegacyContent() != got.HasOpaqueLegacyContent(), "opaque legacy content")
+	add(ref.HasUncarriedLegacyContent() != got.HasUncarriedLegacyContent(), "uncarried legacy content")
+	return drift
+}
+
+// warningDrift lists, by what name gives for each, the warnings got gains over ref (+) or loses (-).
+func warningDrift(ref, got *wl.Document, name func(wl.Warning) string) []string {
+	counts := map[string]int{}
 	for _, w := range ref.Warnings() {
-		codes[w.Code.String()]--
+		counts[name(w)]--
 	}
 	for _, w := range got.Warnings() {
-		codes[w.Code.String()]++
+		counts[name(w)]++
 	}
-	for _, c := range slices.Sorted(maps.Keys(codes)) {
-		for n := codes[c]; n != 0; {
+	var drift []string
+	for _, c := range slices.Sorted(maps.Keys(counts)) {
+		for n := counts[c]; n != 0; {
 			if n > 0 {
 				drift, n = append(drift, "warning +"+c), n-1
 			} else {

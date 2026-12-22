@@ -1,10 +1,12 @@
 package waxlabel
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/tag"
+	"github.com/colespringer/waxlabel/waxerr"
 )
 
 // Document is an immutable, detached view of a parsed file. No file descriptor,
@@ -245,7 +247,13 @@ func (d *Document) Identity() Identity {
 	return d.media.Identity
 }
 
-// Capabilities reports what the format can do under the given write options.
+// Unmeasured reports whether the Document was parsed with [WithUnmeasuredAudio]: it is for reading,
+// and the zeros of its length fields say nothing of the file.
+func (d *Document) Unmeasured() bool { return !d.zero() && d.media.Unmeasured }
+
+// Capabilities reports what the format can do under the given write options. A Document that is
+// [Document.Unmeasured] is read-only: for the reason its codec gives where that cannot write the
+// file either, else [waxerr.ErrUnmeasured].
 func (d *Document) Capabilities(opts ...WriteOption) Capabilities {
 	if d.zero() {
 		return Capabilities{Format: FormatUnknown, ReadOnly: true}
@@ -254,7 +262,31 @@ func (d *Document) Capabilities(opts ...WriteOption) Capabilities {
 	if !ok {
 		return Capabilities{Format: d.media.Format, ReadOnly: true}
 	}
-	return codec.Capabilities(d.media, resolveWriteOptions(opts))
+	return capabilitiesOf(codec, d.media, resolveWriteOptions(opts))
+}
+
+// capabilitiesOf is what codec can do with the file m was read from, under wo.
+func capabilitiesOf(codec core.Codec, m *core.Media, wo core.WriteOptions) Capabilities {
+	caps := codec.Capabilities(m, wo)
+	err := refuseUnmeasured(m)
+	if err == nil {
+		return caps
+	}
+	if !caps.ReadOnly {
+		caps.ReadOnly = true
+		caps = caps.WithReadOnlyReason(err)
+	}
+	return caps.WithStripOnlyReason(nil).WithTagsReadOnlyReason(nil) // each says some write is left
+}
+
+// refuseUnmeasured is why media parsed with [WithUnmeasuredAudio] is not written, transferred or
+// hashed, nil for any other.
+func refuseUnmeasured(m *core.Media) error {
+	if m == nil || !m.Unmeasured {
+		return nil
+	}
+	return fmt.Errorf("%w: the file was parsed for reading only, without its length; parse it again without WithUnmeasuredAudio",
+		waxerr.ErrUnmeasured)
 }
 
 // Snapshot is [Document.Inspect] output: fields and properties without picture

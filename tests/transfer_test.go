@@ -913,8 +913,8 @@ func TestTransferExcludesOwnAudioKeys(t *testing.T) {
 
 // What a tool leaves in a file about that file stays with it: mp3gain's undo data and the loudness
 // it aimed at, as `mp3gain -s i` writes them, the length an ID3v2 tag states, what Windows' encoders
-// stamp, and what ffmpeg copies off the MP4, Matroska or WMA file it converted. The destination's own
-// are untouched.
+// stamp, what ffmpeg copies off the MP4, Matroska or WMA file it converted, and the encoder's settings
+// as rippers and taggers name them. The destination's own are untouched.
 func TestTransferLeavesToolStampsWithTheirFile(t *testing.T) {
 	mp3gained := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Work Title"),
 		txxxFrame(3, "MP3GAIN_MINMAX", "089,210"), txxxFrame(3, "MP3GAIN_ALBUM_MINMAX", "080,215"),
@@ -939,6 +939,11 @@ func TestTransferLeavesToolStampsWithTheirFile(t *testing.T) {
 		{Name: "WMFSDKVersion", Value: "12.0.26100.9278"}, {Name: "WMFSDKNeeded", Value: "0.0.0.0000"}, {Name: "DeviceConformanceTemplate", Value: "N1"},
 		{Name: "WM/WMADRCPeakReference", Value: "32767"}, {Name: "WM/WMADRCAverageTarget", Value: "15535"},
 	}
+	dBpoweramp := []vorbis.Comment{{Name: "TITLE", Value: "Work Title"}, {Name: "Encoder Settings", Value: "-compression-level-5 -verify"}}
+	taggers := []vorbis.Comment{
+		{Name: "TITLE", Value: "Work Title"}, {Name: "ENCODING SETTINGS", Value: "LAME3.100 -V0"}, {Name: "ENCODED BY", Value: "Someone"},
+		{Name: "ENCODERSETTINGS", Value: "LAME3.100 -V0"}, {Name: "ENCODER_SETTINGS", Value: "LAME3.100 -V0"},
+	}
 	for _, src := range []struct {
 		name string
 		data []byte
@@ -950,6 +955,8 @@ func TestTransferLeavesToolStampsWithTheirFile(t *testing.T) {
 		{"ffmpeg, an MP4", flacWithCommentBlock(fromMP4), 7},
 		{"ffmpeg, a Matroska file", flacWithCommentBlock(fromMatroska), 10},
 		{"ffmpeg, a WMA", flacWithCommentBlock(fromWMA), 7},
+		{"dBpoweramp", flacWithCommentBlock(dBpoweramp), 1},
+		{"foobar2000, Mp3tag and Picard", flacWithCommentBlock(taggers), 4},
 	} {
 		doc := mustParseBytes(t, src.data)
 		for _, fixture := range []string{notagsMP3, notagsFLAC, "../testdata/notags.m4a"} {

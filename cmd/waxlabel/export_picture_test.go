@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -12,6 +13,7 @@ import (
 	wl "github.com/colespringer/waxlabel"
 	"github.com/colespringer/waxlabel/internal/atomicfile"
 	"github.com/colespringer/waxlabel/internal/testfile"
+	"github.com/spf13/cobra"
 )
 
 // TestExportPictureRoundTrip: exported bytes match source image; JSON reports picture metadata.
@@ -291,5 +293,27 @@ func TestExportPictureJunkReportsUnrecognized(t *testing.T) {
 	}
 	if !strings.Contains(out, "application/octet-stream") || strings.Contains(out, "image/png") {
 		t.Errorf("export should report the unrecognized MIME:\n%s", out)
+	}
+}
+
+// parseOperands hands its parse options on to every operand: export-picture reads no audio for a
+// length it has no use for.
+func TestParseOperandsTakesParseOptions(t *testing.T) {
+	t.Parallel()
+	same := func(p string) string { return p }
+	for _, unmeasured := range []bool{false, true} {
+		var opts []wl.ParseOption
+		if unmeasured {
+			opts = append(opts, wl.WithUnmeasuredAudio())
+		}
+		docs, err := parseOperands(&cobra.Command{}, context.Background(), same, nil, opts, sampleFLAC, sampleMP3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, d := range docs {
+			if d.Unmeasured() != unmeasured {
+				t.Errorf("operand %d: Unmeasured() = %v, want %v", i, d.Unmeasured(), unmeasured)
+			}
+		}
 	}
 }

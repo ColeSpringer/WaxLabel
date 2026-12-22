@@ -86,9 +86,6 @@ func CheckElementCap(n, max int, what string) error {
 	return nil
 }
 
-// Max reports the nesting limit.
-func (d *Depth) Max() int { return d.max }
-
 // Cursor is a forward-only, sticky-error reader over a fixed [io.ReaderAt] region.
 type Cursor struct {
 	r     io.ReaderAt

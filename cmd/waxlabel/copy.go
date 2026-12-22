@@ -57,7 +57,7 @@ func newCopyCmd() *cobra.Command {
 			out, errOut := cmd.OutOrStdout(), cmd.ErrOrStderr()
 			asJSON := jsonMode(cmd)
 			// acceptsStdin false: copy takes no "-", so a FIFO's hint does not offer it.
-			docs, err := parseOperands(cmd, ctx, func(p string) string { return p }, operandErrors(false, nil, args...), args...)
+			docs, err := parseOperands(cmd, ctx, func(p string) string { return p }, operandErrors(false, nil, args...), nil, args...)
 			if err != nil {
 				return err
 			}

@@ -3,6 +3,7 @@ package matroska
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -87,10 +88,13 @@ type lengthTrack struct {
 	first, prev, last timedBlock
 }
 
-// lengthWalk reads the tracks' lengths from the blocks of the Segment's clusters.
+// lengthWalk reads the tracks' lengths from the blocks of the Segment's clusters. Unmeasured, it
+// reads of them only the first frames of an AAC track whose config leaves its SBR to them.
 type lengthWalk struct {
-	src      core.ReaderAtSized
-	limit    int64
+	src        core.ReaderAtSized
+	limit      int64
+	unmeasured bool
+
 	tracks   []lengthTrack // in the order of the doc's tracks
 	byNumber map[uint64]int
 	read     bool   // the Tracks were read: the clusters can be walked
@@ -106,8 +110,8 @@ type lengthWalk struct {
 	ts       int64   // the cluster's Timestamp
 }
 
-func newLengthWalk(src core.ReaderAtSized, limit int64) *lengthWalk {
-	return &lengthWalk{src: src, limit: limit, byNumber: map[uint64]int{}}
+func newLengthWalk(src core.ReaderAtSized, limit int64, unmeasured bool) *lengthWalk {
+	return &lengthWalk{src: src, limit: limit, unmeasured: unmeasured, byNumber: map[uint64]int{}}
 }
 
 // window serves a cluster's small reads from one buffer filled forward from where a read falls
@@ -125,7 +129,7 @@ type window struct {
 	n    int
 	end  int64
 	fill int // how much the last fill asked for
-	vint [8]byte
+	head [maxHeadLen]byte
 }
 
 func (w *window) Size() int64 { return w.src.Size() }
@@ -260,7 +264,7 @@ func (lw *lengthWalk) addTrack(t core.AudioTrack, number uint64, codecID string,
 			return uint64(n), ok
 		}
 	}
-	if lt.opaque {
+	if lt.opaque || lw.unmeasured {
 		lt.count, lt.mlp, lt.wma = nil, nil, nil
 	}
 	// The blocks of a number stated twice are the first track's. Those of a second Tracks element's
@@ -391,17 +395,40 @@ func (lw *lengthWalk) tracksRead(ctx context.Context, ahead [][2]int64, depth *b
 	}
 	lw.read = true
 	for _, run := range ahead {
-		if _, err := walkSegment(lw.src, run[0], run[1], depth, lw.limit, false, func(el element) error {
+		_, err := walkSegment(lw.src, run[0], run[1], depth, lw.limit, false, func(el element) error {
+			if !lw.wantsBlocks() {
+				return errBlocksRead
+			}
 			return lw.cluster(ctx, el)
-		}); err != nil {
+		})
+		if errors.Is(err, errBlocksRead) {
+			break
+		}
+		if err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// cluster takes a Cluster of the Segment, walking its blocks once the Tracks are read and name an
-// audio track.
+// errBlocksRead ends a walk of the clusters once no block is wanted.
+var errBlocksRead = errors.New("matroska: no more blocks wanted")
+
+// wantsBlocks reports whether the blocks ahead can still tell something of a track.
+func (lw *lengthWalk) wantsBlocks() bool {
+	if !lw.unmeasured {
+		return len(lw.tracks) > 0
+	}
+	for _, i := range lw.byNumber {
+		if p := lw.tracks[i].sbr; p != nil && !p.Done() {
+			return true
+		}
+	}
+	return false
+}
+
+// cluster takes a Cluster of the Segment, walking its blocks once the Tracks are read, while they
+// are wanted.
 func (lw *lengthWalk) cluster(ctx context.Context, el element) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -409,7 +436,7 @@ func (lw *lengthWalk) cluster(ctx context.Context, el element) error {
 	if el.clamped {
 		lw.cutAt(el)
 	}
-	if !lw.read || len(lw.tracks) == 0 {
+	if !lw.read || !lw.wantsBlocks() {
 		return nil
 	}
 	return lw.walkCluster(el.dataStart, el.dataEnd)
@@ -428,7 +455,7 @@ func (lw *lengthWalk) cutAt(el element) {
 }
 
 // walkCluster walks the blocks of the cluster whose data is [start, end), each counted to its
-// track. It stops at a child that does not parse or whose size is unknown.
+// track, while they are wanted. It stops at a child that does not parse or whose size is unknown.
 func (lw *lengthWalk) walkCluster(start, end int64) error {
 	if lw.win.buf == nil {
 		size := int64(blockWindow)
@@ -438,7 +465,7 @@ func (lw *lengthWalk) walkCluster(start, end int64) error {
 		lw.win = window{src: lw.src, buf: make([]byte, size)}
 	}
 	lw.win.end, lw.ts = end, 0
-	for off := start; off < end; {
+	for off := start; off < end && lw.wantsBlocks(); {
 		el, ok, err := readElement(&lw.win, off, end, lw.limit)
 		if err != nil || !ok || el.unknown {
 			return err
@@ -517,7 +544,7 @@ func (lw *lengthWalk) group(g element) error {
 
 // block counts the block whose data is [start, end) to its track, where that is an audio track.
 func (lw *lengthWalk) block(start, end, dur, pad int64) error {
-	number, vn, _, ok, err := readVINT(&lw.win, start, end, lw.limit, false)
+	number, vn, ok, err := readVINT(&lw.win, start, end, lw.limit)
 	if err != nil || !ok {
 		return err
 	}
@@ -756,7 +783,7 @@ func (lw *lengthWalk) blockHead(p, end int64) (timecode int16, n int, at int64, 
 	default: // EBML: the first size, then each next one's difference from it
 		var size int64
 		for i := range n - 1 {
-			v, vn, _, ok, err := readVINT(&lw.win, p, end, lw.limit, false)
+			v, vn, ok, err := readVINT(&lw.win, p, end, lw.limit)
 			if !ok {
 				return 0, 0, 0, false, err
 			}
@@ -795,12 +822,16 @@ func nsToSamples(ns int64, rate int) int64 {
 // finish sets each audio track's length: its frames' samples where they are counted, else from its
 // first block to the end of its last; where no block times the track, Info Duration, but in a file
 // cut short (cut, or an element the walk found cut), or one the track shares with another, whose
-// length that may be, what the file holds of it. scale is the TimestampScale.
+// length that may be, what the file holds of it. scale is the TimestampScale. Unmeasured, it sets
+// what the frames tell of SBR alone.
 func (lw *lengthWalk) finish(tracks []core.AudioTrack, infoNs int64, scale uint64, cut, shared bool) error {
 	cut = cut || lw.cut > 0
 	for i := range tracks {
 		t, lt := &tracks[i], &lw.tracks[i]
 		lt.sbr.Apply(t)
+		if lw.unmeasured {
+			continue
+		}
 		if lt.wma != nil {
 			lt.samples = uint64(lt.wma.Samples())
 		}

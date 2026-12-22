@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"math"
 	mbits "math/bits"
@@ -54,7 +55,14 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 	if limit > 0 {
 		r.maxPages = int(min(limit/retainedPerPage, math.MaxInt))
 	}
-	end, at, err := walkPages(ctx, src, walkStart, size, limit, r.suspect, r.page)
+	page := r.page
+	if opts.Unmeasured {
+		page = r.pageToAudio
+	}
+	end, at, err := walkPages(ctx, src, walkStart, size, limit, r.suspect, page)
+	if d.headOnly = errors.Is(err, errAudioFound); d.headOnly {
+		end, err = d.audioEnd, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -75,9 +83,10 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 	}
 
 	// What follows the pages: legacy tags in any order, and junk, copied on write. None
-	// starts inside a page. A page the file ends inside runs up to the tags.
+	// starts inside a page. A page the file ends inside runs up to the tags, and so are pages left
+	// unread taken to.
 	d.layout, err = tail.Scan(src, size, d.audioStart, end, limit, maxElements, func(_ core.ReaderAtSized, boundary int64) (int64, error) {
-		if partial {
+		if partial || d.headOnly {
 			return boundary, nil
 		}
 		return end, nil
@@ -157,7 +166,7 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 		warnings = core.Warn(warnings, core.WarnLeadingBytes,
 			fmt.Sprintf("%d byte(s) precede the Ogg stream; preserved", skipped))
 	}
-	if d.gapCount > 0 {
+	if d.gapCount > 0 && !d.headOnly {
 		warnings = core.Warn(warnings, core.WarnPageGap, fmt.Sprintf(
 			"%d byte(s) between Ogg pages, in %d place(s), belong to no page; preserved", d.gapBytes, d.gapCount))
 	}
@@ -176,12 +185,20 @@ func parse(ctx context.Context, c Codec, src core.ReaderAtSized, opts core.Parse
 	// Audio page bodies, interleaved with page headers, so not one contiguous run. Pages that hold no
 	// byte hold no audio, as when header pages stand alone: their span is no essence.
 	media.AudioRanges = r.ranges
-	if len(r.ranges) == 0 {
+	refusal := cmp.Or(d.streamRefusal(), d.layout.StripRefusal())
+	switch {
+	case d.headOnly:
+		// From the end of the header pages, as measured, or the audio one of them holds.
+		media.AudioStart, media.AudioEnd, media.AudioRanges = min(d.audioStart, r.ranges[0][0]), d.layout.Start, nil
+		refusal = waxerr.ErrUnmeasured // what a write would refuse is not known
+	case len(r.ranges) == 0:
 		media.AudioEnd = media.AudioStart
+	case d.chained:
+		media.AudioEnd = d.pagesEnd // the later links are no metadata for a fingerprint to read
 	}
 
 	media.Properties = d.properties(r, &warnings)
-	if w, ok := d.stray.Warning(cmp.Or(d.streamRefusal(), d.layout.StripRefusal())); ok {
+	if w, ok := d.stray.Warning(refusal); ok {
 		warnings = slices.Insert(warnings, 0, w)
 	}
 	media.Warnings = warnings
@@ -427,6 +444,21 @@ func (r *pageReader) suspect(p rawPage) (doubt, error) {
 		return forged, nil
 	}
 	return trusted, nil
+}
+
+// errAudioFound ends the walk of a parse that wants no length.
+var errAudioFound = errors.New("ogg: the first page that holds audio was read")
+
+// pageToAudio is page for a parse that wants no length: the walk ends, with [errAudioFound], at the
+// first page that holds audio of the stream read. Its headers, and the streams that begin beside it,
+// lie ahead of that.
+func (r *pageReader) pageToAudio(p rawPage) error {
+	r.first.scan = nil // where the stream starts matters to its length alone
+	if err := r.page(p); err != nil || len(r.ranges) == 0 {
+		return err
+	}
+	r.first.lastGranule, r.first.prevGranule = 0, 0 // one page's position is no length
+	return errAudioFound
 }
 
 func (r *pageReader) page(p rawPage) error {
@@ -763,7 +795,7 @@ func (d *doc) decodeComments(pkt []byte, limit int64, maxElements int, warnings 
 // link's audio pages.
 func (d *doc) properties(r *pageReader, warnings *[]core.Warning) core.Properties {
 	last := r.later == nil
-	t, nominalBitrate := r.first.track(last && d.truncatedTail, last && d.gaveUp, warnings)
+	t, nominalBitrate := r.first.track(last && d.truncatedTail, last && d.gaveUp || d.headOnly, warnings)
 	r.endLater(d.truncatedTail, d.gaveUp)
 	*warnings = append(*warnings, r.measured...)
 	if r.sum.links > 0 {
@@ -800,7 +832,7 @@ func (l *link) rate() int {
 
 // track measures the link as it plays alone, from its identification header and its granule
 // positions: it lasts from the position it starts at to the last. The file ends inside one of its
-// pages with cut, and the read gave up in it with gaveUp. nominalBitrate is the Vorbis
+// pages with cut, and the read left pages of it unread with gaveUp. nominalBitrate is the Vorbis
 // identification header's encoder target, the fallback when nothing can be measured.
 func (l *link) track(cut, gaveUp bool, warnings *[]core.Warning) (t core.AudioTrack, nominalBitrate int) {
 	hp := l.hdr.hp

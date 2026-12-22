@@ -427,14 +427,14 @@ func TestCuesWithAnOverrunningChildAreNotRebuilt(t *testing.T) {
 		"a CueRelativePosition past its positions":   encElement(idCues, cuePointBytes(0, encElement(idCueTrackPos, slices.Concat(encElement(idCueClusterPos, uintDataWidth(100, 2)), overrun(t, uintElement(idCueRelPos, 0x010203), 1))))),
 		"a CueTime past its CuePoint, tracks behind": encElement(idCues, encElement(idCuePoint, slices.Concat(whole, overrun(t, uintElement(idCueTime, 0x010203), 1)))),
 	} {
-		ci := cuesFromRaw(cues, 0, bits.NewDepth(64), maxElement)
-		if _, ok := buildCuePoints(ci); ok {
-			t.Errorf("%s: the Cues are taken for a rebuild", name)
+		ci := cuesFromRaw(cues, 64, maxElement)
+		if _, _, ok := rebuildCues(ci, directOffsetMap(map[int64]int64{100: 70000}), 0, 0); ok {
+			t.Errorf("%s: the Cues are rebuilt", name)
 		}
 	}
-	ci := cuesFromRaw(encElement(idCues, cuePointBytes(0, whole)), 0, bits.NewDepth(64), maxElement)
-	if pts, ok := buildCuePoints(ci); !ok || len(pts) != 1 {
-		t.Errorf("whole Cues: %d points, ok %v", len(pts), ok)
+	ci := cuesFromRaw(encElement(idCues, cuePointBytes(0, whole)), 64, maxElement)
+	if _, _, ok := rebuildCues(ci, directOffsetMap(map[int64]int64{100: 70000}), 0, 0); !ok {
+		t.Error("whole Cues are not rebuilt")
 	}
 }
 
@@ -605,9 +605,9 @@ func TestRebuiltIndexOfUnchangedSizeTakesOnePass(t *testing.T) {
 		size: at + int64(len(cues)), segSizeOff: 4, segSizeLen: 8, segDataStart: segData, segDataEnd: at + int64(len(cues)),
 		segDeclared: uint64(len(cluster) + len(cues)), clusterStart: segData,
 		children: []l1elem{{id: idCluster, start: segData, dataEnd: at}, {id: idCues, start: at, dataEnd: at + int64(len(cues))}},
-		cues:     cuesFromRaw(cues, at, bits.NewDepth(64), maxElement),
+		cues:     cuesFromRaw(cues, 64, maxElement),
 	}
-	if !wb.cues.hasNestedCRC {
+	if validateNestedCRCs(t, cues) != 1 {
 		t.Fatal("setup: the Cues hold no nested CRC-32")
 	}
 	items := []outItem{copyItem(wb.children[0]), copyItem(wb.children[1])}

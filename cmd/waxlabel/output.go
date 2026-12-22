@@ -649,6 +649,9 @@ func classifyError(err error) classifiedError {
 		// Path-less SaveBack: supported format, usage not unsupported-format. CLI always
 		// has path; library callers only.
 		c.exitCode, c.code = 2, "needs-file"
+	case errors.Is(err, waxerr.ErrUnmeasured):
+		// As needs-file: the caller's use of the document, not the file. Library callers only.
+		c.exitCode, c.code = 2, "unmeasured"
 	case errors.Is(err, waxerr.ErrUnsupportedFormat):
 		c.exitCode, c.code = 3, "unsupported-format"
 	case errors.Is(err, waxerr.ErrUnsupportedTag):
@@ -718,6 +721,7 @@ var errClassRank = map[string]int{
 	"usage":                     20,  // exit 2
 	"invalid-key":               20,  // exit 2
 	"needs-file":                20,  // exit 2: path-less SaveBack
+	"unmeasured":                20,  // exit 2: a write of a document parsed for reading
 	"error":                     10,  // exit 1
 	"broken-pipe":               5,   // exit 0: below real failures
 }

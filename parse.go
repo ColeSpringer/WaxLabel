@@ -132,6 +132,14 @@ func parseWith(ctx context.Context, codec core.Codec, src core.ReaderAtSized, op
 	for _, l := range media.Legacy {
 		core.OpenPastDurationEnds(l.Chapters, media.Properties.Duration())
 	}
+	if opts.Unmeasured {
+		// A codec may know the length without reading the audio; no format reads one here.
+		media.Unmeasured = true
+		for i := range media.Properties.Tracks {
+			t := &media.Properties.Tracks[i]
+			t.TotalSamples, t.Duration, t.Bitrate = 0, 0, 0
+		}
+	}
 	if noEssence(media.EssenceRanges()) {
 		// Zero essence subsumes truncated-audio; report one root cause.
 		media.Warnings = slices.DeleteFunc(media.Warnings, func(w core.Warning) bool {

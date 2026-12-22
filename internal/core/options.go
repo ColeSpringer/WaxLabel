@@ -101,6 +101,9 @@ type ParseOptions struct {
 	SourceName string
 	// MaxSourceBytes caps stream buffering for OpenSource/stdin. >0 enforces; <=0 unbounded.
 	MaxSourceBytes int64
+	// Unmeasured: the audio's length is not wanted, so a codec reads none of the audio for it. What
+	// a codec still learns of the length is dropped once it is done.
+	Unmeasured bool
 	// Leading is the chain of tags detection resolved from the source parsed, under these limits,
 	// for its parser to take rather than walk again; nil resolves it.
 	Leading *LeadingChain

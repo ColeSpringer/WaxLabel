@@ -207,7 +207,7 @@ func (p Properties) First() AudioTrack {
 // states is the whole blocks or frames it holds, or what its whole packets span where a WMA's
 // frames cannot be told from them. A whole WMA's is what its header states, but its frames' samples
 // for WMA Pro and Voice, and for WMA v1 and v2 where ffmpeg's muxer wrote it, which states the time
-// its last packet ends at.
+// its last packet ends at. A file parsed with WithUnmeasuredAudio reads 0.
 //
 // MP3 streams whose headers are vouched for are measured from header to header, a few reads each,
 // so a join is seen where a header's byte count ends at another stream. So:

@@ -24,7 +24,7 @@
 // [Parse], [ParseFile], and [OpenSource] return an immutable, detached
 // [Document]: no OS resources, no Close. Accessors return deep copies
 // (including [Picture] payloads). [Document.Inspect] skips picture bytes for
-// bulk scans.
+// bulk scans. A Document parsed with [WithUnmeasuredAudio] is for reading only.
 //
 // Edit via [Document.Edit] -> [Editor.Prepare] -> [Plan] against a
 // [Destination]. Cross-file copy uses [Document.Transfer].

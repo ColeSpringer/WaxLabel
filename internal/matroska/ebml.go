@@ -134,45 +134,55 @@ func vintLen(first byte) int {
 	return 0
 }
 
-// readVINT reads a variable-length integer in [off, end). ok is false for one that is not there or
-// does not decode, an element ID (keepMarker) of more than four bytes among them: Matroska has
-// none, and no other reader takes such bytes for an element. A read that fails fatally
-// ([bits.Fatal]) is the error.
-func readVINT(src core.ReaderAtSized, off, end, limit int64, keepMarker bool) (val uint64, n int64, unknown, ok bool, err error) {
+// maxHeadLen is the longest element header, in bytes: the longest ID and an 8-byte size.
+const maxHeadLen = maxIDLen + 8
+
+// readVINT reads a variable-length integer in [off, end), not an element ID. ok is false for one
+// that is not there or does not decode. A read that fails fatally ([bits.Fatal]) is the error.
+func readVINT(src core.ReaderAtSized, off, end, limit int64) (val uint64, n int64, ok bool, err error) {
+	buf, err := readHead(src, off, end, limit, 8)
+	val, n, _, ok = decodeVINT(buf, false)
+	return val, n, ok, err
+}
+
+// readHead reads the up to max bytes at off, short of end, that a header is decoded from, in one
+// read: a caller's ReadAt may be costly. It is nil where a read of them fails; a read that fails
+// fatally ([bits.Fatal]) is the error.
+func readHead(src core.ReaderAtSized, off, end, limit, max int64) (buf []byte, err error) {
 	if off < 0 || off >= end {
-		return 0, 0, false, false, nil
+		return nil, nil
 	}
-	// One read of up to 8 bytes (a VINT's max length) instead of a first-byte read
-	// followed by a second for the rest.
-	want := min(end-off, 8)
-	var buf []byte
+	want := min(end-off, max)
 	if w, ok := src.(*window); ok { // read for every block of a file
-		buf = w.vint[:want]
+		buf = w.head[:want]
 		err = bits.ReadInto(w, buf, off, limit)
 	} else {
 		buf, err = bits.ReadSlice(src, off, want, limit)
 	}
 	if err != nil {
-		return 0, 0, false, false, bits.Fatal(err)
+		return nil, bits.Fatal(err)
 	}
-	length := vintLen(buf[0])
-	if length == 0 || int64(length) > want || keepMarker && length > maxIDLen {
-		return 0, 0, false, false, nil
+	return buf, nil
+}
+
+// decodeVINT decodes the variable-length integer b opens with. ok is false for one that is not there
+// or does not decode, an element ID (keepMarker) of more than four bytes among them: Matroska has
+// none, and no other reader takes such bytes for an element.
+func decodeVINT(b []byte, keepMarker bool) (val uint64, n int64, unknown, ok bool) {
+	if len(b) == 0 {
+		return 0, 0, false, false
 	}
-	buf = buf[:length]
-	if keepMarker {
-		for _, c := range buf {
-			val = val<<8 | uint64(c)
-		}
-		return val, int64(length), false, true, nil
+	length := vintLen(b[0])
+	if length == 0 || length > len(b) || keepMarker && length > maxIDLen {
+		return 0, 0, false, false
 	}
-	mask := byte(0x80 >> (length - 1))
-	val = uint64(buf[0] &^ mask)
-	for i := 1; i < length; i++ {
-		val = val<<8 | uint64(buf[i])
+	if val = uint64(b[0]); !keepMarker {
+		val &^= 0x80 >> (length - 1)
 	}
-	maxVal := (uint64(1) << uint(7*length)) - 1
-	return val, int64(length), val == maxVal, true, nil
+	for _, c := range b[1:length] {
+		val = val<<8 | uint64(c)
+	}
+	return val, int64(length), !keepMarker && val == 1<<(7*length)-1, true
 }
 
 // element is one parsed EBML element header: its ID and the byte range of its data.
@@ -198,18 +208,16 @@ func (e element) overruns() bool { return e.clamped || e.unknown }
 // readElement parses the element header at off within [off, end). ok is false for a header that is
 // not there or does not decode; a read that fails fatally ([bits.Fatal]) is the error.
 func readElement(src core.ReaderAtSized, off, end, limit int64) (element, bool, error) {
-	id, idn, _, ok, err := readVINT(src, off, end, limit, true)
+	head, err := readHead(src, off, end, limit, maxHeadLen)
+	id, idn, _, ok := decodeVINT(head, true)
 	if !ok {
 		return element{}, false, err
 	}
-	size, szn, unknown, ok, err := readVINT(src, off+idn, end, limit, false)
+	size, szn, unknown, ok := decodeVINT(head[idn:], false)
 	if !ok {
-		return element{}, false, err
-	}
-	dataStart := off + idn + szn
-	if dataStart > end {
 		return element{}, false, nil
 	}
+	dataStart := off + idn + szn
 	dataEnd, clamped := end, false
 	if !unknown {
 		dataEnd = dataStart + int64(size)

@@ -54,7 +54,7 @@ func newExportPictureCmd() *cobra.Command {
 
 			asJSON := jsonMode(cmd)
 			errOut := cmd.ErrOrStderr()
-			docs, err := parseOperands(cmd, ctx, realOf, operandErrors(true, stdinErr, inPath), inPath)
+			docs, err := parseOperands(cmd, ctx, realOf, operandErrors(true, stdinErr, inPath), []wl.ParseOption{wl.WithUnmeasuredAudio()}, inPath)
 			if err != nil {
 				return err
 			}

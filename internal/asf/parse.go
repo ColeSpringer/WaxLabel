@@ -91,7 +91,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if d.dataStart, d.dataEnd, cut, err = d.locateData(src, limit); err != nil {
 		return nil, err
 	}
-	if cut || d.unsized() || !d.statesLength() {
+	if !opts.Unmeasured && (cut || d.unsized() || !d.statesLength()) {
 		if err := d.packetLength(src, cut, limit); err != nil {
 			return nil, err
 		}

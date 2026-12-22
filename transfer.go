@@ -113,10 +113,14 @@ func (t *Transfer) source(caps Capabilities, dst *core.Media) *core.Media {
 // everything dropped (does not refuse like Prepare). The report is graded from the format
 // alone, as a write onto a file of it holding no metadata stores each item. [Transfer.Prepare]
 // knows more: what the destination already holds, and what its plan writes, which it holds
-// the report to.
+// the report to. A source parsed with [WithUnmeasuredAudio] is refused with [waxerr.ErrUnmeasured].
 func (t *Transfer) Plan(dst Format, opts ...WriteOption) (TransferReport, error) {
 	if t.doc.zero() {
 		return TransferReport{}, fmt.Errorf("%w: document is not initialized; use ParseFile/Parse", waxerr.ErrInvalidData)
+	}
+	// A last chapter that runs to the source's end is told by its duration.
+	if err := refuseUnmeasured(t.doc.media); err != nil {
+		return TransferReport{}, err
 	}
 	codec, ok := core.ForFormat(dst)
 	if !ok {
@@ -137,10 +141,16 @@ func (t *Transfer) Plan(dst Format, opts ...WriteOption) (TransferReport, error)
 // Dest-only keys kept. What dst already holds as the source gives it is carried and not written
 // again, so a transfer onto the same metadata is a no-op plan. The report is graded from what
 // the plan stores: an item is carried only when the written file holds it as the source gives
-// it. Byte-level validity failures return err with the report.
+// it. Byte-level validity failures return err with the report. A source or destination parsed with
+// [WithUnmeasuredAudio] is refused with [waxerr.ErrUnmeasured] and no report.
 func (t *Transfer) Prepare(dst *Document, opts ...WriteOption) (*Plan, TransferReport, error) {
 	if t.doc.zero() || dst.zero() {
 		return nil, TransferReport{}, fmt.Errorf("%w: document is not initialized; use ParseFile/Parse", waxerr.ErrInvalidData)
+	}
+	for _, m := range []*core.Media{t.doc.media, dst.media} {
+		if err := refuseUnmeasured(m); err != nil {
+			return nil, TransferReport{}, err
+		}
 	}
 	caps := dst.Capabilities(opts...)
 	m := t.source(caps, dst.media)

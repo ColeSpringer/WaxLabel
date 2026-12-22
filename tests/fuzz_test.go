@@ -793,6 +793,22 @@ func FuzzParse(f *testing.F) {
 
 	ctx := context.Background()
 	f.Fuzz(func(t *testing.T, data []byte) {
+		// What parses unmeasured states no length and is for reading only.
+		if doc, err := wl.Parse(ctx, wl.BytesSource(data), wl.WithUnmeasuredAudio()); err == nil {
+			for _, tr := range doc.Properties().Tracks {
+				if tr.TotalSamples != 0 || tr.Duration != 0 || tr.Bitrate != 0 {
+					t.Fatalf("unmeasured, a track states a length: %+v", tr)
+				}
+			}
+			assertChapterTimes(t, doc.Format().String()+" unmeasured", doc.Chapters())
+			_ = doc.Pictures()
+			_ = doc.Inspect()
+			_ = doc.LegacyContent()
+			if _, err := doc.Edit().Prepare(); !doc.Unmeasured() || !errors.Is(err, waxerr.ErrUnmeasured) {
+				t.Fatalf("unmeasured: Unmeasured() = %v, Prepare: %v", doc.Unmeasured(), err)
+			}
+		}
+
 		doc, err := wl.Parse(ctx, wl.BytesSource(data))
 		if err != nil {
 			return // rejecting malformed input is fine; panicking is not

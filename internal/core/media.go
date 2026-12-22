@@ -191,6 +191,10 @@ type Media struct {
 	// Legacy holds the content of each legacy container that holds any, in file order.
 	Legacy []LegacyContent
 
+	// Unmeasured: parsed under [ParseOptions.Unmeasured]. The extent of the audio below may then run
+	// past its true end, so the media is for reading only.
+	Unmeasured bool
+
 	// AudioStart/AudioEnd bound contiguous essence bytes to copy and hash.
 	AudioStart int64
 	AudioEnd   int64
@@ -264,6 +268,7 @@ func (m *Media) Clone() *Media {
 		LegacyOpaqueContent: m.LegacyOpaqueContent,
 		LegacyUncarried:     m.LegacyUncarried,
 		Legacy:              cloneLegacy(m.Legacy),
+		Unmeasured:          m.Unmeasured,
 	}
 	if m.AudioRanges != nil {
 		c.AudioRanges = make([][2]int64, len(m.AudioRanges))

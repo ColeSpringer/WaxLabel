@@ -166,10 +166,15 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		var sum streams
 		from := int64(-1) // where the frames are counted from, as view places it
 		tags := end.tags  // the ID3 tags between the streams: those the measure met, or all, once every joint is passed
+		untold := false   // whether the last stream's header counts past the audio takes a hop to it to tell
 		switch {
 		case info.vbrFrames > 0 && info.vouched && !end.joined && past <= 0 && !fewer:
 			// The header's own frame is no audio: counted in, its bytes would raise the bitrate.
 			sum.add(info.stated(max(audioBytes-int64(frameLength(info)), 0)), info.samplesPerFrame)
+		case opts.Unmeasured:
+			// Only the frames, or the headers of the streams joined behind the first, measure these and
+			// count the tags between them.
+			tags, untold = 0, info.vbrFrames > 0 && end.joined
 		case info.vbrFrames > 0 && end.joined:
 			var short int64
 			if sum, from, short, err = hopStreams(ctx, view, info, frameAt, d.firstFrameOff+audioBytes, opts.Limits); err != nil {
@@ -199,6 +204,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 		switch {
 		case past > 0:
 			warnings = core.WarnTruncated(warnings, fmt.Sprintf("the VBR header, by %d byte(s),", n))
+		case untold:
 		case !on && first.claim > d.layout.Start:
 			warnings = core.WarnTruncated(warnings, fmt.Sprintf("the last MPEG frame, by %d byte(s),", first.claim-d.layout.Start))
 		case fewer:

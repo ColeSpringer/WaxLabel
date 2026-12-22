@@ -59,4 +59,8 @@ var (
 	// document with no file path (e.g. from [Parse] or [OpenSource]). Use
 	// SaveAsFile or WriteTo instead.
 	ErrNeedsFile = errors.New("operation needs a file path")
+	// ErrUnmeasured means a write, a transfer or an audio hash was asked of a document
+	// parsed with WithUnmeasuredAudio, which is for reading only. Parse the file again
+	// without that option.
+	ErrUnmeasured = errors.New("audio not measured")
 )
