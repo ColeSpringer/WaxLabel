@@ -1,6 +1,7 @@
 package mp4
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -40,10 +41,10 @@ func plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions)
 
 	// --numeric-genre swaps the text "\xa9gen" atom for the numeric "gnre" one. The value
 	// itself is unchanged, so the tag comparison above cannot see it.
-	encodingRewrite := opts.NumericGenre && genreEncodingChanged(d.items, edited.Tags)
+	encodingRewrite := opts.NumericGenre && genreEncodingChanged(d.sourceItems(), edited.Tags)
 	// The encoding the rebuild writes: what this edit asked for, or the numeric form the file
 	// already holds, so an unrelated edit does not undo an earlier --numeric-genre run.
-	numericGenre := numericGenreEncoding(d.items, edited.Tags, opts.NumericGenre)
+	numericGenre := numericGenreEncoding(d.sourceItems(), edited.Tags, opts.NumericGenre)
 
 	// What the rebuild renders. trkn/disk numbers are fixed binary uint16s and the integer and
 	// BPM atoms fixed-width too, so an edit that makes a slot unstorable would clear it and
@@ -156,8 +157,10 @@ func plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions)
 	// delta); a tag/picture-only edit keeps the lighter in-place ilst path.
 	if chaptersChanged {
 		// An encoding rewrite forces the ilst rebuild too: without needIlst, buildChapterUdta
-		// splices the source ilst back in verbatim and drops the request.
-		pl, err := planChapters(d, base, edited, tagsChanged || picturesChanged || structural, picturesChanged, cf, opts, report)
+		// splices the source ilst back in verbatim and drops the request. So does a store in the
+		// sound track, whose tags the ilst takes.
+		needIlst := tagsChanged || picturesChanged || structural || d.trackStore != nil
+		pl, err := planChapters(d, base, edited, needIlst, picturesChanged, cf, opts, report)
 		if err != nil || pl == nil {
 			return pl, err
 		}
@@ -190,21 +193,23 @@ func plan(ctx context.Context, base, edited *core.Media, opts core.WriteOptions)
 	// Re-render the ilst from the edited canonical set, keeping the preserved items
 	// (unknown atoms, foreign freeforms) verbatim. An unchanged covr is carried as parsed,
 	// so a tag-only edit never rewrites a cover through coverType's JPEG default.
-	covr := coverItemsToWrite(edited.Pictures, d.items, picturesChanged)
+	covr := coverItemsToWrite(d, edited.Pictures, picturesChanged)
 	newItems, newKeys, respelled := buildIlstItems(d, edited.Tags, covr, numericGenre, cf)
 	extraOps = append(extraOps, respelledOps(respelled)...)
-	if err := checkBuiltItems(newItems, d.items, opts.Limits.MaxAllocBytes); err != nil {
+	if err := checkBuiltItems(newItems, d.sourceItems(), opts.Limits.MaxAllocBytes); err != nil {
 		return nil, err
 	}
 	// Resolve which QuickTime store this edit writes to and what changes outside the ilst
 	// region: a grown mdta keys index, udta-level text atoms and a second store synced to the
 	// canonical value.
-	// A padding floor is reserved beside an ilst, so with one the udta text atoms alone will not do.
-	qw, err := planQTMeta(d, edited, newKeys, opts.Padding.Min <= 0, picturesChanged)
+	// A padding floor is reserved beside an ilst, so with one the udta text atoms alone will not do,
+	// nor for the ilst of the sound track.
+	udtaOnly := opts.Padding.Min <= 0 && d.trackStore == nil
+	qw, err := planQTMeta(d, edited, newKeys, udtaOnly, picturesChanged)
 	if err != nil {
 		return nil, err
 	}
-	if qw.needsRegions() {
+	if qw.needsRegions() || d.trackStore != nil {
 		return planQTMetaWrite(d, base, edited, newItems, qw, extraOps, structural, opts, report)
 	}
 	// A file with no ilst gains no empty one: only a padding floor reserves space there. What
@@ -289,7 +294,7 @@ func namedKeys(touched, kept map[tag.Key]bool) map[tag.Key]bool {
 // names. A genre re-encoding rewrites the genre.
 func ilstConflicts(d *doc, base, edited *core.Media, opts core.WriteOptions, named map[tag.Key]bool) conflicts {
 	changed := core.ChangedKeys(base.Tags, edited.Tags, named)
-	if opts.NumericGenre && genreEncodingChanged(d.items, edited.Tags) {
+	if opts.NumericGenre && genreEncodingChanged(d.sourceItems(), edited.Tags) {
 		changed[tag.Genre] = true
 	}
 	cf := resolveConflicts(d.reading(), changed)
@@ -297,8 +302,9 @@ func ilstConflicts(d *doc, base, edited *core.Media, opts core.WriteOptions, nam
 	return cf
 }
 
-// storesDisagree reports whether a udta text atom or the second store holds, for a key the edit
-// names, another value than the one written: naming the key settles it, as any other write would.
+// storesDisagree reports whether a udta text atom, the second store or the sound track's holds, for a
+// key the edit names, another value than the one written: naming the key settles it, as any other
+// write would.
 func storesDisagree(d *doc, tags tag.TagSet, named map[tag.Key]bool) bool {
 	for _, u := range d.udtaTexts {
 		if vals, _ := tags.Get(u.key); named[u.key] {
@@ -307,15 +313,14 @@ func storesDisagree(d *doc, tags tag.TagSet, named map[tag.Key]bool) bool {
 			}
 		}
 	}
-	if d.second == nil {
-		return false
-	}
-	read, _, _, _ := storeContribs(readItems(d.second.items))
-	held := core.BuildTagSet(read)
-	for _, k := range held.Keys() {
-		was, _ := held.Get(k)
-		if now, _ := tags.Get(k); named[k] && !slices.Equal(was, now) {
-			return true
+	for _, items := range [][]item{d.secondItems(), d.trackItems()} {
+		read, _, _, _ := storeContribs(readItems(items))
+		held := core.BuildTagSet(read)
+		for _, k := range held.Keys() {
+			was, _ := held.Get(k)
+			if now, _ := tags.Get(k); named[k] && !slices.Equal(was, now) {
+				return true
+			}
 		}
 	}
 	return false
@@ -354,6 +359,11 @@ func preservedItems(rd reading, frozen map[tag.Key]bool) []item {
 		}
 	}
 	return out
+}
+
+// unownedItems returns those of items the canonical rebuild does not own.
+func unownedItems(items []item) []item {
+	return slices.DeleteFunc(slices.Clone(items), owned)
 }
 
 // layout is the resolved placement of the rewritten tag region: the source span
@@ -593,6 +603,69 @@ func largestItemPayload(items []item) int64 {
 		}
 	}
 	return maxLen
+}
+
+// dropTrackStore adds to edits, all of them inside moov, the removal of the sound track's own store,
+// whose tags the write puts in the movie's: its meta, with its udta where that holds nothing else,
+// and the sizes of the atoms around it, the trak's along with what edits already change of it.
+func (d *doc) dropTrackStore(edits []edit) []edit {
+	s := d.trackStore
+	if s == nil {
+		return edits
+	}
+	gone := s.udta
+	if !s.alone {
+		gone = *s.meta
+	}
+	edits = append(slices.Clone(edits), edit{off: gone.offset, oldLen: gone.size})
+	if !s.alone {
+		edits = append(edits, sizePatch(s.udta, -gone.size))
+	}
+	patch := sizePatch(s.trak, -gone.size)
+	i := slices.IndexFunc(edits, func(e edit) bool { return e.off == patch.off && e.oldLen == patch.oldLen })
+	if i < 0 {
+		return append(edits, patch)
+	}
+	var sized int64
+	for _, b := range edits[i].lit {
+		sized = sized<<8 | int64(b)
+	}
+	edits[i] = sizePatch(s.trak, sized-s.trak.size-gone.size)
+	return edits
+}
+
+// trackOps names, for the report, what a write does with the sound track's own store, if any.
+func (d *doc) trackOps() []string {
+	if d.trackStore == nil {
+		return nil
+	}
+	return []string{"track-level tags moved to the movie's store"}
+}
+
+// trackContent is what the sound track's own store holds that the write may drop: its tags, the pictures
+// neither base nor result shows, and the items of no key that written, those of the store written,
+// lacks.
+func (d *doc) trackContent(base, result *core.Media, written []item) core.DuplicateContent {
+	_, all, pics, _ := storeContribs(readItems(d.trackItems()))
+	c := core.DuplicateContent{Tags: core.BuildTagSet(all)}
+	for _, p := range pics {
+		if !slices.ContainsFunc(slices.Concat(base.Pictures, result.Pictures), func(o core.Picture) bool { return bytes.Equal(o.Data, p.Data) }) {
+			c.Pictures++
+		}
+	}
+	var lost core.Tally
+	for _, it := range unownedItems(d.trackItems()) {
+		if slices.ContainsFunc(written, func(w item) bool { return w.name == it.name && bytes.Equal(w.payload, it.payload) }) {
+			continue
+		}
+		name := itemDisplay(it)
+		if mean, sub, _, ok := parseMeanName(it.payload); ok && it.id() == "----" {
+			name += ":" + mean + ":" + sub
+		}
+		lost.Add(fmt.Sprintf("%q item(s)", name), 1)
+	}
+	c.Other = lost.Counts()
+	return c
 }
 
 // patchTables renders the offset-fixup edits for every table in the given groups, each entry

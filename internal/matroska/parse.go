@@ -11,6 +11,7 @@ import (
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/frames"
 	"github.com/colespringer/waxlabel/internal/mapping"
 	"github.com/colespringer/waxlabel/internal/mpeg4audio"
 	"github.com/colespringer/waxlabel/internal/vorbis"
@@ -129,7 +130,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 				durationNs, scale, err = parseInfo(src, el, depth, limit, d)
 			}
 		case idTracks:
-			err = parseTracks(src, el, depth, limit, d, lengths)
+			if err = parseTracks(src, el, depth, limit, d, lengths); err == nil {
+				err = lengths.tracksRead(ctx, clusterRuns(wb.children), depth)
+			}
 		case idTags:
 			// The layout keeps the first Tags master and absorbs the rest, so capture the CRC
 			// flag from the first only. Every master is still parsed so its groups merge.
@@ -184,7 +187,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d.wb = wb
 	d.markOffAudio() // once the Tracks are read, wherever they stand
 
-	if err := lengths.finish(ctx, d.tracks, durationNs, scale, wb.segClamped); err != nil {
+	if err := lengths.finish(d.tracks, durationNs, scale, wb.segClamped, d.sawNonAudio || len(d.tracks) > 1); err != nil {
 		return nil, err
 	}
 
@@ -318,7 +321,6 @@ func parseTracks(src core.ReaderAtSized, tracks element, depth *bits.Depth, limi
 		}
 		return nil
 	})
-	lengths.tracksRead()
 	return bits.Fatal(err)
 }
 
@@ -374,9 +376,6 @@ func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, l
 	}
 	if tt != trackTypeAudio {
 		d.sawNonAudio = true
-		if tt == trackTypeVideo {
-			lengths.addVideo(number)
-		}
 		return nil
 	}
 	t.Codec = codecName(codecID)
@@ -417,6 +416,21 @@ func parseTrackEntry(src core.ReaderAtSized, entry element, depth *bits.Depth, l
 			}
 			head = b
 		}
+	case "A_ALAC":
+		b, err := readBytesPrefix(src, private, alacPrivateLen, limit)
+		if err := bits.Fatal(err); err != nil {
+			return err
+		}
+		head = b
+	case "A_MS/ACM":
+		b, err := readBytesPrefix(src, private, maxWaveFormat, limit)
+		if err := bits.Fatal(err); err != nil {
+			return err
+		}
+		if f, ok := frames.ParseWaveFormat(b); ok {
+			t.Codec = core.WaveFormatCodec(f.Tag)
+		}
+		head = b
 	}
 	// An element a muxer leaves out holds the format's default.
 	if !stated.rate && t.SampleRate == 0 {
@@ -445,6 +459,13 @@ const maxVorbisPrivate = 1 << 20
 // flacPrivateLen is the head of a FLAC CodecPrivate: the "fLaC" marker, a metadata block header
 // and the STREAMINFO block that comes first.
 const flacPrivateLen = 4 + 4 + vorbis.StreamInfoLen
+
+// alacPrivateLen is an ALAC CodecPrivate's config, which its channel layout may follow.
+const alacPrivateLen = 24
+
+// maxWaveFormat bounds the WAVEFORMATEX read of a CodecPrivate: WMA Voice's, the longest a count reads,
+// takes 86 bytes in a WAVEFORMATEXTENSIBLE.
+const maxWaveFormat = 256
 
 // applyFLACCodecPrivate takes a FLAC track's geometry from the STREAMINFO its CodecPrivate holds,
 // over what the Audio element states: a decoder plays the stream's own, not the muxer's copy. The
@@ -703,6 +724,9 @@ func parseTag(src core.ReaderAtSized, tagEl element, depth *bits.Depth, limit in
 	}
 	if g.malformed = tagEl.overruns() || unread > 0; g.malformed {
 		g.raw = nil
+	}
+	for _, st := range g.tags {
+		g.streamID = g.streamID || strings.EqualFold(st.name, "_STATISTICS_TAGS") && slices.Contains(strings.Fields(st.value), "SOURCE_ID")
 	}
 	g.scope = resolveScope(g)
 	return g, unread, true, nil
@@ -990,9 +1014,13 @@ func (st simpleTag) titled() bool {
 }
 
 // tagKey returns the canonical key a SimpleTag of group g reads as, where convention is the
-// file's [titleConvention]: the album's title and artist for a TITLE and ARTIST of the album tier.
+// file's [titleConvention]: the album's title and artist for a TITLE and ARTIST of the album tier. A
+// SOURCE_ID that g lists as a statistic is none.
 func tagKey(st simpleTag, g tagGroup, convention bool) (tag.Key, bool) {
 	key, ok := mapping.MatroskaTagKey(st.name)
+	if key == tag.SourceID && g.streamID {
+		return "", false
+	}
 	if ok && g.albumTier() {
 		key = mapping.MatroskaLevelKey(key, int(g.level()), convention)
 	}

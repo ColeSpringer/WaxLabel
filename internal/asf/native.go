@@ -32,12 +32,14 @@ type doc struct {
 	size      int64
 
 	duration time.Duration
-	// samples is the frames ffmpeg decodes from a WMA v1 or v2 file its packets measure, which
-	// duration follows from; 0 otherwise.
+	// samples is what a decoder makes of the frames a file holds whose packets measure it, which
+	// duration follows from; 0 where they are not counted.
 	samples    uint64
 	maxBitrate uint32
 	// minPacket and maxPacket bound the data packets' size; equal, every packet is that long.
 	minPacket, maxPacket uint32
+	// noFileID says File Properties' File ID is zero, as ffmpeg's muxer writes it.
+	noFileID bool
 	// broadcast is the File Properties Broadcast flag: the file was written as it was sent, its sizes,
 	// packet counts and durations unset.
 	broadcast bool
@@ -50,9 +52,6 @@ type doc struct {
 	haveAudio bool
 	video     bool // a video stream shares the packets
 	stream    byte // the audio stream's number
-	// reservoir reports a WMA v1 or v2 stream whose superframes hold several frames, the last running
-	// on into the next.
-	reservoir bool
 	// encrypted reports Windows Media DRM's Content Encryption or Extended Content Encryption object in
 	// the header: the payloads are ciphertext.
 	encrypted     bool
@@ -60,7 +59,9 @@ type doc struct {
 	channels      int
 	sampleRate    int
 	byteRate      int
+	blockAlign    int
 	bitsPerSample int
+	extra         []byte // the codec extra bytes behind WAVEFORMATEX, never modified
 	// losslessDepth from WMA Lossless codec extra bytes (0 if N/A). Shadows
 	// bitsPerSample on the track only; digest salt stays the stored structure.
 	losslessDepth int

@@ -49,6 +49,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if d.inFrame, err = id3.MovedOnRewrite(src, front, Codec{}); err != nil {
 		return nil, err
 	}
+	if d.bare, err = id3.OpensWithoutFront(src, front, Codec{}, at, opts.Limits); err != nil {
+		return nil, err
+	}
 
 	// No tag starts inside the first frame, whose length the stream gives where it states no bitrate.
 	floor := d.firstFrameOff

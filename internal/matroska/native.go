@@ -49,7 +49,10 @@ type tagGroup struct {
 	attachUID       bool
 	trackUIDs       []uint64 // the TagTrackUID values
 	// offAudio: every track the Tag names is one the file holds that is not audio.
-	offAudio   bool
+	offAudio bool
+	// streamID: its _STATISTICS_TAGS lists SOURCE_ID, as MakeMKV's does, whose is the number of the
+	// disc's stream.
+	streamID   bool
 	tags       []simpleTag
 	targetsRaw []byte
 	raw        []byte // whole Tag element bytes, for verbatim preservation

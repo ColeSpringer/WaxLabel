@@ -229,9 +229,9 @@ func ProjectTransferOnto(src, dst *Media, caps Capabilities) TransferProjection 
 		f.item, f.graded = TransferItem{Kind: TransferField, Key: k, Count: len(vals)}, GradedTransferValues(k, vals)
 		switch {
 		case k.DescribesOwnAudio():
-			// Own-audio keys are excluded; copy stays lossless.
+			// Excluded, not dropped: the copy stays lossless.
 			f.item.Disposition = Excluded
-			f.item.Reason = "not transferred; describes this file's own audio, not the work, so the destination keeps whatever it already had for this key"
+			f.item.Reason = "not transferred; describes this file, not the work, so the destination keeps whatever it already had for this key"
 		case dst != nil && fieldHeld(k, vals, f.graded, src, dst):
 			rendered = append(rendered, k)
 			// The same text read from other bytes: nothing to take, and not what the source stores.

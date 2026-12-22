@@ -319,9 +319,10 @@ func TestDetectionBehindTagsKeepsToTheAllocationLimit(t *testing.T) {
 	}
 }
 
-// With no tag ahead of them, bytes no codec knows are skipped only for a stream whose first unit
-// carries a checksum, an Ogg page: within the resync window, and only when the checksum holds.
-// Another stream behind such bytes stays unidentified.
+// With no tag ahead of them, bytes no codec knows are skipped for a stream whose first unit carries
+// a checksum, an Ogg page: within the resync window, and only when the checksum holds. Another
+// stream behind such bytes stays unidentified, but for the MPEG and ADTS frames of a recording that
+// opens inside one ([TestFramesThatOpenNoRecording]).
 func TestDetectsOggBehindBytesWithNoTag(t *testing.T) {
 	junk := func(n int) []byte { return bytes.Repeat([]byte{0xA5}, n) }
 	ogg := readFixture(t, sampleOgg)
@@ -338,7 +339,9 @@ func TestDetectsOggBehindBytesWithNoTag(t *testing.T) {
 		{"a first page crossing the window", slices.Concat(junk(core.ResyncWindow-firstPage+1), ogg), core.FormatUnknown},
 		{"a first page with a broken checksum", slices.Concat(junk(10), brokenChecksum(ogg)), core.FormatUnknown},
 		{"FLAC", slices.Concat(junk(10), readFixture(t, sampleFLAC)), core.FormatUnknown},
-		{"MPEG frames", slices.Concat(junk(10), mp3VBRStream(2, 2)), core.FormatUnknown},
+		{"MPEG frames", slices.Concat(junk(10), mp3Frames(4)), core.FormatMP3},
+		{"two MPEG frames", slices.Concat(junk(10), mp3VBRStream(2, 2)), core.FormatUnknown},
+		{"WavPack", slices.Concat(junk(10), readFixture(t, sampleWV)), core.FormatUnknown},
 		{"nothing", junk(1000), core.FormatUnknown},
 	} {
 		t.Run(c.name, func(t *testing.T) {

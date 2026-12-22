@@ -161,7 +161,8 @@ const (
 	WarnOutputGainR128Tags
 	// WarnTrailingLyrics3: Lyrics3 block at the tail; preserved, never projected. Read; keyless.
 	WarnTrailingLyrics3
-	// WarnLeadingBytes: bytes between a leading tag and the stream; preserved. Read; keyless.
+	// WarnLeadingBytes: bytes ahead of the stream, behind a leading tag or opening the file; preserved.
+	// Read; keyless.
 	WarnLeadingBytes
 	// WarnPageGap: bytes between Ogg pages; preserved. Read; keyless.
 	WarnPageGap

@@ -140,21 +140,162 @@ func TestDTS(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		head []byte
+		size int64
 		rate int
 		want int
 		ok   bool
 	}{
-		{"NBLKS 15 at 48 kHz", core(15, 13), 48000, 512, true},
-		{"NBLKS 15 at 44.1 kHz", core(15, 8), 44100, 512, true},
-		{"NBLKS 7", core(7, 13), 48000, 256, true},
-		{"a core rate unlike the track's", core(15, 13), 96000, 0, false},
-		{"a reserved core rate", core(15, 4), 48000, 0, false},
-		{"fewer PCM blocks than a decoder takes", core(4, 13), 48000, 0, false},
-		{"no core, as DTS Express", []byte{0x64, 0x58, 0x20, 0x25, 0, 0, 0, 0, 0}, 48000, 0, false},
-		{"a short head", core(15, 13)[:8], 48000, 0, false},
+		{"NBLKS 15 at 48 kHz", core(15, 13), 1001, 48000, 512, true},
+		{"NBLKS 15 at 44.1 kHz", core(15, 8), 1001, 44100, 512, true},
+		{"NBLKS 7", core(7, 13), 1001, 48000, 256, true},
+		{"an extension behind the core", core(15, 13), 5000, 48000, 512, true},
+		{"cut short of its core's end", core(15, 13), 1000, 48000, 0, false},
+		{"a core rate unlike the track's", core(15, 13), 1001, 96000, 0, false},
+		{"a reserved core rate", core(15, 4), 1001, 48000, 0, false},
+		{"fewer PCM blocks than a decoder takes", core(4, 13), 1001, 48000, 0, false},
+		{"no core, as DTS Express", []byte{0x64, 0x58, 0x20, 0x25, 0, 0, 0, 0, 0}, 1001, 48000, 0, false},
+		{"a short head", core(15, 13)[:8], 1001, 48000, 0, false},
 	} {
-		if got, ok := DTS(c.head, c.rate); got != c.want || ok != c.ok {
+		if got, ok := DTS(c.head, c.size, c.rate); got != c.want || ok != c.ok {
 			t.Errorf("%s: DTS = %d, %v, want %d, %v", c.name, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// mlpUnit is an access unit of MLP or TrueHD whose substreams hold data, each list ending where the
+// next begins: behind a major sync where sync is its last byte, of rate, the 4 bits that state it.
+func mlpUnit(sync, rate byte, extra bool, data ...[]byte) []byte {
+	var dir, body []byte
+	for _, d := range data {
+		body = append(body, d...)
+		word := 1<<13 | len(body)/2 // check words end each substream
+		if extra {
+			dir = append(dir, byte(word>>8)|0x80, byte(word), 0, 0)
+		} else {
+			dir = append(dir, byte(word>>8), byte(word))
+		}
+	}
+	head := make([]byte, 4)
+	if sync != 0 {
+		major := make([]byte, 28)
+		copy(major, []byte{0xF8, 0x72, 0x6F, sync})
+		if major[4] = rate << 4; sync == 0xBB {
+			major[4], major[5] = 0x22, rate<<4
+		}
+		major[16] = byte(len(data) << 4)
+		if extra { // two words of extensions behind it
+			major[25], major[26] = 1, 1<<4
+			major = append(major, 0, 0, 0, 0)
+		}
+		head = append(head, major...)
+	}
+	unit := slices.Concat(head, dir, body)
+	unit[0], unit[1] = byte(len(unit)/2>>8), byte(len(unit)/2)
+	return unit
+}
+
+// An access unit of TrueHD or MLP plays 40, 80 or 160 samples, as the major sync ahead of it says, and
+// none ahead of the first. The last one of a TrueHD stream ends short by what the marker behind a
+// substream's data says, one ahead of it only by what all of its substreams' do; MLP's marker says
+// nothing of it.
+func TestMLP(t *testing.T) {
+	plain := make([]byte, 60)
+	ends := func(short uint16) []byte { // the marker, then the check word
+		return append(make([]byte, 54), 0xD2, 0x34, byte(short>>8), byte(short), 0x78, 0x90)
+	}
+	for _, c := range []struct {
+		name    string
+		sync    byte
+		rate    byte
+		extra   bool
+		last    [][]byte
+		samples int
+		short   int
+		midway  int // where the unit is not the last
+	}{
+		{"TrueHD at 48 kHz", 0xBA, 0, false, [][]byte{plain}, 40, 0, 0},
+		{"TrueHD at 44.1 kHz, ending 10 short", 0xBA, 8, false, [][]byte{ends(0xE00A)}, 40, 10, 10},
+		{"TrueHD at 96 kHz, three substreams", 0xBA, 1, false, [][]byte{plain, plain, ends(0x2000 | 47)}, 80, 47, 0},
+		{"TrueHD at 96 kHz, three substreams agreeing", 0xBA, 1, false, [][]byte{ends(0xE02F), ends(0xE02F), ends(0xE02F)}, 80, 47, 47},
+		{"TrueHD, two substreams at odds", 0xBA, 0, false, [][]byte{ends(0xE00A), ends(0xE00B)}, 40, 10, 0},
+		{"TrueHD at 192 kHz, extensions and extra words", 0xBA, 2, true, [][]byte{ends(0xE000 | 159), plain}, 160, 159, 0},
+		{"TrueHD ending on a whole unit", 0xBA, 0, false, [][]byte{ends(0xD234)}, 40, 0, 0},
+		{"TrueHD said to end shorter than a unit", 0xBA, 0, false, [][]byte{ends(0xFFFF)}, 40, 40, 0},
+		{"MLP at 88.2 kHz", 0xBB, 9, false, [][]byte{ends(0xD234)}, 80, 0, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var m MLP
+			parts := make([][]byte, len(c.last))
+			for i := range parts {
+				parts[i] = plain
+			}
+			first, last := mlpUnit(c.sync, c.rate, c.extra, parts...), mlpUnit(0, 0, c.extra, c.last...)
+			for i, u := range []struct {
+				unit []byte
+				want int
+			}{{last, 0}, {first, c.samples}, {last, c.samples}} { // the first ahead of any major sync
+				size, samples := m.Unit(u.unit[:min(MLPHead, len(u.unit))])
+				if size != len(u.unit) || samples != u.want {
+					t.Errorf("unit %d: %d bytes, %d samples; want %d, %d", i, size, samples, len(u.unit), u.want)
+				}
+			}
+			for name, unit := range map[string][]byte{"alone": last, "with a major sync": mlpUnit(c.sync, c.rate, c.extra, c.last...)} {
+				if got, midway := m.Short(unit, true), m.Short(unit, false); got != c.short || midway != c.midway {
+					t.Errorf("%s: ends %d samples short, %d ahead of the last; want %d, %d", name, got, midway, c.short, c.midway)
+				}
+			}
+			for n := range len(last) { // cut anywhere, it is read no further
+				m.Short(last[:n], true)
+			}
+		})
+	}
+	for name, head := range map[string][]byte{
+		"no bytes": nil, "a length of no unit": {0xF0, 0x01, 0, 0}, "a rate of none": mlpUnit(0xBA, 5, false, plain)[:MLPHead],
+	} {
+		if size, samples := new(MLP).Unit(head); size != 0 || samples != 0 {
+			t.Errorf("%s: %d bytes, %d samples; want no unit", name, size, samples)
+		}
+	}
+}
+
+// An ALAC packet plays its stream's frame, or the count its first element states, as the last packet
+// of an encode does: here ffmpeg's, of 24-bit stereo, 2742 samples.
+func TestALAC(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		pkt  []byte
+		want int
+		ok   bool
+	}{
+		{"a whole frame", []byte{0x20, 0x00, 0x04, 0x02, 0x02, 0x11, 0x0C}, 4096, true},
+		{"a frame in few bytes", []byte{0x00, 0x00, 0x00}, 4096, true},
+		{"its own count", []byte{0x20, 0x00, 0x14, 0x00, 0x00, 0x15, 0x6C}, 2742, true},
+		{"its own count, cut", []byte{0x20, 0x00, 0x14, 0x00}, 0, false},
+		{"a count past the frame", []byte{0x20, 0x00, 0x14, 0x00, 0x10, 0x15, 0x6C}, 0, false},
+		{"no element of channels", []byte{0xE0, 0x00, 0x00}, 0, false},
+		{"nothing", nil, 0, false},
+	} {
+		if got, ok := ALAC(c.pkt, 4096); got != c.want || ok != c.ok {
+			t.Errorf("%s: %d, %v; want %d, %v", c.name, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// A WavPack block as Matroska stores it opens with its count of samples.
+func TestWavPack(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		pkt  []byte
+		want int
+		ok   bool
+	}{
+		{"22050", []byte{0x22, 0x56, 0, 0, 0x33, 0x19}, 22050, true},
+		{"none, as a block of metadata alone", []byte{0, 0, 0, 0}, 0, true},
+		{"more than a block holds", []byte{0, 0, 0, 1}, 0, false},
+		{"cut", []byte{0x22, 0x56, 0}, 0, false},
+	} {
+		if got, ok := WavPack(c.pkt); got != c.want || ok != c.ok {
+			t.Errorf("%s: %d, %v; want %d, %v", c.name, got, ok, c.want, c.ok)
 		}
 	}
 }

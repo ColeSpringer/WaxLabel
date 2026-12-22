@@ -271,7 +271,7 @@ type Front struct {
 	Off, Len int64
 	Dups     []LeadingDup
 	End      int64
-	chain    core.LeadingChain // as resolved, for the stream behind it ([StreamBehindFront])
+	chain    core.LeadingChain // as resolved, for the stream behind it or, with no tag, in the file ([StreamBehindFront])
 }
 
 // Leading reads the ID3v2 tags a file opens with for [core.ResolveLeading], within the parse
@@ -303,11 +303,19 @@ func (l Leading) Limits() bits.Limits { return bits.Limits(l) }
 // preserves a stray leading ID3 reads it with [ReadFrontStray]. size is the source size; limit
 // bounds each allocation, header included: a header or tag over it is refused with
 // [waxerr.ErrSizeTooLarge], as is a tag of more frames than maxElements. resolved is the chain
-// detection resolved ([core.ParseOptions.Leading]), nil to resolve it here.
+// detection resolved ([core.ParseOptions.Leading]), nil to resolve it here; with no tag, it holds
+// where the file opens inside a unit of its stream, which nil leaves at the start.
 func ReadFrontAll(src core.ReaderAtSized, size, limit int64, maxElements int, resolved *core.LeadingChain) (Front, []core.Warning, error) {
 	hdr, _, ok, err := frontHeader(src, 0, size, limit)
-	if err != nil || !ok {
+	if err != nil {
 		return Front{}, nil, err
+	}
+	if !ok {
+		var f Front
+		if resolved != nil {
+			f.chain = *resolved
+		}
+		return f, nil, nil
 	}
 	l, err := resolveFront(src, hdr, limit, maxElements, resolved)
 	if err == nil {
@@ -1050,17 +1058,19 @@ func extHeaderBinds(b []byte, major byte) bool {
 // past a gap, or where their resolution found it further on. With no stream confirmed there, scan,
 // unless nil, finds it on the codec's own terms at or past from, the tags' end. Bytes between the
 // tags and the stream warn leading-bytes, naming unit (the codec's first audio unit). Without a
-// front tag the stream starts at 0, where detection found it. ok is false when no stream is found
-// behind the tags; the start is then their end.
+// front tag the stream starts where detection found it: at 0, or past the rest of a unit the file
+// opens inside, which warns alike. ok is false when no stream is found behind the tags; the start is
+// then their end.
 func StreamBehindFront(src core.ReaderAtSized, front Front, c core.Codec, unit string, scan func(from int64) (int64, bool, error)) (at int64, ok bool, ws []core.Warning, err error) {
-	if front.End == 0 {
-		return 0, true, nil, nil
-	}
 	at, ok, err = front.chain.StreamStart(src, c)
 	if err != nil {
 		return 0, false, nil, err
 	}
-	if !ok && scan != nil {
+	where := "between the ID3v2 tag and"
+	switch {
+	case front.End == 0:
+		ok, where = true, "ahead of"
+	case !ok && scan != nil:
 		if at, ok, err = scan(front.End); err != nil {
 			return 0, false, nil, err
 		}
@@ -1069,8 +1079,23 @@ func StreamBehindFront(src core.ReaderAtSized, front Front, c core.Codec, unit s
 		return front.End, ok, nil, nil
 	}
 	ws = core.Warn(nil, core.WarnLeadingBytes, fmt.Sprintf(
-		"%d byte(s) sit between the ID3v2 tag and the first %s; preserved", at-front.End, unit))
+		"%d byte(s) sit %s the first %s; preserved", at-front.End, where, unit))
 	return at, true, ws, nil
+}
+
+// OpensWithoutFront reports whether c's stream starts at at, where [StreamBehindFront] placed it,
+// past a gap behind front's tags that is the rest of a unit a recording opens inside: with the tags
+// taken off, detection finds the stream there.
+func OpensWithoutFront(src core.ReaderAtSized, front Front, c core.Codec, at int64, limits bits.Limits) (bool, error) {
+	if front.End == 0 || at <= front.End {
+		return false, nil
+	}
+	_, l, _, err := core.DetectLeading(core.SourceAt(src, front.End), Leading(limits))
+	if err != nil || l == nil {
+		return false, err
+	}
+	found, ok := l.Resolved(c)
+	return ok && found == at-front.End, nil
 }
 
 // MovedOnRewrite reports whether a rewrite of front that wrote its tag with a true size and the bytes

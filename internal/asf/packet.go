@@ -3,11 +3,13 @@ package asf
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"slices"
 	"time"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/frames"
 )
 
 // packet is what a data packet says of its timing, its send time and duration in milliseconds, and
@@ -18,22 +20,30 @@ type packet struct {
 }
 
 // payload is one payload of a data packet: its stream number, the presentation time in milliseconds
-// of the media object it carries part of, and that part, n bytes from off of an object of size bytes,
-// the first of them head. A compressed payload carries count objects whole instead, the first
-// presented at, the low four bits of their first bytes summing to frames.
+// of the media object it carries part of, and that part, data, from off of an object of size bytes. A
+// compressed payload carries objects whole instead, each behind a byte of its length, the first
+// presented at at.
 type payload struct {
 	stream     byte
 	at         int64
 	off, size  uint32
-	n          int
-	head       byte
+	data       []byte
 	compressed bool
-	count      int
-	frames     int64
 }
 
 // ends reports that q carries the last of its media object's bytes.
-func (q payload) ends() bool { return int64(q.off)+int64(q.n) == int64(q.size) }
+func (q payload) ends() bool { return int64(q.off)+int64(len(q.data)) == int64(q.size) }
+
+// objects yields the media objects a compressed payload carries.
+func (q payload) objects(yield func([]byte) bool) {
+	for b := q.data; len(b) > 0; {
+		end := 1 + int(b[0])
+		if !yield(b[1:end]) {
+			return
+		}
+		b = b[end:]
+	}
+}
 
 // first is the presentation time of the packet's first payload of stream.
 func (p packet) first(stream byte) (int64, bool) {
@@ -72,10 +82,9 @@ func le(b []byte) uint32 {
 // part: past its error correction data, the length type and property flags, the packet length,
 // sequence and padding length, the send time and duration, then each payload b holds whole, one
 // alone running to the padding. A payload's replicated data states its media object's size and
-// presentation time; a compressed payload carries whole objects, each behind a byte of its length,
-// the first presented at its offset field, which it counts rather than lists, however many a crafted
-// packet holds. ok is false where the packet's header runs past b, a payload past a whole packet, or
-// the lengths a payload states leave it no room.
+// presentation time; a compressed payload's first object is presented at its offset field. ok is
+// false where the packet's header runs past b, a payload past a whole packet, or the lengths a
+// payload states leave it no room. The payloads' data are b's.
 func readPacket(b []byte, size int64) (p packet, ok bool) {
 	pos := 0
 	if len(b) > 0 && b[0]&0x80 != 0 {
@@ -148,25 +157,16 @@ func readPacket(b []byte, size int64) (p packet, ok bool) {
 		if n > int64(len(b)-pos) {
 			return p, cut
 		}
-		data := b[pos : pos+int(n)]
+		q.data = b[pos : pos+int(n)]
 		pos += int(n)
-		switch {
-		case rep == 1:
-			for len(data) > 0 {
-				m := int(data[0])
-				if m >= len(data) {
+		if q.compressed {
+			for left := q.data; len(left) > 0; left = left[1+int(left[0]):] {
+				if int(left[0]) >= len(left) {
 					return p, false
 				}
-				if q.count++; m > 0 {
-					q.frames += int64(data[1] & 0x0F)
-				}
-				data = data[1+m:]
 			}
-			p.payloads = append(p.payloads, q)
-		case rep >= 8:
-			if q.n = int(n); n > 0 {
-				q.head = data[0]
-			}
+		}
+		if rep == 1 || rep >= 8 {
 			p.payloads = append(p.payloads, q)
 		}
 		if sizeType < 0 {
@@ -314,89 +314,116 @@ func unsizedEnd(src core.ReaderAtSized, start, size int64, video bool, limit int
 	return end, (end-start)%size != 0, nil
 }
 
-// frameLen is the samples in each frame WMA v1 or v2 decodes at rate, 0 for any other codec.
-func frameLen(formatTag uint16, rate int) int {
-	switch {
-	case formatTag != 0x0160 && formatTag != 0x0161:
-		return 0
-	case rate <= 16000:
-		return 512
-	case rate <= 22050 || formatTag == 0x0160 && rate <= 32000:
-		return 1024
-	}
-	return 2048
-}
-
-// packetLength sets the length of a file its packets measure, one cut short or whose Data Object's
-// size is unset: for WMA v1 and v2 the frames ffmpeg decodes from them ([decodedFrames]), for the
-// other codecs, and a copy-protected stream, whose superframes are ciphertext, the span of the whole
-// packets ([packetSpan]). The length stays where neither is known.
-func (d *doc) packetLength(src core.ReaderAtSized, limit int64) error {
-	if frame := frameLen(d.formatTag, d.sampleRate); frame > 0 && !d.encrypted {
-		frames, ok, err := decodedFrames(src, d.dataStart, d.dataEnd, d.packetSize(), d.stream, d.reservoir, limit)
+// packetLength sets the length of a file its packets measure, one cut short, whose Data Object's size
+// is unset or that states another length than it plays: the samples a decoder makes of the frames they
+// hold ([doc.counter]), or, where those cannot be counted, the span of the whole packets
+// ([packetSpan]), of a cut WMA Lossless one the frames it holds whole ([doc.cutLossless]). The length
+// stays where neither is known.
+func (d *doc) packetLength(src core.ReaderAtSized, cut bool, limit int64) error {
+	if n := d.counter(); n != nil {
+		ok, err := wholeObjects(src, d.dataStart, d.dataEnd, d.packetSize(), d.stream, n.Reads(), limit, n.Packet)
 		if ok {
-			d.samples = uint64(frames) * uint64(frame)
-			d.duration = core.SamplesToDuration(d.samples, d.sampleRate)
+			d.setSamples(n.Samples())
 		}
 		return err
 	}
 	span, ok, err := packetSpan(src, d.dataStart, d.dataEnd, d.packetSize(), d.stream, int64(d.preroll/time.Millisecond), limit)
-	if ok {
+	switch {
+	case !ok:
+	case cut && d.formatTag == waveFormatWMALossless && !d.encrypted:
+		d.setSamples(d.cutLossless(span))
+	default:
 		d.duration = time.Duration(span) * time.Millisecond
 	}
 	return err
 }
 
-// decodedFrames is how many frames ffmpeg's WMA v1 or v2 decoder makes of the audio of stream in the
-// packets of size bytes each from start to end, the last cut short where end falls inside it. Each
-// media object the packets hold whole is a superframe, as every encoder writes them: of one frame,
-// or, with the bit reservoir, of the frames that start in it, which the low four bits of its first
-// byte count, the last of them finishing in the next superframe, so that the last superframe's never
-// does. The decoder skips the first two frames and flushes one more at the end. ok is false where the
-// packet size varies (size 0) or a whole packet cannot be read.
-func decodedFrames(src core.ReaderAtSized, start, end, size int64, stream byte, reservoir bool, limit int64) (frames int64, ok bool, err error) {
+// format is the audio stream's format as its frames are counted by.
+func (d *doc) format() frames.WMAFormat {
+	return frames.WMAFormat{Tag: d.formatTag, Rate: d.sampleRate, Channels: d.channels, Align: d.blockAlign, Extra: d.extra}
+}
+
+// counter returns the counter of the audio stream, nil where its frames cannot be told from its
+// packets ([frames.WMAFormat.Counter]), a copy-protected one's, which are ciphertext, among them.
+func (d *doc) counter() frames.WMA {
+	if d.encrypted {
+		return nil
+	}
+	return d.format().Counter()
+}
+
+// cutLossless is how many samples of a cut WMA Lossless stream, whose packets span ms milliseconds,
+// a decoder that plays whole frames makes. No length is stated ahead of a frame, but the packets'
+// times count the frames each begins; the last begun runs on past the cut. Windows decodes that many;
+// ffmpeg plays the last from the part the file holds too.
+func (d *doc) cutLossless(ms int64) int64 {
+	frame := float64(d.format().FrameLen())
+	begun := math.Round(float64(ms) * float64(d.sampleRate) / (1000 * frame))
+	return int64(max(0, begun-1) * frame)
+}
+
+// setSamples sets the length to n samples.
+func (d *doc) setSamples(n int64) {
+	d.samples = uint64(n)
+	d.duration = core.SamplesToDuration(d.samples, d.sampleRate)
+}
+
+// wholeObjects hands take each media object of stream that the packets of size bytes each from start
+// to end hold whole, in order, the last packet cut short where end falls inside it: those a
+// compressed payload carries, and those the others do, put together where fragments of one follow on
+// from each other. It hands on up to keep bytes of each, valid until take returns. ok is false where
+// the packet size varies (size 0) or a whole packet cannot be read. A packet, or an object put
+// together, over limit is refused.
+func wholeObjects(src core.ReaderAtSized, start, end, size int64, stream byte, keep int, limit int64, take func([]byte)) (ok bool, err error) {
 	if size <= 0 {
-		return 0, false, nil
+		return false, nil
 	}
 	n := min(size, max(0, end-start))
 	if err := bits.CheckAlloc(n, limit); err != nil {
-		return 0, false, err
+		return false, err
 	}
 	buf := make([]byte, n)
-	var superframes, counted int64
-	var head byte // the first byte of the superframe the packets are carrying
+	var object []byte // what is kept of the one the packets are carrying
+	held := int64(-1) // how much of it they have held, -1 for none
 	for at := start; at < end; at += size {
 		b := buf[:min(size, end-at)]
 		if ok, err := bits.FillWithin(src, b, at); !ok {
-			return 0, false, err
+			return false, err
 		}
 		p, ok := readPacket(b, size)
 		if !ok {
-			if int64(len(b)) < size {
-				break // the end of the file falls in the header
-			}
-			return 0, false, nil
+			// The end of the file may fall in the header.
+			return int64(len(b)) < size, nil
 		}
 		for _, q := range p.payloads {
-			switch {
-			case q.stream != stream:
-			case q.compressed:
-				superframes += int64(q.count)
-				counted += q.frames
-			default:
-				if q.off == 0 {
-					head = q.head
+			if q.stream != stream {
+				continue
+			}
+			if q.compressed {
+				for o := range q.objects {
+					take(o[:min(len(o), keep)])
 				}
-				if q.ends() {
-					superframes++
-					counted += int64(head & 0x0F)
+				continue
+			}
+			if q.off == 0 {
+				object, held = object[:0], 0
+			}
+			if held != int64(q.off) {
+				held = -1 // a fragment is missing
+				continue
+			}
+			held += int64(len(q.data))
+			if kept := min(len(q.data), keep-len(object)); kept > 0 {
+				if err := bits.CheckAlloc(int64(len(object)+kept), limit); err != nil {
+					return false, err
 				}
+				object = append(object, q.data[:kept]...)
+			}
+			if q.ends() {
+				take(object)
+				held = -1
 			}
 		}
 	}
-	out := superframes
-	if reservoir {
-		out = max(0, counted-1)
-	}
-	return max(0, out-1), true, nil
+	return true, nil
 }

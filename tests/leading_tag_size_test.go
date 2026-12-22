@@ -4344,3 +4344,19 @@ func TestParseResolvesAKeptStrayChainOnceMore(t *testing.T) {
 		t.Errorf("the parse made %d reads more than the stream alone, the chain's resolution %d; want it resolved twice at most", extra, walk.reads)
 	}
 }
+
+// A short MP3 joined to itself, as chapters are, behind a tag of a few bytes too many: the search
+// that places the stream looks for another behind the second copy, past the end of the file.
+func TestShortMP3JoinedToItselfBehindAnOverstatedTag(t *testing.T) {
+	src := readFixture(t, notagsMP3)
+	starts := mpegFrameStarts(src)
+	one := src[starts[1]:starts[61]] // 60 frames, 12.5 KB
+	lead := testfile.ID3v2(4, slices.Concat(testfile.TextFrame(4, "TIT2", strings.Repeat("T", 200)), testfile.TextFrame(4, "TPE1", "Band")))
+	want := mustParseBytes(t, slices.Concat(one, one)).Properties().First()
+	for _, over := range []int{0, 1, 50} {
+		doc := mustParseBytes(t, slices.Concat(declaring(lead, len(lead)-10+over), one, one))
+		if got := doc.Properties().First(); got != want || doc.Fields().Title == "" {
+			t.Errorf("%d bytes too many: %+v, title %q; want %+v", over, got, doc.Fields().Title, want)
+		}
+	}
+}

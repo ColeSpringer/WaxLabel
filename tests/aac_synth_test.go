@@ -42,7 +42,7 @@ func adtsStream(chanConfig, frames, payloadPerFrame int) []byte {
 
 // An ADTS file keeps an empty tag ahead of leading bytes as an MP3 does.
 func TestAACClearingTheLastFrameKeepsAHeaderAheadOfLeadingBytes(t *testing.T) {
-	emptiedTagCase(t, wl.FormatAAC, adtsStream(2, 20, 200))
+	emptiedTagCase(t, wl.FormatAAC, adtsStream(2, 20, 200), 8191)
 }
 
 func TestAACBareDetectAndCreateTags(t *testing.T) {

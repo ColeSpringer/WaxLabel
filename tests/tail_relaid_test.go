@@ -119,6 +119,49 @@ func TestTrailerRewriteThatMovesTheAudioIsReadOnly(t *testing.T) {
 	})
 }
 
+// A Musepack SV8 stream cut inside its first audio packet's header, trailing bytes behind its tag, is
+// read-only where those bytes, which a rewrite moves behind the stream, make that header none: it
+// would then read as holding no audio, where it reads as cut short. FuzzParse found it. Where they
+// leave it cut, or a packet ahead holds audio, an edit goes ahead.
+func TestTrailerRewriteThatLeavesNoAudioIsReadOnly(t *testing.T) {
+	const reason = "once a rewrite moves the trailing bytes ahead of the tags, the file would not read back " +
+		"(invalid data: the Musepack stream would hold no audio frames)"
+	sv8 := readFixture(t, sv8Stereo)
+	for _, c := range []struct {
+		name    string
+		cut     int
+		junk    byte
+		refused bool
+	}{
+		{"in the packet's length", 48, 0xA5, true},
+		{"ahead of its length", 47, 0xA5, true},
+		{"by bytes that leave it cut", 48, 0x7F, false},
+		{"in the second packet's length", 15_833, 0xA5, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			data := slices.Concat(sv8[:c.cut], apeTag(map[string]string{"Title": "Relaid"}), bytes.Repeat([]byte{c.junk}, 40))
+			doc := mustParseBytes(t, data)
+			if hasWarning(doc, wl.WarnNoAudioFrames) {
+				t.Fatalf("setup: warnings %v, want the stream read as audio", doc.Warnings())
+			}
+			caps := doc.Capabilities()
+			plan, err := doc.Edit().Set(tag.Title, "Edited").Prepare()
+			if c.refused {
+				if !caps.ReadOnly || !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), reason) {
+					t.Errorf("read-only %v, Prepare err = %v; want it refused: %s", caps.ReadOnly, err, reason)
+				}
+				return
+			}
+			if caps.ReadOnly || err != nil {
+				t.Fatalf("read-only for %v, Prepare err = %v; want it writable", caps.ReadOnlyReason(), err)
+			}
+			if got := mustParseBytes(t, applyToBytes(t, data, plan)).Fields().Title; got != "Edited" {
+				t.Errorf("title read back %q", got)
+			}
+		})
+	}
+}
+
 // A legacy strip removes the tags with trailing bytes behind them and joins those bytes to what lay
 // before the tags; where the audio would then read as other byte ranges than the strip plans, the
 // strip is refused at Prepare, lint leaves it out of the fix and no warning advises it. An edit that

@@ -832,12 +832,13 @@ func asfPackets(t *testing.T, b []byte) (start, size, count int) {
 }
 
 // A WMA cut short reads the frames ffmpeg decodes from the cut copy, wherever the cut falls: at a
-// packet boundary, or inside a packet, whose superframes before the cut are whole. WMA v1 and v2 read
-// it exactly: ffmpeg's own encodes, one frame a superframe, also where a video stream shares the
-// packets (ffmpeg's WMV) and where ffmpeg's muxer splits each superframe over packets smaller than it;
-// and Windows' encodes under the bit reservoir, as Windows writes them and as ffmpeg's muxer copies
-// them. WMA Lossless keeps the millisecond span of its whole packets, within 2 ms of what ffmpeg
-// decodes at a packet boundary (lossless24.wma's fifth packet ends at 370 ms, ffmpeg decodes 371.5).
+// packet boundary, or inside a packet, whose superframes before the cut are whole. ffmpeg's own
+// encodes hold one frame a superframe, also where a video stream shares the packets (ffmpeg's WMV)
+// and where ffmpeg's muxer splits each superframe over packets smaller than it; Windows' hold several
+// under the bit reservoir, as Windows writes them and as ffmpeg's muxer copies them. A packet of WMA
+// Pro or Voice holds one media object, so one cut inside a packet holds what it does at the packet's
+// start; ffmpeg's Voice decoder loses a superframe to the part of that packet, so the count wanted is
+// the one it decodes there. WMA Lossless is held to its packets ([TestWMAWholeFramesOfACut]).
 func TestDifferentialWMACut(t *testing.T) {
 	requireTool(t, "ffmpeg")
 	dir := t.TempDir()
@@ -851,58 +852,56 @@ func TestDifferentialWMACut(t *testing.T) {
 		name     string
 		data     []byte
 		channels int
-		exact    bool
+		single   bool // one media object fills each packet
 	}{
-		{"sample.wma", readFixture(t, sampleWMA), 2, true},
-		{"video.wmv", wmv, 1, true},
-		{"split over packets", split, 1, true},
-		{"windows-v2.wma", readFixture(t, windowsWMA), 2, true},
-		{"windows-v2.wma copied by ffmpeg", copied, 2, true},
-		{"lossless24.wma", readFixture(t, lossless24WMA), 2, false},
+		{"sample.wma", readFixture(t, sampleWMA), 2, false},
+		{"video.wmv", wmv, 1, false},
+		{"split over packets", split, 1, false},
+		{"windows-v2.wma", readFixture(t, windowsWMA), 2, false},
+		{"windows-v2.wma copied by ffmpeg", copied, 2, false},
+		{"wmapro.wma", readFixture(t, proWMA), 2, true},
+		{"wmavoice.wma", readFixture(t, voiceWMA), 1, true},
 	} {
-		start, size, count := asfPackets(t, c.data)
-		// Every packet of a short file, or 16 spread over a long one; boundaries alone for Lossless.
-		ins := []int{0}
-		if c.exact {
-			ins = append(ins, size/4, size/2, size*3/4, size-1)
-		}
-		for i := range min(count, 16) {
-			k := i * count / min(count, 16)
-			for _, in := range ins {
-				at := start + k*size + in
-				if at == start {
-					continue
-				}
-				cut := filepath.Join(dir, "cut.wma")
-				if err := os.WriteFile(cut, c.data[:at], 0o644); err != nil {
-					t.Fatal(err)
-				}
-				decoded := ffmpegDecodedSamples(t, cut, c.channels)
-				doc := mustParseFile(t, cut)
-				tr := doc.Properties().First()
-				if countWarnings(doc, wl.WarnTruncatedAudio) != 1 {
-					t.Errorf("%s cut %d bytes into packet %d: warnings %v, want one truncated-audio", c.name, in, k, doc.Warnings())
-				}
-				if c.exact {
-					if tr.TotalSamples != uint64(decoded) {
-						t.Errorf("%s cut %d bytes into packet %d: TotalSamples %d, want the %d ffmpeg decodes", c.name, in, k, tr.TotalSamples, decoded)
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			start, size, count := asfPackets(t, c.data)
+			ins := []int{0, size / 4, size / 2, size * 3 / 4}
+			if !c.single {
+				ins = append(ins, size-1)
+			}
+			cut := filepath.Join(t.TempDir(), "cut.wma")
+			for i := range min(count, 16) { // every packet of a short file, or 16 spread over a long one
+				k := i * count / min(count, 16)
+				decoded := 0
+				for _, in := range ins {
+					at := start + k*size + in
+					if at == start {
+						continue
 					}
-					continue
-				}
-				want := time.Duration(decoded) * time.Second / 44100
-				if got := tr.Duration; got <= 0 || (got-want).Abs() > 2*time.Millisecond {
-					t.Errorf("%s cut after %d packets: Duration %v; want within 2 ms of the %v ffmpeg decodes", c.name, k, got, want)
+					if err := os.WriteFile(cut, c.data[:at], 0o644); err != nil {
+						t.Fatal(err)
+					}
+					if !c.single || in == 0 {
+						decoded = ffmpegDecodedSamples(t, cut, c.channels)
+					}
+					doc := mustParseFile(t, cut)
+					if countWarnings(doc, wl.WarnTruncatedAudio) != 1 {
+						t.Errorf("cut %d bytes into packet %d: warnings %v, want one truncated-audio", in, k, doc.Warnings())
+					}
+					if got := doc.Properties().First().TotalSamples; got != uint64(decoded) {
+						t.Errorf("cut %d bytes into packet %d: TotalSamples %d, want the %d ffmpeg decodes", in, k, got, decoded)
+					}
 				}
 			}
-		}
+		})
 	}
 }
 
-// A WMA or WMV ffmpeg writes to a pipe, which it cannot seek back in to state its Data Object's size
-// and its play duration, reads the samples ffmpeg decodes, hashes as the file ffmpeg finishes, and
-// warns as that one does: WMA v1 and v2, WMVs whose Simple Index Object, an entry for each second of
-// video, is shorter and longer than a packet, and a stream copy of WMA Lossless, whose millisecond
-// span is within 2 ms of what ffmpeg decodes.
+// A WMA or WMV ffmpeg writes reads the samples ffmpeg decodes, in a file, whose play duration is not
+// what it plays, as in a pipe, which it cannot seek back in to state that and its Data Object's size;
+// the two hash and warn alike: WMA v1 and v2, WMVs whose Simple Index Object, an entry for each second
+// of video, is shorter and longer than a packet, and stream copies of Windows' WMA v2 and Pro, and of
+// WMA Lossless, whose millisecond span is within 2 ms of what ffmpeg decodes.
 func TestDifferentialWMAPipe(t *testing.T) {
 	requireTool(t, "ffmpeg")
 	dir := t.TempDir()
@@ -918,6 +917,9 @@ func TestDifferentialWMAPipe(t *testing.T) {
 			"-c:v", "wmv2", "-c:a", "wmav2"}, 1, true},
 		{"WMV, its index longer than a packet", "wmv", []string{"-f", "lavfi", "-i", "testsrc=duration=600:size=64x48:rate=5",
 			"-f", "lavfi", "-i", "sine=frequency=330:duration=600:sample_rate=22050", "-c:v", "wmv2", "-c:a", "wmav2", "-b:a", "32k"}, 1, true},
+		{"WMA v2 by Windows, copied", "wma", []string{"-i", windowsWMA, "-c", "copy"}, 2, true},
+		{"WMA Pro, copied", "wma", []string{"-i", proWMA, "-c", "copy"}, 2, true},
+		{"WMA Pro of a trimmed end, copied", "wma", []string{"-i", proTrimWMA, "-c", "copy"}, 2, true},
 		{"WMA Lossless, copied", "wma", []string{"-i", lossless24WMA, "-c", "copy"}, 2, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -931,13 +933,14 @@ func TestDifferentialWMAPipe(t *testing.T) {
 			if err := os.WriteFile(pipe, out, 0o644); err != nil {
 				t.Fatal(err)
 			}
-			doc := mustParseFile(t, pipe)
-			tr, decoded := doc.Properties().First(), ffmpegDecodedSamples(t, pipe, c.channels)
-			if c.exact && tr.TotalSamples != uint64(decoded) {
-				t.Errorf("TotalSamples %d, want the %d ffmpeg decodes", tr.TotalSamples, decoded)
-			}
-			if want := time.Duration(decoded) * time.Second / 44100; !c.exact && (tr.Duration <= 0 || (tr.Duration-want).Abs() > 2*time.Millisecond) {
-				t.Errorf("Duration %v; want within 2 ms of the %v ffmpeg decodes", tr.Duration, want)
+			doc, decoded := mustParseFile(t, pipe), ffmpegDecodedSamples(t, pipe, c.channels)
+			for path, tr := range map[string]wl.AudioTrack{"pipe": doc.Properties().First(), "file": mustParseFile(t, finished).Properties().First()} {
+				if c.exact && tr.TotalSamples != uint64(decoded) {
+					t.Errorf("%s: TotalSamples %d, want the %d ffmpeg decodes", path, tr.TotalSamples, decoded)
+				}
+				if want := time.Duration(decoded) * time.Second / 44100; !c.exact && (tr.Duration <= 0 || (tr.Duration-want).Abs() > 2*time.Millisecond) {
+					t.Errorf("%s: Duration %v; want within 2 ms of the %v ffmpeg decodes", path, tr.Duration, want)
+				}
 			}
 			if got, want := warningCodes(doc), warningCodes(mustParseFile(t, finished)); !slices.Equal(got, want) {
 				t.Errorf("warnings %v, want the finished file's %v", doc.Warnings(), want)

@@ -139,3 +139,34 @@ func TestMoovLevelGapRoundTripsTagEdit(t *testing.T) {
 		t.Errorf("re-parsed TITLE = %v (ok=%v), want [\"Round Trip\"]", v, ok)
 	}
 }
+
+// A trak the end of the file cuts stays where its media is whole, without what the cut leaves of the
+// rest, and goes where that is cut, so that none is read as a track with no media.
+func TestDropCutKeepsATrakOfWholeMedia(t *testing.T) {
+	atom := func(name string, cut bool, kids ...node) node {
+		return node{name: atomName(name), truncated: cut, children: kids}
+	}
+	whole := atom("trak", false, atom("mdia", false))
+	for name, c := range map[string]struct {
+		last node
+		want int // the atoms left of last, itself among them, 0 for none of it
+	}{
+		"cut in its udta's store": {atom("trak", true, atom("mdia", false),
+			atom("udta", true, atom("meta", true, atom("ilst", true, atom("covr", true))))), 5},
+		"cut behind its media": {atom("trak", true, atom("mdia", false)), 2},
+		"cut in its media":     {atom("trak", true, atom("tkhd", false), atom("mdia", true, atom("mdhd", false))), 0},
+		"cut ahead of it":      {atom("trak", true, atom("tkhd", true)), 0},
+	} {
+		var count func(node) int
+		count = func(n node) int {
+			total := 1
+			for _, k := range n.children {
+				total += count(k)
+			}
+			return total
+		}
+		if got := count(dropCut(atom("moov", true, whole, c.last))) - 3; got != c.want {
+			t.Errorf("%s: %d atoms of it left, want %d", name, got, c.want)
+		}
+	}
+}

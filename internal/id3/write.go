@@ -527,6 +527,8 @@ type FrontTagEdit struct {
 	// does not find it ([MovedOnRewrite]).
 	SrcTagLen, Gap int64
 	InFrame        bool
+	// Bare says the file reads alike with no tag ahead of the gap ([OpensWithoutFront]).
+	Bare bool
 	// The change flags and model counts feed the operation lines.
 	TagsChanged         bool
 	PicturesChanged     bool
@@ -543,9 +545,9 @@ type FrontTagEdit struct {
 // padding-only container, matching WAV/AIFF's len(frames)>0 chunk guard. Dropping the front
 // tag records an "ID3v2 removal" op, an ignored one ([Tag.Ignored]) too, and a tag written
 // where none, or only an ignored one, stood records its creation. When bytes sit between the
-// front tags and the first frame, a tag without frames is written all the same, padded as the
-// policy sizes any tag: the file would open with those bytes otherwise, and no longer read as
-// its format. Where it holds those bytes in a frame ([FrontTagEdit.InFrame]), that frame is a GEOB
+// front tags and the first frame and the file would no longer read as its format opening with them
+// ([FrontTagEdit.Bare]), a tag without frames is written all the same, padded as the policy sizes
+// any tag. Where it holds those bytes in a frame ([FrontTagEdit.InFrame]), that frame is a GEOB
 // whose object is those bytes, the tag's first in v2.4 and its last in v2.3 ([keptFirst]), padding
 // behind the frames, and the move is recorded with their count: of a true size and its frames and
 // padding reaching it, the tag is believed on the ordinary path, by the reading it is written in
@@ -561,11 +563,11 @@ func RenderFrontTag(e FrontTagEdit) FrontTag {
 	// written padding. The trigger is a reused tag region larger than the ID3v2 size field.
 	padSize, clamped := clampPadding(nonPad, e.Padding.ReuseOrTarget(e.SrcTagLen, nonPad))
 
-	if len(e.Frames) == 0 && !e.InFrame {
+	if len(e.Frames) == 0 && (!e.InFrame || e.Front == nil) {
 		var ft FrontTag
 		switch {
 		case e.Front == nil:
-		case e.Gap > 0:
+		case e.Gap > 0 && !e.Bare:
 			ft.Bytes, ft.Tag, ft.Padding = Render(e.Version, nil, int(padSize)), e.SrcTag.WithFrames(nil), padSize
 			if len(e.Front.Frames()) > 0 || e.Front.Ignored() != "" {
 				ft.Operations = []string{fmt.Sprintf("ID3v2 emptied (kept: %d byte(s) precede the first frame)", e.Gap)}

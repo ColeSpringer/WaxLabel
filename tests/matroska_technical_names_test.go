@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	wl "github.com/colespringer/waxlabel"
+	"github.com/colespringer/waxlabel/internal/testfile"
 	"github.com/colespringer/waxlabel/tag"
 )
 
@@ -71,5 +73,33 @@ func TestMatroskaTechnicalNameSetIsCleanNoOp(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// MakeMKV keeps the number of a disc's stream among a track's statistics as SOURCE_ID, which the
+// _STATISTICS_TAGS of their Tag lists: no tag of the file, kept by an edit and carried nowhere. One in a
+// Tag that does not list it is where the file came from, as any other tag there is one.
+func TestMatroskaListedStatisticIsNoTag(t *testing.T) {
+	statistics := testfile.TagGroup(1, testfile.SimpleTag("BPS", "116690"), testfile.SimpleTag("SOURCE_ID", "001100"), testfile.SimpleTag("ARTIST", "Band"),
+		testfile.SimpleTag("_STATISTICS_WRITING_APP", "MakeMKV v1.17.7"), testfile.SimpleTag("_STATISTICS_TAGS", "BPS DURATION SOURCE_ID"))
+	data := testfile.Matroska("matroska", "", testfile.El(testfile.IDTags, statistics))
+	doc := mustParseBytes(t, data)
+	if v, ok := doc.Get(tag.SourceID); ok {
+		t.Errorf("SOURCE_ID = %q, want the statistic no tag", v)
+	}
+	if v, _ := doc.Get(tag.Artist); !slices.Equal(v, []string{"Band"}) {
+		t.Errorf("ARTIST = %q, want it read beside the statistics", v)
+	}
+	plan, err := doc.Edit().Set(tag.Album, "A").Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := applyToBytes(t, data, plan); !bytes.Contains(out, testfile.SimpleTag("SOURCE_ID", "001100")) {
+		t.Error("an edit did not keep the statistic")
+	}
+
+	download := testfile.Matroska("matroska", "", testfile.El(testfile.IDTags, testfile.TagGroup(0, testfile.SimpleTag("SOURCE_ID", "XGaIRKVa9cM")), statistics))
+	if v, _ := mustParseBytes(t, download).Get(tag.SourceID); !slices.Equal(v, []string{"XGaIRKVa9cM"}) {
+		t.Errorf("SOURCE_ID = %q, want the file's own tag alone", v)
 	}
 }

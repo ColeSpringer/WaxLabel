@@ -506,11 +506,13 @@ type storesView struct {
 	numericGenre bool
 	// secondOnly names the keys read from the second store alone. A write leaves them there.
 	secondOnly map[tag.Key]bool
+	// trackCovers says the pictures are the sound track's own store's.
+	trackCovers bool
 }
 
-// viewStores reads the stores in order: the ilst written, the udta text atoms, the second store.
-// A value of a later one is promoted only for a key the ones before it do not hold: merging the
-// two would fold a disagreement into a multi-value the next write stores as one.
+// viewStores reads the stores in order: the ilst written, the udta text atoms, the second store, the
+// sound track's own. A value of a later one is promoted only for a key the ones before it do not
+// hold: merging the two would fold a disagreement into a multi-value the next write stores as one.
 func viewStores(d *doc) storesView {
 	var v storesView
 	v.contribs, v.all, v.pics, v.numericGenre = storeContribs(d.reading())
@@ -534,6 +536,14 @@ func viewStores(d *doc) storesView {
 		v.secondary = append(v.secondary, unread(all, read)...)
 		if len(v.pics) == 0 {
 			v.pics = pics
+		}
+	}
+	if d.trackStore != nil {
+		read, all, pics, _ := storeContribs(readItems(d.trackStore.items))
+		promote(read)
+		v.secondary = append(v.secondary, unread(all, read)...)
+		if len(v.pics) == 0 {
+			v.pics, v.trackCovers = pics, true
 		}
 	}
 	return v
@@ -574,7 +584,7 @@ func project(d *doc) (tags tag.TagSet, pics []core.Picture, families []core.Fami
 func invalidKeyWarnings(d *doc) []core.Warning {
 	var ws []core.Warning
 	seen := map[string]bool{}
-	for _, it := range slices.Concat(d.items, d.secondItems()) {
+	for _, it := range slices.Concat(d.items, d.secondItems(), d.trackItems()) {
 		// A keys item that holds no text shows under no key. Where that hides a value a key
 		// would show, the file says so; the other binary items a recorder writes are kept
 		// without a word.

@@ -348,10 +348,14 @@ type coverWrite struct {
 	fresh bool
 }
 
-// coverItemsToWrite resolves the covr ilst item(s) to emit past the fast path.
-func coverItemsToWrite(pics []core.Picture, parsed []item, picturesChanged bool) coverWrite {
+// coverItemsToWrite resolves the covr ilst item(s) to emit past the fast path. The sound track's own
+// come into the store written where they are the ones read.
+func coverItemsToWrite(d *doc, pics []core.Picture, picturesChanged bool) coverWrite {
 	if !picturesChanged {
-		return coverWrite{items: covrItems(parsed)}
+		if d.trackStore != nil && viewStores(d).trackCovers {
+			return coverWrite{items: covrItems(d.trackStore.items), fresh: true}
+		}
+		return coverWrite{items: covrItems(d.items)}
 	}
 	if len(pics) > 0 {
 		return coverWrite{items: []item{coverItem(pics)}, fresh: true}

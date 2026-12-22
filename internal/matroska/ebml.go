@@ -116,11 +116,8 @@ var level1IDs = map[uint64]bool{
 // maxIDLen is the longest element ID, in bytes (EBMLMaxIDLength).
 const maxIDLen = 4
 
-// TrackType values for video and audio streams.
-const (
-	trackTypeVideo = 1
-	trackTypeAudio = 2
-)
+// trackTypeAudio is the TrackType of an audio track.
+const trackTypeAudio = 2
 
 // maxElement caps how many bytes of a single leaf element this codec reads into memory
 // (tag strings, attachment metadata, cover art).
@@ -148,7 +145,13 @@ func readVINT(src core.ReaderAtSized, off, end, limit int64, keepMarker bool) (v
 	// One read of up to 8 bytes (a VINT's max length) instead of a first-byte read
 	// followed by a second for the rest.
 	want := min(end-off, 8)
-	buf, err := bits.ReadSlice(src, off, want, limit)
+	var buf []byte
+	if w, ok := src.(*window); ok { // read for every block of a file
+		buf = w.vint[:want]
+		err = bits.ReadInto(w, buf, off, limit)
+	} else {
+		buf, err = bits.ReadSlice(src, off, want, limit)
+	}
 	if err != nil {
 		return 0, 0, false, false, bits.Fatal(err)
 	}

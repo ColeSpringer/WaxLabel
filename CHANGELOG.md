@@ -2,6 +2,63 @@
 
 All notable changes to this project are documented here.
 
+## [1.14.0]
+
+### Fixed
+
+- An MP3 or ADTS AAC file that opens inside a frame, as a rip of an Icecast stream does, reads from
+  its first whole frame, four or more following one another, and warns `leading-bytes`; it was
+  `unsupported-format`. A write keeps the bytes ahead of it.
+- An archive or compressed file that stores an Ogg file as it is, a tar, zip, 7z, RAR, cpio, gzip,
+  xz, zstd, lz4 or lzop, is `unsupported-format`; it read as that file, and an edit broke it.
+- An MP3 of under 16 KB joined to itself, behind an ID3v2 tag that declares a few bytes more than it
+  holds, reads; the parse panicked.
+- A WMA Pro, Lossless or Voice file cut short counts the frames it holds whole: Pro and Voice as
+  ffmpeg decodes them, Lossless as Windows does, a frame fewer. 1.13.1 read the span of its packets,
+  0.74 s where 0.56 s plays. A Pro or Voice copy ffmpeg writes to a pipe is counted too.
+- A WMA whose format sits in a WAVEFORMATEXTENSIBLE, as `ffmpeg -c copy` writes a 5.1 or 96 kHz
+  one, reads as WMA Pro or Lossless; it read `PCM (extensible)`.
+- A WMA file ffmpeg wrote reads the length its frames play, as `ffmpeg -c copy` states one up to
+  0.65 s off. So does any WMA Pro or Voice file, as Windows states up to 48 ms more than its own
+  decoder plays of Pro.
+- A Matroska or WebM movie's audio is counted by its frames, as an audio-only file's is. It was
+  measured by its blocks' times, which put Vorbis and PCM some 20 samples off and took the gaps
+  where `mkvmerge` or ffmpeg's concat joined two parts for audio, up to 0.16 s.
+- TrueHD, MLP, ALAC, WavPack and WMA tracks in Matroska are counted by their frames too, and one
+  nothing counts, as TTA, ends with its last block where another track shares the file. In a movie
+  all of them read the movie's length; alone, ALAC that mkvmerge wrote read up to a frame long and
+  WMA up to 0.65 s off. A WMA track shows its codec, `WMA v2`, where it showed `MS/ACM`.
+- MakeMKV's `SOURCE_ID`, which it lists among a track's statistics, no longer reads as the file's.
+- A Matroska copy ffmpeg makes from the middle of a DVD or TV recording no longer counts its first
+  packet, the rest of a frame, which decoders drop; MP2, MP3, AC-3 and DTS read a frame long.
+- A Matroska file with its Tracks behind the clusters, where mkvpropedit moves them when an edit
+  outgrows their space, is counted by its frames; it read the Segment's Duration.
+- A Musepack SV8 file cut in a packet's header, with other bytes behind its tag, is read-only where
+  a rewrite would leave it reading as no audio; `plan` accepted an edit that `set` then refused.
+- An M4A that GStreamer's mp4mux or qtmux wrote reads its tags and cover, which lie in the sound
+  track, for whatever the movie's own stores lack; it read none. A write moves them to the movie's
+  store, where other players look, and leaves none in the track; where the two disagreed, the
+  movie's value stays and the write warns `duplicate-tag-block-dropped`.
+- Such an M4A cut inside those tags, as a partial download that ends in the cover, reads its samples
+  and the items ahead of the cut and is read-only, warning `truncated-audio`; it read
+  `invalid-data`.
+
+### Changed
+
+- `copy` leaves out what tools stamp about the file they wrote: mp3gain's `MP3GAIN_*`, the
+  ReplayGain reference loudness and ranges, opusenc's `ENCODER_OPTIONS`, FLAC's
+  `WAVEFORMATEXTENSIBLE_CHANNEL_MASK`, an ID3v2 tag's `TLEN`, the version and loudness stamps of
+  Windows' WMA encoders, and what ffmpeg carries off a file it converts: an MP4's `ITUNSMPB`,
+  `ITUNNORM`, `ENCODING PARAMS`, brand, `HANDLER_NAME`, `VENDOR_ID` and `COM.ANDROID.VERSION`, and a
+  Matroska track's `BPS`, `DURATION`, `NUMBER_OF_*` and `_STATISTICS_*`.
+- A WMA file whose frames are counted is read through, not its header alone: an 8 MB song takes
+  about 10 ms from an SSD.
+- Reading a Matroska or WebM movie walks every cluster, not the first and last: from an SSD, not in
+  the page cache, a 2 GB movie takes 0.5 to 2 s and a 46 GB remux 35 s, where they took 0.2 and 2 s.
+  It takes no more memory.
+- Clearing the last tag of an MP3 or ADTS file whose audio opens inside a frame removes its ID3v2
+  tag, where an empty one stayed.
+
 ## [1.13.1]
 
 ### Fixed

@@ -15,6 +15,7 @@ import (
 	"unicode/utf16"
 
 	wl "github.com/colespringer/waxlabel"
+	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/testfile"
 	"github.com/colespringer/waxlabel/tag"
 	"github.com/colespringer/waxlabel/waxerr"
@@ -32,6 +33,23 @@ const (
 	// ASF fixtures, copied here because ffmpeg cannot write the bit reservoir, under which a
 	// superframe holds several frames and the last runs on into the next one.
 	windowsWMA = "../testdata/windows-v2.wma"
+	// proWMA and voiceWMA are Windows' own WMA Pro and WMA Voice encoders over synthesized signals,
+	// as ffmpeg encodes neither. The sources:
+	//
+	//	ffmpeg -f lavfi -i anoisesrc=seed=3:a=0.3:r=32000:d=1.6 -af lowpass=f=11000 -ac 2 pro.wav
+	//	ffmpeg -f lavfi -i "aevalsrc=0.5*sin(2*PI*300*t)*lt(t\,1)+0.4*(random(0)-0.5)*between(t\,1\,2):s=16000:d=3.4" voice.wav
+	//
+	// Under powershell.exe, Windows.Media.Transcoding.MediaTranscoder makes the first at 32 kbit/s,
+	// subtype Wma9 (a frame's length runs over from one packet into the next), and the speech encoder
+	// WMSPDMOE.DLL behind a Media Foundation sink writer the second at 12 kbit/s (superframes that end
+	// with their packet and that run over).
+	proWMA   = "../testdata/wmapro.wma"
+	voiceWMA = "../testdata/wmavoice.wma"
+	// proTrimWMA is made as proWMA from a source that is no whole count of frames, 0.35 s, so its last
+	// frame states what it is padded with.
+	//
+	//	ffmpeg -f lavfi -i "aevalsrc=0.3*sin(2*PI*(300+400*t)*t)+0.25*(random(0)-0.5)*gt(mod(t\,0.7)\,0.3):s=32000:d=0.35" -ac 2 trim.wav
+	proTrimWMA = "../testdata/wmapro-trim.wma"
 )
 
 // ASF synthesis. ffmpeg writes WMA, but not the WM/Picture descriptor or the Metadata Library
@@ -324,7 +342,7 @@ func TestWMACutReadsItsWholeSuperframes(t *testing.T) {
 		{"1000 bytes into the first packet", data, sampleWMAPackets + 1000, 0},
 		{"1700 bytes into the first packet", data, sampleWMAPackets + 1700, 2048},
 		{"a variable packet size", variable, sampleWMAPackets + 5*sampleWMAPacketLen, 66150},
-		{"whole", data, len(data), 66150},
+		{"whole", data, len(data), 65536},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			doc := mustParseBytes(t, c.file[:c.at])
@@ -343,6 +361,47 @@ func TestWMACutReadsItsWholeSuperframes(t *testing.T) {
 				t.Errorf("native view %+v, want the %d bytes of packets the file holds", doc.Native().Describe(), c.at-sampleWMAPackets)
 			}
 		})
+	}
+}
+
+// asfFileID sets the File ID of b's File Properties to id.
+func asfFileID(b []byte, id byte) []byte {
+	b = slices.Clone(b)
+	props, _ := hexBytes(guidFilePropsHex)
+	at := bytes.Index(b, props) + 24
+	copy(b[at:], bytes.Repeat([]byte{id}, 16))
+	return b
+}
+
+// A whole WMA is as long as Windows plays it. Its encoder states in the header what its decoder makes
+// of WMA v1 and v2, whose frames do not say how much of the last one plays, and of WMA Lossless; WMA Pro
+// and Voice play what their frames say, which for Pro its header overstates by up to a frame. ffmpeg's
+// muxer, known by the File ID it leaves zero, states the time its last packet ends at, which no decoder
+// plays, so there the frames count for v1 and v2 too. Measured with Media Foundation under powershell.exe
+// and ffmpeg, which plays the same but a quarter frame less of windows-v2.wma's kind, and 320 samples
+// more of wmavoice.wma, its last superframe whole.
+func TestWMAWholeFileLength(t *testing.T) {
+	v2, sample := readFixture(t, windowsWMA), readFixture(t, sampleWMA)
+	for _, c := range []struct {
+		name    string
+		data    []byte
+		samples uint64
+	}{
+		{"WMA v2 by ffmpeg", sample, 65536},
+		{"WMA v2 by ffmpeg, 1 s", readFixture(t, notagsWMA), 43008},
+		{"WMA v2 by Windows, 6036 ms", v2, 266187},
+		{"WMA Pro", readFixture(t, proWMA), 51200},
+		{"WMA Pro, its last frame trimmed", readFixture(t, proTrimWMA), 10688},
+		{"WMA Voice", readFixture(t, voiceWMA), 54400},
+		{"WMA Lossless, 370 ms", readFixture(t, lossless24WMA), 16317},
+		{"a header of ffmpeg's muxer on Windows' packets", asfFileID(v2, 0), 266240},
+		{"a header of Windows' on ffmpeg's packets", asfFileID(sample, 0x5A), 66150},
+	} {
+		doc := mustParseBytes(t, c.data)
+		tr := doc.Properties().First()
+		if tr.TotalSamples != c.samples || hasWarning(doc, wl.WarnTruncatedAudio) {
+			t.Errorf("%s: %d samples, %v, warnings %v; want %d", c.name, tr.TotalSamples, tr.Duration, doc.Warnings(), c.samples)
+		}
 	}
 }
 
@@ -408,6 +467,46 @@ func TestWMAWindowsCut(t *testing.T) {
 				t.Errorf("warnings %v, want one truncated-audio", doc.Warnings())
 			}
 		})
+	}
+}
+
+// A WMA Pro, Voice or Lossless file cut short reads the frames it holds whole: as many at each packet
+// boundary as follow from its packets, and between two as at the first. ffmpeg decodes the same of
+// WMA Pro and Voice ([TestDifferentialWMACut]). Of lossless24.wma it decodes a frame of 2048 samples
+// more at each boundary, 4096, 6144, 8192, 14336 and 16384, playing the last frame begun from the
+// part the cut left; Windows' own decoder (Media Foundation, under powershell.exe) gives the counts
+// here.
+//
+// Cut in the byte of padding behind its last packet's object, wmavoice.wma holds its last superframe
+// too, which states that it plays 160 samples of its 480: 54400, as Windows decodes the whole file.
+func TestWMAWholeFramesOfACut(t *testing.T) {
+	voice := readFixture(t, voiceWMA)
+	if got := mustParseBytes(t, voice[:1727+12*479-1]).Properties().First().TotalSamples; got != 54400 {
+		t.Errorf("%s cut in its last byte of padding: %d samples, want 54400", voiceWMA, got)
+	}
+	for _, c := range []struct {
+		path             string
+		start, size, per int
+		frames           []uint64
+	}{
+		{proWMA, 1699, 1565, 2048, []uint64{0, 2, 5, 9, 13, 16, 20}},
+		{voiceWMA, 1727, 479, 480, []uint64{0, 5, 10, 16, 21, 27, 32, 52, 73, 90, 100, 110}},
+		{lossless24WMA, 5039, 13406, 2048, []uint64{0, 1, 2, 3, 6, 7}},
+	} {
+		data := readFixture(t, c.path)
+		for k, frames := range c.frames {
+			for _, in := range []int{0, 1, c.size / 2, c.size - 100} {
+				doc := mustParseBytes(t, data[:c.start+k*c.size+in])
+				tr := doc.Properties().First()
+				want := frames * uint64(c.per)
+				if d := core.SamplesToDuration(want, tr.SampleRate); tr.TotalSamples != want || tr.Duration != d {
+					t.Errorf("%s cut %d bytes into packet %d: %d samples in %v, want %d in %v", c.path, in, k, tr.TotalSamples, tr.Duration, want, d)
+				}
+				if k > 0 && (countWarnings(doc, wl.WarnTruncatedAudio) != 1 || hasWarning(doc, wl.WarnNoAudioFrames)) {
+					t.Errorf("%s cut %d bytes into packet %d: warnings %v, want one truncated-audio", c.path, in, k, doc.Warnings())
+				}
+			}
+		}
 	}
 }
 
@@ -772,6 +871,56 @@ func TestWMACodecVariantsAllRead(t *testing.T) {
 		if got := doc.Fields().Title; got != "T" {
 			t.Errorf("format tag %#04x: title = %q", c.tag, got)
 		}
+	}
+}
+
+// asfExtensible is a WAVEFORMATEXTENSIBLE structure as ffmpeg's ASF muxer writes one, for more than
+// two channels or a rate over 48 kHz: the depth, the channel mask and the codec's GUID, its tag in
+// the first word, then the codec's own extra bytes.
+func asfExtensible(codec, channels uint16, rate uint32, bits uint16, extra []byte) []byte {
+	b := binary.LittleEndian.AppendUint16(nil, bits)
+	b = binary.LittleEndian.AppendUint32(b, 0x3F)
+	b = binary.LittleEndian.AppendUint16(b, codec)
+	b = append(b, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71)
+	return asfWaveFormatEx(0xFFFE, channels, rate, bits, append(b, extra...))
+}
+
+// A multichannel or high-rate WMA ffmpeg copies names its codec in a WAVEFORMATEXTENSIBLE structure,
+// behind which the codec's extra bytes follow: it reads as the codec it is, a cut one's frames
+// counted, and hashes by the structure as stored. PCM in one stays as it was named.
+func TestWMAInAnExtensibleStructure(t *testing.T) {
+	for _, c := range []struct {
+		tag   uint16
+		name  string
+		extra []byte
+		depth int
+	}{
+		{0x0162, "WMA Pro", nil, 16},
+		{0x0163, "WMA Lossless", asfLosslessExtra(24), 24},
+		{0x0001, "PCM (extensible)", nil, 16},
+	} {
+		w := asfExtensible(c.tag, 6, 44100, 16, c.extra)
+		tr := mustParseBytes(t, asfFile(asfStreamPropertiesRaw(w), asfContentDescription("T", "", "", "", ""))).Properties().First()
+		if tr.Codec != c.name || tr.BitsPerSample != c.depth || tr.Channels != 6 {
+			t.Errorf("%#04x: %q, %d bits, %d channels; want %q, %d, 6", c.tag, tr.Codec, tr.BitsPerSample, tr.Channels, c.name, c.depth)
+		}
+	}
+
+	// wmapro.wma with its structure rewritten so, cut after four packets.
+	data := readFixture(t, proWMA)
+	at := bytes.Index(data, []byte{0x62, 0x01, 0x02, 0x00, 0x00, 0x7D, 0x00, 0x00}) // the tag, 2 channels, 32 kHz
+	w := data[at : at+18+int(binary.LittleEndian.Uint16(data[at+16:]))]
+	wrapped := asfExtensible(0x0162, 2, 32000, 16, w[18:])
+	copy(wrapped[8:14], w[8:14]) // the byte rate and block align
+	out := slices.Concat(data[:at], wrapped, data[at+len(w):])
+	grown := len(wrapped) - len(w)
+	stream := at - 54 - 24 // the Stream Properties object, its body holding 54 bytes ahead of the structure
+	for _, field := range []int{16, stream + 16, stream + 24 + 40} {
+		binary.LittleEndian.PutUint32(out[field:], binary.LittleEndian.Uint32(out[field:])+uint32(grown))
+	}
+	doc := mustParseBytes(t, out[:1699+grown+4*1565])
+	if tr := doc.Properties().First(); tr.Codec != "WMA Pro" || tr.TotalSamples != 13*2048 {
+		t.Errorf("cut: %s, %d samples; want WMA Pro and the %d its packets hold", tr.Codec, tr.TotalSamples, 13*2048)
 	}
 }
 

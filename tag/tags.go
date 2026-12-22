@@ -776,6 +776,65 @@ var r128GainKeys = map[Key]bool{
 // IsR128GainKey reports whether k is one of the Opus R128 loudness keys.
 func IsR128GainKey(k Key) bool { return r128GainKeys[k] }
 
+// fileStampKeys are custom keys tools leave about the file itself: how loud and how long it measured,
+// how it was encoded, and what the file it was converted from said of its container. No value check
+// applies to them.
+var fileStampKeys = map[Key]bool{
+	// mp3gain, metaflac and loudgain, beside the gains.
+	"MP3GAIN_MINMAX":                true,
+	"MP3GAIN_ALBUM_MINMAX":          true,
+	"MP3GAIN_UNDO":                  true,
+	"REPLAYGAIN_REFERENCE_LOUDNESS": true,
+	"REPLAYGAIN_TRACK_RANGE":        true,
+	"REPLAYGAIN_ALBUM_RANGE":        true,
+	// opusenc; flac and ffmpeg on multichannel FLAC.
+	"ENCODER_OPTIONS":                   true,
+	"WAVEFORMATEXTENSIBLE_CHANNEL_MASK": true,
+	// What ffmpeg copies off an MP4 into any other format, Matroska spelling a space otherwise.
+	"ITUNSMPB":          true,
+	"ITUNNORM":          true,
+	"ENCODING PARAMS":   true,
+	"ENCODING_PARAMS":   true,
+	"MAJOR_BRAND":       true,
+	"MINOR_VERSION":     true,
+	"COMPATIBLE_BRANDS": true,
+	"HANDLER_NAME":      true,
+	"VENDOR_ID":         true,
+	// Android's MP4 muxer.
+	"COM.ANDROID.VERSION": true,
+	// The length an ID3v2 tag states.
+	"TLEN": true,
+	// Windows' WMA encoders, in the file and as ffmpeg copies them off it.
+	"MEDIAFOUNDATIONVERSION":    true,
+	"ISVBR":                     true,
+	"WMFSDKVERSION":             true,
+	"WMFSDKNEEDED":              true,
+	"DEVICECONFORMANCETEMPLATE": true,
+	"WMADRCPEAKREFERENCE":       true,
+	"WMADRCPEAKTARGET":          true,
+	"WMADRCAVERAGEREFERENCE":    true,
+	"WMADRCAVERAGETARGET":       true,
+	"WM/WMADRCPEAKREFERENCE":    true,
+	"WM/WMADRCPEAKTARGET":       true,
+	"WM/WMADRCAVERAGEREFERENCE": true,
+	"WM/WMADRCAVERAGETARGET":    true,
+}
+
+// isTrackStatistic reports whether k is one of the statistics mkvmerge, MakeMKV and ffmpeg keep of a
+// Matroska track, which ffmpeg copies into any other format, with "-eng" behind the name where the
+// writer gave it that language, as older mkvmerge and MakeMKV do. MakeMKV's SOURCE_ID counts only
+// so: the plain name is [SourceID], where a download came from.
+func isTrackStatistic(k Key) bool {
+	name, eng := strings.CutSuffix(string(k), "-ENG")
+	switch name {
+	case "BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES":
+		return true
+	case "SOURCE_ID":
+		return eng
+	}
+	return strings.HasPrefix(name, "_STATISTICS_")
+}
+
 // IsMediaTypeKey reports whether k is the MEDIATYPE (iTunes stik media-kind) key,
 // whose value is a non-negative integer.
 func IsMediaTypeKey(k Key) bool { return k == MediaType }
@@ -890,9 +949,9 @@ func IsMP4CanonicalKey(k Key) bool { return k.NumberPair() || IsMP4IntKey(k) || 
 func IsReplayGainKey(k Key) bool { return replayGainKeys[k] }
 
 // ownAudioEncodingKeys describes values tied to this file's encoded audio: encoder stamps,
-// encoding history, and sample fingerprints. The ReplayGain and Opus R128 loudness keys are
-// included through replayGainKeys and r128GainKeys. ACOUSTID_ID is omitted because it
-// identifies the recording rather than this file's samples.
+// encoding history, and sample fingerprints. The loudness keys and the tools' other stamps are
+// included through replayGainKeys, r128GainKeys, fileStampKeys and isTrackStatistic. ACOUSTID_ID is
+// omitted because it identifies the recording rather than this file's samples.
 var ownAudioEncodingKeys = map[Key]bool{
 	Encoder:             true,
 	EncodedBy:           true,
@@ -900,11 +959,11 @@ var ownAudioEncodingKeys = map[Key]bool{
 	AcoustIDFingerprint: true,
 }
 
-// DescribesOwnAudio reports whether the key's value describes this file's own audio rather
-// than portable metadata about the work. Metadata-only transfers exclude such values so
-// destination files keep their own encoder, gain, and fingerprint data.
+// DescribesOwnAudio reports whether the key's value describes this file, its audio or the
+// container it came from, rather than portable metadata about the work. Metadata-only transfers
+// exclude such values so destination files keep their own encoder, gain, and fingerprint data.
 func (k Key) DescribesOwnAudio() bool {
-	return ownAudioEncodingKeys[k] || replayGainKeys[k] || r128GainKeys[k]
+	return ownAudioEncodingKeys[k] || replayGainKeys[k] || r128GainKeys[k] || fileStampKeys[k] || isTrackStatistic(k)
 }
 
 // ValidMediaTypeValue reports whether v is a value the MEDIATYPE (iTunes stik media kind) key

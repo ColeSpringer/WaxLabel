@@ -79,7 +79,7 @@ func (Codec) Plan(ctx context.Context, base, edited *core.Media, opts core.Write
 		}, wopts)
 	edit := id3.FrontTagEdit{
 		SrcTag: srcTag, Front: d.id3, Version: version, Frames: newFrames, Info: info, Padding: opts.Padding,
-		SrcTagLen: d.id3Len, Gap: d.firstFrameOff - d.frontEnd, InFrame: d.inFrame,
+		SrcTagLen: d.id3Len, Gap: d.firstFrameOff - d.frontEnd, InFrame: d.inFrame, Bare: d.bare,
 		TagsChanged:     tagsChanged,
 		PicturesChanged: picturesChanged, Pictures: len(edited.Pictures),
 		ChaptersChanged: chaptersChanged, Chapters: len(edited.Chapters),

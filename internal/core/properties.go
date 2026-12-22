@@ -200,14 +200,14 @@ func (p Properties) First() AudioTrack {
 // where they trim it; an Opus track's less the larger of that media time and its pre-skip, the
 // pre-skip taken less what its first samples' durations already leave out of their packets; with
 // no edit that plays media, another's less the delay of its first iTunSMPB item, capped at that
-// item's original length. A Matroska track's, in a file with no video track of more than one frame,
-// is its frames' samples less CodecDelay and every DiscardPadding; beside such a track, or of a
-// codec whose frames are not counted, it runs from its first block to where its last ends, the span
-// between them rounded to whole frames where each of the codec's frames holds one count, or to
-// Opus's 2.5 ms. A chained Ogg file's is its links' added up, each at the rate of the first that
-// holds audio, rounded up. A WavPack, Monkey's Audio or ASF file cut short of what its header
-// states is its whole blocks, frames or packets; a cut WMA v1 or v2 file's, the whole frames
-// nearest its packets' span.
+// item's original length. A Matroska track's is its frames' samples less CodecDelay and every
+// DiscardPadding, or, where its codec's frames cannot be counted, runs from its first block to where
+// its last ends. A chained Ogg file's is its links' added up, each at the rate of the first that
+// holds audio, rounded up. A WavPack, Monkey's Audio or WMA file cut short of what its header
+// states is the whole blocks or frames it holds, or what its whole packets span where a WMA's
+// frames cannot be told from them. A whole WMA's is what its header states, but its frames' samples
+// for WMA Pro and Voice, and for WMA v1 and v2 where ffmpeg's muxer wrote it, which states the time
+// its last packet ends at.
 //
 // MP3 streams whose headers are vouched for are measured from header to header, a few reads each,
 // so a join is seen where a header's byte count ends at another stream. So:

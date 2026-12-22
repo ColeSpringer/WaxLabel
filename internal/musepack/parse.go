@@ -54,16 +54,31 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d.header = h
 
 	// The tags start past the stream header. An SV8 stream's packet walk places its end and its
-	// chapters: the walk over the file, which is asked first, not over a layout a rewrite leaves.
+	// chapters and counts its samples: the walk over the file, which is asked first, not over a layout
+	// a rewrite leaves. One where the stream would read as holding no audio, as the file's does not,
+	// would not read back.
+	total, trim, cut := h.totalSamples, h.trim, false
 	var end tail.AudioEnd
 	packets, walked := walk{end: -1, chapters: -1, capAt: -1, last: -1}, false
 	if h.streamVersion == 8 {
 		end = func(src core.ReaderAtSized, boundary int64) (int64, error) {
 			w, err := walkPackets(ctx, src, d.streamAt, boundary, limit, opts.Limits.MaxElements)
-			if !walked {
-				packets, walked = w, true
+			if err != nil {
+				return 0, err
 			}
-			return w.end, err
+			n := h.totalSamples
+			if !w.whole && !w.capped {
+				if n, err = sv8Played(ctx, src, h, w, limit); err != nil {
+					return 0, err
+				}
+			}
+			switch {
+			case !walked:
+				packets, total, walked = w, n, true
+			case n == 0 && !w.cut && (total > 0 || packets.cut):
+				return 0, fmt.Errorf("%w: the Musepack stream would hold no audio frames", waxerr.ErrInvalidData)
+			}
+			return w.end, nil
 		}
 	}
 	if d.trailer, err = tail.ScanTrailer(src, size, d.streamAt, d.streamAt+h.headerLen, limit, opts.Limits.MaxElements, end); err != nil {
@@ -94,9 +109,7 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	d.strayRead = read
 	warnings = append(warnings, projected...)
 
-	total, trim, cut := h.totalSamples, h.trim, false
-	switch {
-	case h.streamVersion == 7:
+	if h.streamVersion == 7 {
 		counted := total / frameSamples
 		frames, err := sv7Frames(ctx, src, d.streamAt, d.trailer.Start, int64(counted), limit)
 		if err != nil {
@@ -112,10 +125,6 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 				warnings = core.Warn(warnings, core.WarnTruncatedAudio, fmt.Sprintf(
 					"the Musepack SV7 header counts %d frames, but the stream holds %d; file may be truncated", counted, frames))
 			}
-		}
-	case walked && !packets.whole && !packets.capped:
-		if total, err = sv8Played(ctx, src, h, packets, limit); err != nil {
-			return nil, err
 		}
 	}
 	if packets.cut {

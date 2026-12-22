@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/colespringer/waxlabel/internal/bits"
@@ -370,12 +371,28 @@ type UnitSpanner interface {
 	UnitSpan(head []byte) int
 }
 
+// InsideOpener is a [Chainer] a recording can open inside a unit of, as one of a radio stream opens
+// wherever the server had got to: LongestUnit is the length of the longest unit the stream window
+// opens with can hold, 0 for a stream no recording opens inside; EndsUnits reports whether rest, the
+// last bytes of a stream and too few to show how long the unit they open with is, are units of that
+// stream to their end, which may cut the last one short, in its header too; and StreamEnd is where the
+// stream of src that starts at from or behind it ends, ahead of the tags put behind it.
+type InsideOpener interface {
+	Resyncer
+	Chainer
+	LongestUnit(window []byte) int
+	EndsUnits(window, rest []byte) bool
+	StreamEnd(src ReaderAtSized, from, limit int64) (int64, error)
+}
+
 // LeadingChain is the chain of tags a file opens with: the tags in file order, where the chain ends
 // (0 with no tag), the sniff window there, the reader that resolved it, and the stream the last
 // search through a tag counted as the audio, at stream, of codec (nil with none), with the
 // earliest unit of that stream the search met, first, at stream or ahead of it
-// ([streamSearch.firstOf]). capped is the first refusal a walk of a tag's frames met under the
-// limits.
+// ([streamSearch.firstOf]); with no tag, that is the stream the file opens inside a unit of
+// ([opensInside]). Where no search counted one, found is the codec whose stream detection found
+// behind the tags, at foundAt ([LeadingChain.behind]). capped is the first refusal a walk of a tag's
+// frames met under the limits.
 type LeadingChain struct {
 	Tags          []LeadingSpan
 	End           int64
@@ -383,6 +400,8 @@ type LeadingChain struct {
 	tags          LeadingTags
 	stream, first int64
 	codec         Codec
+	found         Codec
+	foundAt       int64
 	capped        error
 }
 
@@ -394,11 +413,13 @@ func (l LeadingChain) Capped() error { return l.capped }
 // DetectLeading picks the codec for src from its first [SniffWindow] bytes. Behind leading tags,
 // chained as [ResolveLeading] resolves them, the inner format wins: the stream the resolution of a
 // tag's size found, else the one found where the tags end or behind them ([LeadingChain.behind]).
-// No inner stream keeps the outer codec. When no codec knows the first bytes, a [StartResyncer] may
-// still confirm its stream within [ResyncWindow] of the start. A window over the limit is refused,
-// and a window read that fails inside src is an error, classified as [bits.FillWithin] classifies
-// it; ok is false with no error when no format matches. The chain it resolved is returned for the
-// parse of src to take ([ParseOptions.Leading]), nil where it resolved none.
+// No inner stream keeps the outer codec. When no codec knows the first bytes and they open no archive
+// ([holdsFiles]), a [StartResyncer] may still confirm its stream within [ResyncWindow] of the start,
+// and else the file may open inside a unit of a stream ([opensInside]), as it may where the bytes it
+// opens with look like a unit's header ([LeadingChain.opensOnRest]). A window over the limit is
+// refused, and a window read that fails inside src is an error, classified as [bits.FillWithin]
+// classifies it; ok is false with no error when no format matches. The chain it resolved is returned
+// for the parse of src to take ([ParseOptions.Leading]), nil where it resolved none.
 func DetectLeading(src ReaderAtSized, tags LeadingTags) (Codec, *LeadingChain, bool, error) {
 	header, err := readWindow(src, 0, SniffWindow)
 	if err != nil {
@@ -406,45 +427,212 @@ func DetectLeading(src ReaderAtSized, tags LeadingTags) (Codec, *LeadingChain, b
 	}
 	outer, ok := Detect(header)
 	if !ok {
+		if holdsFiles(header) {
+			return nil, nil, false, nil
+		}
 		var checksummed []Codec
 		for _, c := range registry {
 			if _, ok := c.(StartResyncer); ok {
 				checksummed = append(checksummed, c)
 			}
 		}
-		c, _, ok, err := resync(src, 0, checksummed)
-		return c, nil, ok, err
+		window, err := readWindow(src, 0, ResyncWindow)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		if c, _, ok := nearestSync(window, checksummed); ok {
+			return c, nil, true, nil
+		}
+		c, at, ok, err := opensInside(src, 0, window, tags.Limits().MaxAllocBytes, registry)
+		if err != nil || !ok {
+			return nil, nil, false, err
+		}
+		return c, &LeadingChain{window: header, tags: tags, stream: at, first: at, codec: c}, true, nil
 	}
 	l, err := ResolveLeading(src, tags, header)
 	if err != nil {
 		return nil, nil, false, err
 	}
+	if l.End == 0 {
+		if c, at, ok, err := l.opensOnRest(src, outer, registry); err != nil || ok {
+			l.stream, l.first, l.codec = at, at, c
+			return c, &l, err == nil, err
+		}
+	}
 	c, err := l.detect(src, outer)
 	return c, &l, err == nil, err
 }
 
-// detect picks the codec behind l, of src, whose first bytes outer sniffs, as [DetectLeading] does.
-func (l LeadingChain) detect(src ReaderAtSized, outer Codec) (Codec, error) {
+// holdsFiles reports whether head, the first bytes of a source, open an archive, a compressed file,
+// which stores what does not get shorter as it is, or a container no codec here reads, that can hold an
+// audio file whole behind a header shorter than one of its units: the audio is its member's, and a tag
+// written ahead of it would leave it none of its kind.
+func holdsFiles(head []byte) bool {
+	opens := func(off int, marks ...string) bool {
+		return len(head) > off && slices.ContainsFunc(marks, func(m string) bool { return bytes.HasPrefix(head[off:], []byte(m)) })
+	}
+	return opens(0, "PK\x03\x04", "Rar!\x1A\x07", "7z\xBC\xAF\x27\x1C", "07070", "caff", "riff\x2E\x91\xCF\x11") || // 07070 cpio's, the last W64's
+		opens(0, "\x1F\x8B\x08", "\xFD7zXZ\x00", "\x28\xB5\x2F\xFD", "\x50\x2A\x4D\x18", // gzip, xz, zstd and pzstd
+			"\x04\x22\x4D\x18", "\x02\x21\x4C\x18", "\x89LZO\x00\r\n\x1A\n") || // lz4 and its first format, lzop
+		opens(4, "mdat", "moov", "wide", "free", "skip") || // QuickTime with no ftyp, as before version 6
+		opensTar(head)
+}
+
+// opensTar reports whether head opens a tar archive of any kind, the first ones' without a magic too:
+// with a header of 512 bytes that holds, in octal at 148, the sum of its bytes, those of the sum
+// itself counted as spaces.
+func opensTar(head []byte) bool {
+	const size, at, end = 512, 148, 156
+	if len(head) < size {
+		return false
+	}
+	sum := (end - at) * int(' ')
+	for i, b := range head[:size] {
+		if i < at || i >= end {
+			sum += int(b)
+		}
+	}
+	stated, err := strconv.ParseInt(strings.Trim(string(head[at:end]), " \x00"), 8, 64)
+	return err == nil && stated == int64(sum)
+}
+
+// opensOnRest returns the stream of one of cs that src opens inside a unit of where l ends
+// ([opensInside]), though the bytes there open with what looks like a unit's header of c: the rest
+// of a unit spells one now and then. ok is false where c is no [InsideOpener] or no header of its
+// opens there, where a unit follows it, or the stream found runs on from it across a damaged one
+// ([streamSearch.lands]), and where none is found.
+func (l LeadingChain) opensOnRest(src ReaderAtSized, c Codec, cs []Codec) (Codec, int64, bool, error) {
+	o, isOpener := c.(InsideOpener)
+	if !isOpener || !o.SameStream(l.window, l.window) {
+		return nil, 0, false, nil
+	}
+	if n, ok := o.UnitLen(l.window); ok {
+		next, err := readWindow(src, l.End+int64(n), unitHead)
+		if err != nil || o.SameStream(next, next) {
+			return nil, 0, false, err
+		}
+	}
+	window, err := readWindow(src, l.End, ResyncWindow)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	if i, ok := o.Resync(window); ok && i == 0 {
+		return nil, 0, false, nil // its unit's length shows past the sniff window ([UnitSpanner])
+	}
+	limit := l.tags.Limits().MaxAllocBytes
+	in, at, ok, err := opensInside(src, l.End, window, limit, cs)
+	if err != nil || !ok {
+		return nil, 0, false, err
+	}
+	if in.Format() == c.Format() && o.SameStream(window, window[at:]) {
+		s := streamSearch{src: src, limit: limit}
+		if first, _, _, err := s.lands(o, l.End, l.End+at); err != nil || first {
+			return nil, 0, false, err
+		}
+	}
+	return in, l.End + at, true, nil
+}
+
+// opensInside returns where a stream of one of cs starts in window, the bytes of src from start, its
+// first or those behind its tags, that they open inside a unit of, and its codec: at the first sync an
+// [InsideOpener] confirms with fewer bytes ahead of it than a unit of its stream can hold, whose
+// units run on from it, each agreeing with the first ([runsOn]), to the end of window, or of the
+// stream where that lies in window, which may cut the last of them short. The units alone say that such
+// a file is audio, so a unit's length of other bytes ahead of them, a break among them, as in a
+// container that interleaves them, or too few of them are no such stream.
+func opensInside(src ReaderAtSized, start int64, window []byte, limit int64, cs []Codec) (Codec, int64, bool, error) {
+	for _, c := range cs {
+		o, isOpener := c.(InsideOpener)
+		if !isOpener {
+			continue
+		}
+		if _, ok := o.Resync(window); !ok {
+			continue // and the end of src goes unread
+		}
+		end, err := o.StreamEnd(src, start, limit)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		w, ends := window, end-start <= int64(len(window))
+		if ends {
+			w = w[:end-start]
+		}
+		met := map[int]bool{}
+		for from := 0; ; {
+			i, ok := o.Resync(w[from:])
+			if !ok {
+				break
+			}
+			at := from + i
+			if at < o.LongestUnit(w[at:]) && runsOn(o, w, at, ends, met) {
+				return c, int64(at), true, nil
+			}
+			from = at + 1
+		}
+	}
+	return nil, 0, false, nil
+}
+
+// insideUnits is how many whole units a stream a source opens inside runs on for at least, about a
+// tenth of a second: two headers a unit apart are what a small file of numbers spells by chance.
+const insideUnits = 4
+
+// runsOn reports whether [insideUnits] whole units of o or more follow one another from the one at at
+// to the end of w, each agreeing with it: to the last whose length w shows, or, where the stream ends
+// there, to one that end cuts short, in its header too, or that its codec tells ends it. met holds
+// the units of the runs walked before, none of which did: one that meets them ends as they do.
+func runsOn(o InsideOpener, w []byte, at int, ends bool, met map[int]bool) bool {
+	sp, isSpanner := o.(UnitSpanner)
+	whole := 0
+	for pos := at; pos < len(w); {
+		unit := w[pos:]
+		if !ends && (len(unit) < unitHead || isSpanner && len(unit) < sp.UnitSpan(unit)) {
+			break
+		}
+		n, ok := o.UnitLen(unit)
+		if !ok || !o.SameStream(w[at:], unit) {
+			if ends && o.EndsUnits(w[at:], unit) {
+				break
+			}
+			return false
+		}
+		if met[pos] {
+			return false
+		}
+		met[pos] = true
+		if n <= len(unit) {
+			whole++
+		}
+		pos += n
+	}
+	return whole >= insideUnits
+}
+
+// detect picks the codec behind l, of src, whose first bytes outer sniffs, as [DetectLeading] does,
+// and keeps where it finds that codec's stream behind the tags.
+func (l *LeadingChain) detect(src ReaderAtSized, outer Codec) (Codec, error) {
 	if l.End == 0 || l.End >= src.Size() {
 		return outer, nil
 	}
 	if l.codec != nil {
 		return l.codec, nil
 	}
-	c, _, ok, err := l.behind(src, registry)
+	c, at, ok, err := l.behind(src, registry)
 	switch {
 	case err != nil:
 		return nil, err
 	case !ok:
 		return outer, nil
 	}
+	l.found, l.foundAt = c, at
 	return c, nil
 }
 
-// StreamStart returns where c's stream starts in src behind the chain l, found as [DetectLeading]
-// finds it: where the resolution of a tag's size counted c's stream as the audio, else where
-// [LeadingChain.behind] finds c's. ok is false when l holds no tag or c finds no stream. A window
-// over the limit is refused, and one that fails to read is an error as for [DetectLeading].
+// StreamStart returns where c's stream starts in src behind the chain l: where the resolution of a
+// tag's size counted c's stream as the audio, or the file opens inside a unit of it, or where
+// [DetectLeading] found it behind the tags, else where [LeadingChain.behind] finds c's. ok is false
+// when c finds no stream, or l holds neither a tag nor a stream of c's. A window over the limit is
+// refused, and one that fails to read is an error as for [DetectLeading].
 func (l LeadingChain) StreamStart(src ReaderAtSized, c Codec) (int64, bool, error) {
 	return l.streamStart(src, c, l.stream)
 }
@@ -460,17 +648,20 @@ func (l LeadingChain) StrayStreamStart(src ReaderAtSized, c Codec) (int64, bool,
 // streamStart is [LeadingChain.StreamStart], resolved being where the resolution's stream starts.
 func (l LeadingChain) streamStart(src ReaderAtSized, c Codec, resolved int64) (int64, bool, error) {
 	switch {
-	case l.End == 0:
-		return 0, false, nil
 	case l.codec != nil && l.codec.Format() == c.Format():
 		return resolved, true, nil
+	case l.End == 0:
+		return 0, false, nil
+	case l.found != nil && l.found.Format() == c.Format():
+		return l.foundAt, true, nil
 	}
 	_, at, ok, err := l.behind(src, []Codec{c})
 	return at, ok, err
 }
 
-// Resolved reports where the resolution of a tag's size found c's stream, as
-// [LeadingChain.StreamStart] takes it; ok is false where it found none of c's.
+// Resolved reports where the resolution of a tag's size found c's stream, or the file opening
+// inside a unit of it, as [LeadingChain.StreamStart] takes it; ok is false where it found none of
+// c's.
 func (l LeadingChain) Resolved(c Codec) (int64, bool) {
 	return l.stream, l.codec != nil && l.codec.Format() == c.Format()
 }
@@ -486,7 +677,8 @@ func (l LeadingChain) TrueSizeStream(src ReaderAtSized) (int64, bool, error) {
 
 // behind returns which of cs detection finds behind the chain l of src, and where, with no search
 // through a tag's size: where the chain ends when, no tag opening there, one of cs sniffs there,
-// the first in order; else at the nearest sync one of them confirms within [ResyncWindow] of where
+// the first in order, or where the stream starts that the bytes there are the rest of a unit of
+// ([LeadingChain.opensOnRest]); else at the nearest sync one of them confirms within [ResyncWindow] of where
 // the search starts, or at the earliest of a run of units ahead of that sync that lead into it
 // damaged, or whole across damage ([streamSearch.damagedAhead]). A tag opening where the chain
 // ends, past its bound, is no stream start, though a codec may sniff it as one: the search starts
@@ -498,6 +690,9 @@ func (l LeadingChain) behind(src ReaderAtSized, cs []Codec) (Codec, int64, bool,
 	if _, _, tag := l.tags.Size(l.window); !tag {
 		for _, c := range cs {
 			if c.Sniff(l.window) {
+				if in, at, ok, err := l.opensOnRest(src, c, cs); err != nil || ok {
+					return in, at, ok, err
+				}
 				return c, l.End, true, nil
 			}
 		}
@@ -2124,8 +2319,9 @@ func (s *streamSearch) hold(pos, need int64) (bool, error) {
 // stop, and that codec, nil with none. It resyncs in windows [streamStep] apart and takes a sync
 // from the first half of one: the next window finds a later one, with any sync ahead of it that
 // needs more of the stream behind it to be confirmed. So it sees every sync that half a window
-// confirms. A window over the limit is refused.
+// confirms. A stop past the end of src is its end. A window over the limit is refused.
 func (s *streamSearch) within(off, stop int64) (int64, Codec, error) {
+	stop = min(stop, s.src.Size())
 	if f := s.found; f.ok && f.from <= off && off <= f.at {
 		if f.at >= stop {
 			return 0, nil, nil

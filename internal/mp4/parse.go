@@ -264,10 +264,15 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	case udtaStore != nil:
 		d.setStore(*udtaStore)
 	}
-	if tracks.audio >= 0 {
+	if a := tracks.audio; a >= 0 {
+		if !mdtaStore(d) {
+			if d.trackStore, err = readTrackStore(ctx, src, tracks.traks[a], limit); err != nil {
+				return nil, err
+			}
+		}
 		var g gapless
 		if d.track.Codec != "Opus" {
-			g = itunSMPB(d.items, d.track.SampleRate)
+			g = itunSMPB(d.sourceItems(), d.track.SampleRate)
 		}
 		skip, err := opusPreSkip(src, timing, audio, d.preSkip, limit)
 		if err != nil {
@@ -433,7 +438,8 @@ func cutWhere(cut []node) string {
 }
 
 // dropCut returns n without the atoms below it the end of the file cuts, so none is read for its
-// content, except a udta, meta or ilst on the tag path, whose whole children still read.
+// content, except a udta, meta or ilst on the tag path, whose whole children still read, and a trak
+// whose media is whole ahead of the cut, as one cut in the udta GStreamer puts a track's tags in is.
 func dropCut(n node) node {
 	k := len(n.children)
 	if k == 0 || !n.children[k-1].truncated {
@@ -441,8 +447,15 @@ func dropCut(n node) node {
 	}
 	last := n.children[k-1]
 	n.children = n.children[: k-1 : k-1]
+	keep := false
 	switch n.id() + "." + last.id() {
-	case "moov.udta", "moov.meta", "udta.meta", "meta.ilst":
+	case "moov.udta", "moov.meta", "trak.udta", "udta.meta", "meta.ilst":
+		keep = true
+	case "moov.trak":
+		mdia, ok := last.find("mdia")
+		keep = ok && !mdia.truncated
+	}
+	if keep {
 		n.children = append(n.children, dropCut(last))
 	}
 	return n
@@ -736,6 +749,22 @@ func readMetaStore(ctx context.Context, src core.ReaderAtSized, meta node, limit
 		s.free = adjacentFree(meta, ilst)
 	}
 	return s, nil
+}
+
+// readTrackStore reads the iTunes store in the udta of trak, the sound track, nil where it holds no
+// item. One keyed by a keys index, which no tool writes there, is left alone, as is any beside a movie's
+// store keyed so, which has no place for its items.
+func readTrackStore(ctx context.Context, src core.ReaderAtSized, trak node, limit int64) (*trackStore, error) {
+	udta, _ := trak.find("udta")
+	meta, ok := udta.find("meta")
+	if !ok {
+		return nil, nil
+	}
+	st, err := readMetaStore(ctx, src, meta, limit)
+	if err != nil || len(st.items) == 0 || st.handler == mdtaHandler {
+		return nil, err
+	}
+	return &trackStore{metaStore: st, udta: refOf(udta), trak: refOf(trak), alone: len(udta.children) == 1}, nil
 }
 
 // decodeIlst reads each ilst child atom's payload, resolving an mdta-handler item's index against

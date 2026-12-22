@@ -19,6 +19,7 @@ import (
 
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/id3"
+	"github.com/colespringer/waxlabel/internal/tail"
 )
 
 // Codec implements core.Codec for raw AAC (ADTS).
@@ -87,6 +88,23 @@ func (Codec) SameStream(a, b []byte) bool {
 	f, okA := decodeADTS(a)
 	h, okB := decodeADTS(b)
 	return okA && okB && sameConfig(f, h)
+}
+
+// LongestUnit is the longest frame an ADTS stream can hold, whatever window opens with: what its
+// 13-bit length field states at most ([core.InsideOpener]).
+func (Codec) LongestUnit([]byte) int { return 1<<13 - 1 }
+
+// EndsUnits reports whether rest, too few bytes for a header, opens a frame of the stream window opens
+// with ([core.InsideOpener]).
+func (Codec) EndsUnits(window, rest []byte) bool {
+	h, ok := decodeADTS(window)
+	return ok && h.opensHeader(rest)
+}
+
+// StreamEnd is where the stream of src from from ends, ahead of the tags behind it
+// ([core.InsideOpener]).
+func (Codec) StreamEnd(src core.ReaderAtSized, from, limit int64) (int64, error) {
+	return tail.Peeled(src, src.Size(), from, limit)
 }
 
 // Parse reads metadata from src into a Media.

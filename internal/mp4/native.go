@@ -45,6 +45,23 @@ func (s *metaStore) clone() *metaStore {
 	return &c
 }
 
+// trackStore is a tag store in the sound track's own udta, where GStreamer's mp4mux and qtmux put a
+// file's tags, with the atoms around it, alone saying its meta is all the udta holds.
+type trackStore struct {
+	metaStore
+	udta, trak atomRef
+	alone      bool
+}
+
+func (s *trackStore) clone() *trackStore {
+	if s == nil {
+		return nil
+	}
+	c := *s
+	c.metaStore = *s.metaStore.clone()
+	return &c
+}
+
 func cloneItems(items []item) []item {
 	out := make([]item, len(items))
 	for i, it := range items {
@@ -74,6 +91,9 @@ type doc struct {
 	// second is the store under moov.meta when moov.udta.meta holds one too. It shows in the
 	// families, fills the keys the first lacks, and follows every tag write.
 	second *metaStore
+	// trackStore is the store in the sound track, if any. It fills the keys, and the cover, the
+	// stores of the movie lack; a write moves them there and removes it.
+	trackStore *trackStore
 	// chpl is the Nero chapter list read: the first chpl under moov.udta holding chapters, else
 	// the first. chplDups are the others, which a chapter edit removes.
 	chpl     *atomRef
@@ -198,6 +218,18 @@ func (d *doc) secondItems() []item {
 	return d.second.items
 }
 
+// trackItems returns the items of the sound track's own store, nil when there is none.
+func (d *doc) trackItems() []item {
+	if d.trackStore == nil {
+		return nil
+	}
+	return d.trackStore.items
+}
+
+// sourceItems returns the items a write rebuilds the store written from: its own, then those of the
+// sound track's store, which move there.
+func (d *doc) sourceItems() []item { return slices.Concat(d.items, d.trackItems()) }
+
 // tagAncestors returns the atoms enclosing the ilst read, outermost first.
 func (d *doc) tagAncestors() []atomRef {
 	if d.metaAtMoov {
@@ -288,6 +320,7 @@ func (d *doc) Clone() core.NativeDoc {
 	c.udtaRaw = slices.Clone(d.udtaRaw)
 	c.items = cloneItems(d.items) // c.read stays the source's: it is never written, and reads the same
 	c.second = d.second.clone()
+	c.trackStore = d.trackStore.clone()
 	c.offTables = make([]offsetTable, len(d.offTables))
 	for i, t := range d.offTables {
 		t.entries = slices.Clone(t.entries)
@@ -396,6 +429,9 @@ func (d *doc) Describe() []core.NativeEntry {
 	}
 	if d.second != nil {
 		out = describeStore(out, "moov.meta.ilst", d.second.ilst, d.second.handler, d.second.items)
+	}
+	if s := d.trackStore; s != nil {
+		out = describeStore(out, "moov.trak.udta.meta.ilst", s.ilst, s.handler, s.items)
 	}
 	if d.chpl != nil {
 		note := fmt.Sprintf("%d chapters (Nero, v%d)", d.chplCount, d.chplVersion)

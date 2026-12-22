@@ -829,38 +829,47 @@ func TestSetVerifyConfirmation(t *testing.T) {
 	}
 }
 
-// Clearing the only ID3v2 frame of an MP3 with a zero byte before its first frame keeps an empty
-// tag, so the output still reads as MP3: the save succeeds, with or without --verify, and dump
-// reads the result.
+// Clearing the only ID3v2 frame of an MP3 with zero bytes before its first frame leaves a file that
+// still reads as MP3, with or without --verify: the zeros opening it where they are fewer than a
+// frame can hold, else behind an empty tag.
 func TestSetClearingTheLastFrameKeepsTheFileReadable(t *testing.T) {
 	audio, err := os.ReadFile(notagsMP3)
 	if err != nil {
 		t.Fatal(err)
 	}
 	lead := testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Old Title"))
-	src := slices.Concat(lead, []byte{0}, audio)
-	for _, args := range [][]string{{"set", "--clear", "TITLE", "--verify"}, {"set", "--clear", "TITLE"}, {"--json", "set", "--clear", "TITLE", "--verify"}} {
-		t.Run(strings.Join(args, " "), func(t *testing.T) {
-			dir := t.TempDir()
-			file := filepath.Join(dir, "zero-after-tag.mp3")
-			if err := os.WriteFile(file, src, 0o644); err != nil {
-				t.Fatal(err)
-			}
-			out, stderr, code := runCLI(t, append(args, file)...)
-			if code != 0 {
-				t.Fatalf("exit = %d, want 0; stdout=%s stderr=%s", code, out, stderr)
-			}
-			if args[0] != "--json" && !strings.Contains(out, "ID3v2 emptied (kept: 1 byte(s) precede the first frame)") {
-				t.Errorf("the plan should say the tag header is kept:\n%s", out)
-			}
-			if got, _ := os.ReadFile(file); !bytes.Equal(got, slices.Concat(testfile.ID3v2(4, make([]byte, len(lead)-10)), []byte{0}, audio)) {
-				t.Error("the file is not an empty tag of the old one's size, the zero byte and the audio")
-			}
-			if dumped, _, code := runCLI(t, "dump", file); code != 0 || strings.Contains(dumped, "TITLE") {
-				t.Errorf("dump exit = %d, want 0 and no TITLE:\n%s", code, dumped)
-			}
-			assertNoTempsIn(t, dir)
-		})
+	for _, c := range []struct {
+		zeros int
+		kept  []byte // what stays ahead of the zeros
+		op    string
+	}{
+		{1, nil, "ID3v2 removal"},
+		{2000, testfile.ID3v2(4, make([]byte, len(lead)-10)), "ID3v2 emptied (kept: 2000 byte(s) precede the first frame)"},
+	} {
+		behind := slices.Concat(make([]byte, c.zeros), audio)
+		for _, args := range [][]string{{"set", "--clear", "TITLE", "--verify"}, {"set", "--clear", "TITLE"}, {"--json", "set", "--clear", "TITLE", "--verify"}} {
+			t.Run(fmt.Sprintf("%d zeros %s", c.zeros, strings.Join(args, " ")), func(t *testing.T) {
+				dir := t.TempDir()
+				file := filepath.Join(dir, "zeros-after-tag.mp3")
+				if err := os.WriteFile(file, slices.Concat(lead, behind), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				out, stderr, code := runCLI(t, append(args, file)...)
+				if code != 0 {
+					t.Fatalf("exit = %d, want 0; stdout=%s stderr=%s", code, out, stderr)
+				}
+				if args[0] != "--json" && !strings.Contains(out, c.op) {
+					t.Errorf("the plan should say %q:\n%s", c.op, out)
+				}
+				if got, _ := os.ReadFile(file); !bytes.Equal(got, slices.Concat(c.kept, behind)) {
+					t.Errorf("the file is %d bytes, want the %d behind the tag and %d ahead of them", len(got), len(behind), len(c.kept))
+				}
+				if dumped, _, code := runCLI(t, "dump", file); code != 0 || strings.Contains(dumped, "TITLE") {
+					t.Errorf("dump exit = %d, want 0 and no TITLE:\n%s", code, dumped)
+				}
+				assertNoTempsIn(t, dir)
+			})
+		}
 	}
 }
 

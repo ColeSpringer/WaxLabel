@@ -100,7 +100,7 @@ type NativeEntry struct {
 	Note string
 }
 
-// LeadingBytesEntry describes the n bytes a rewrite keeps between a leading tag and the stream.
+// LeadingBytesEntry describes the n bytes a rewrite keeps ahead of the stream, behind any leading tag.
 func LeadingBytesEntry(n int64) NativeEntry {
 	return NativeEntry{Kind: "leading bytes", Size: int(n), Note: "preserved"}
 }

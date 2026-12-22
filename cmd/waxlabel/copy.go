@@ -10,7 +10,7 @@ import (
 )
 
 // newCopyCmd builds copy: project source metadata onto dest in place.
-// Reports carried/lossy/dropped. --dry-run previews without writing.
+// Reports carried/lossy/dropped/excluded. --dry-run previews without writing.
 func newCopyCmd() *cobra.Command {
 	var (
 		preset   string
@@ -28,9 +28,11 @@ func newCopyCmd() *cobra.Command {
 			"lyrics onto <dest>, and rewrite <dest> in place. The two files need not share a\n" +
 			"format: each value is carried, downgraded, or dropped according to what\n" +
 			"<dest> holds once written, and that loss report is printed before the\n" +
-			"write. The copy overlays the source onto the destination - keys present\n" +
-			"only in <dest> are kept, and what <dest> already holds as given is not\n" +
-			"written again. With --dry-run nothing is written.",
+			"write. What describes the source file and not the work - its encoder,\n" +
+			"loudness, length, or container - is excluded, and <dest> keeps its own.\n" +
+			"The copy overlays the source onto the destination - keys present only in\n" +
+			"<dest> are kept, and what <dest> already holds as given is not written\n" +
+			"again. With --dry-run nothing is written.",
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			srcPath, dstPath := args[0], args[1]

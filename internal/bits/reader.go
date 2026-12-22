@@ -267,13 +267,25 @@ func ReadSlice(r io.ReaderAt, off, n, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	buf := make([]byte, n)
-	if n == 0 {
-		return buf, nil // zero-length read may still EOF at end
-	}
-	if err := ReadFullAt(r, buf, off); err != nil {
-		return nil, readFailure(n, off, err)
+	if err := ReadInto(r, buf, off, limit); err != nil {
+		return nil, err
 	}
 	return buf, nil
+}
+
+// ReadInto is [ReadSlice] into buf, for a caller that reads many small ones.
+func ReadInto(r io.ReaderAt, buf []byte, off, limit int64) error {
+	n := int64(len(buf))
+	if err := checkSlice(n, limit); err != nil {
+		return err
+	}
+	if n == 0 {
+		return nil // zero-length read may still EOF at end
+	}
+	if err := ReadFullAt(r, buf, off); err != nil {
+		return readFailure(n, off, err)
+	}
+	return nil
 }
 
 // readFailure is the error of a read of n bytes at off that failed with err, the one rule for every

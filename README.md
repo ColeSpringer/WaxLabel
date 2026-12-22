@@ -176,7 +176,7 @@ status the work earned.
 | Ogg FLAC (`.oga`) | read/write | Vorbis comments, chapters, legacy tags and read-only cases as above; cover art is a native FLAC `PICTURE` block, not a comment. |
 | MP3 | read/write | ID3v2 (`CHAP`/`CTOC`, `SYLT`); new tags are ID3v2.3. Trailing ID3v1, APEv2 and Lyrics3 as legacy. |
 | WAV / RF64 / BW64 | read/write | RIFF LIST/INFO plus embedded `id3 `; chunks preserved. RF64/BW64 form kept on save-back; `ds64` recomputed. Leading ID3v2 (what `mid3v2` puts ahead of any file) as legacy. |
-| MP4 / M4A / M4B / MOV | read/write | iTunes `ilst`, `mdta` keys (ffmpeg `+use_metadata_tags`, and the `moov.meta` store Apple's recorders write), classic `moov.udta` text, cover art, Nero `chpl` chapters and the QuickTime chapter track (the text or subtitle track a `chap` reference names, in any track). Fragmented MP4 (`moof`) is read-only, but for a `--legacy strip` of a leading ID3v2; `moov` with `mvex` but no fragment writes normally. Leading ID3v2 as legacy: the file reads as it did without it, its offsets counted from the first box; where a sample table or a fragment's base data offset places the audio, players that count from the start of the file misread it until `--legacy strip` removes the tag (fragments based on their `moof`, as ffmpeg's `default_base_moof`, `dash` and `cmaf` write them, play either way). |
+| MP4 / M4A / M4B / MOV | read/write | iTunes `ilst`, `mdta` keys (ffmpeg `+use_metadata_tags`, and the `moov.meta` store Apple's recorders write), classic `moov.udta` text, the `ilst` GStreamer's muxers put in the sound track (a write moves it to the movie's), cover art, Nero `chpl` chapters and the QuickTime chapter track (the text or subtitle track a `chap` reference names, in any track). Fragmented MP4 (`moof`) is read-only, but for a `--legacy strip` of a leading ID3v2; `moov` with `mvex` but no fragment writes normally. Leading ID3v2 as legacy: the file reads as it did without it, its offsets counted from the first box; where a sample table or a fragment's base data offset places the audio, players that count from the start of the file misread it until `--legacy strip` removes the tag (fragments based on their `moof`, as ffmpeg's `default_base_moof`, `dash` and `cmaf` write them, play either way). |
 | Matroska / WebM | read/write | Scoped SimpleTags, segment title, attachments, default-edition chapters. Tags of an attachment, chapter, edition or video track stay out of the file's tags. Beside a `TITLE` at level 40 or under, the album-level `TITLE` and `ARTIST` are `ALBUM` and `ALBUMARTIST`. Attachments an edit keeps are copied verbatim. WebM cannot write cover attachments or hidden/disabled chapter flags. Leading ID3v2 as legacy. |
 | AAC (ADTS) | read/write | Front ID3v2 (new tags ID3v2.4) plus ADTS frames. HE-AAC reports played rate, channels, and profile from frames when the header cannot. Trailing ID3v1, APEv2 and Lyrics3 as legacy. |
 | AIFF / AIFF-C | read/write | Native text chunks plus embedded `ID3 `; chunks preserved. Leading ID3v2 as legacy. |
@@ -192,10 +192,12 @@ the destination holds once written: carried means it reads back as the source gi
 an item the destination cannot take (a value with a NUL byte, a cover over the format's size
 limit, a link picture where only images are stored) is dropped with the reason while the rest
 is written. A dropped item is not written at all, and a key only the destination holds stays
-as it was. `copy --strict` refuses a transfer with a lossy or dropped item, or one whose
-destination write would itself lose metadata. What the destination already holds as given is
-carried and not written again, so a copy onto itself changes nothing. Copy onto a read-only
-destination (WMA, fragmented MP4) that lacks an item exits 3 after the per-field report.
+as it was. A value that describes the source file and not the work (its encoder, loudness,
+length or container) is excluded, which is no loss. `copy --strict` refuses a transfer with a
+lossy or dropped item, or one whose destination write would itself lose metadata. What the
+destination already holds as given is carried and not written again, so a copy onto itself
+changes nothing. Copy onto a read-only destination (WMA, fragmented MP4) that lacks an item
+exits 3 after the per-field report.
 
 Table below is generated from the same capability model as `waxlabel caps`.
 

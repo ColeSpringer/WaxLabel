@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/binary"
+	"errors"
 	"slices"
 	"testing"
+
+	"github.com/colespringer/waxlabel/waxerr"
 )
 
 // testPayload is one payload a test packet carries: its stream number, presentation time in ms,
@@ -113,11 +116,19 @@ func TestReadPacket(t *testing.T) {
 			t.Errorf("%d bytes of the packet: %d payloads, %v; want %d, %v", c.n, len(p.payloads), ok, c.payloads, c.ok)
 		}
 	}
-	// A compressed payload's objects are counted, not listed, however many a crafted packet holds: one
+	// A compressed payload's objects are walked, not listed, however many a crafted packet holds: one
 	// of zero-length objects, a byte each.
 	flood := slices.Concat([]byte{0x82, 0, 0, 0x00, 0x5D, 0, 0, 0, 0, 0, 0, 0x81, 0, 0x1C, 0x0C, 0, 0, 1, 23}, make([]byte, 1<<16))
-	if p, ok := readPacket(flood, int64(len(flood))); !ok || len(p.payloads) != 1 || p.payloads[0].count != 1<<16 {
-		t.Errorf("readPacket = %d payloads, %v; want one counting %d objects", len(p.payloads), ok, 1<<16)
+	p, ok := readPacket(flood, int64(len(flood)))
+	if !ok || len(p.payloads) != 1 {
+		t.Fatalf("readPacket = %d payloads, %v; want one", len(p.payloads), ok)
+	}
+	objects := 0
+	for range p.payloads[0].objects {
+		objects++
+	}
+	if objects != 1<<16 {
+		t.Errorf("the payload holds %d objects, want %d", objects, 1<<16)
 	}
 	// A whole packet holding a payload past its end is malformed: two payloads, the first's
 	// replicated data length a dword with its top bit set.
@@ -275,24 +286,6 @@ func TestUnsizedEnd(t *testing.T) {
 	}
 }
 
-// WMA v1 and v2 decode frames of one length, by version and rate; other codecs have none.
-func TestFrameLen(t *testing.T) {
-	for _, c := range []struct {
-		tag  uint16
-		rate int
-		want int
-	}{
-		{0x0160, 8000, 512}, {0x0161, 16000, 512},
-		{0x0160, 22050, 1024}, {0x0161, 22050, 1024}, {0x0160, 32000, 1024},
-		{0x0161, 32000, 2048}, {0x0160, 44100, 2048}, {0x0161, 48000, 2048},
-		{0x0162, 44100, 0}, {0x0163, 44100, 0}, {0x000A, 16000, 0},
-	} {
-		if got := frameLen(c.tag, c.rate); got != c.want {
-			t.Errorf("frameLen(%#x, %d) = %d, want %d", c.tag, c.rate, got, c.want)
-		}
-	}
-}
-
 // testFrag is the part of a media object a test packet's payload carries: its stream, the object's
 // presentation time in ms, and n of its bytes from off, the first of them head, of an object of size
 // bytes, or, size 0, of one it holds whole.
@@ -341,7 +334,7 @@ func testFragPacket(size int, frags ...testFrag) []byte {
 // frames and flushes one. A superframe is a media object, whole where its last fragment is, as each
 // a compressed payload carries is; a packet the file ends inside holds those it holds whole; another
 // stream's objects make no frames.
-func TestDecodedFrames(t *testing.T) {
+func TestSuperframes(t *testing.T) {
 	const size = 256
 	whole := func(head byte) testFrag { return testFrag{stream: 1, at: 3100, n: 40, head: head} }
 	part := func(off, n int, head byte) testFrag {
@@ -368,24 +361,106 @@ func TestDecodedFrames(t *testing.T) {
 		{"none whole", first[:30], 0, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			for _, reservoir := range []bool{false, true} {
-				src := bytes.NewReader(c.file)
+			for _, flags := range []byte{0, 2} {
+				d := &doc{formatTag: 0x0161, sampleRate: 44100, extra: []byte{4: flags, 5: 0}}
+				src, n := bytes.NewReader(c.file), d.counter()
 				want := c.plain
-				if reservoir {
+				if flags == 2 {
 					want = c.inReservoir
 				}
-				if got, ok, err := decodedFrames(src, 0, src.Size(), size, 1, reservoir, 1<<20); err != nil || !ok || got != want {
-					t.Errorf("reservoir %v: decodedFrames = %d, %v, %v; want %d", reservoir, got, ok, err, want)
+				ok, err := wholeObjects(src, 0, src.Size(), size, 1, n.Reads(), 1<<20, n.Packet)
+				if got := n.Samples(); err != nil || !ok || got != want*2048 {
+					t.Errorf("flags %d: %d samples, %v, %v; want %d frames of 2048", flags, got, ok, err, want)
 				}
 			}
 		})
 	}
+}
+
+// The media objects of a stream the packets hold whole, in order: one a payload holds, one in
+// fragments put back together, each a compressed payload carries; not one missing a fragment, nor
+// another stream's. No more of each is handed on than asked for.
+func TestWholeObjects(t *testing.T) {
+	const size = 256
+	frag := func(off, n, of int, head byte) testFrag {
+		return testFrag{stream: 1, at: 3100, off: off, n: n, size: of, head: head}
+	}
+	compressed := testPacket(0, 92, testPayload{1, 3000, true, 10}, testPayload{2, 3046, true, 10})
+	file := slices.Concat(
+		testFragPacket(size, frag(0, 40, 40, 1), testFrag{stream: 2, at: 3100, n: 40, head: 9}, frag(0, 100, 300, 2)),
+		testFragPacket(size, frag(100, 200, 300, 3)),
+		testFragPacket(size, frag(0, 30, 90, 4)),
+		testFragPacket(size, frag(60, 30, 90, 5), frag(0, 20, 20, 6)), // 30 to 60 of the 90 are missing
+		compressed, make([]byte, size-len(compressed)))
+	object := func(n int, fragments ...[2]int) []byte { // the first byte of each fragment, by its place
+		b := make([]byte, n)
+		for _, f := range fragments {
+			b[f[0]] = byte(f[1])
+		}
+		return b
+	}
+	want := [][]byte{object(40, [2]int{0, 1}), object(300, [2]int{0, 2}, [2]int{100, 3}), object(20, [2]int{0, 6}), object(10, [2]int{0, 2}), object(10, [2]int{0, 2})}
+	read := func(file []byte, size int64, keep int, limit int64) (got [][]byte, ok bool, err error) {
+		src := bytes.NewReader(file)
+		ok, err = wholeObjects(src, 0, src.Size(), size, 1, keep, limit, func(b []byte) { got = append(got, slices.Clone(b)) })
+		return got, ok, err
+	}
+	for _, c := range []struct {
+		name string
+		file []byte
+		keep int
+		want [][]byte
+	}{
+		{"all", file, 1 << 20, want},
+		{"cut in the last packet's header", file[:4*size+5], 1 << 20, want[:3]},
+		{"cut in a fragment", file[:size+size/2], 1 << 20, want[:1]},
+		{"the first byte of each", file, 1, [][]byte{{1}, {2}, {6}, {2}, {2}}},
+		{"the rest of one missing", testFragPacket(size, frag(0, 30, 90, 4), frag(0, 20, 20, 6)), 1 << 20, want[2:3]},
+	} {
+		if got, ok, err := read(c.file, size, c.keep, 1<<20); err != nil || !ok || !slices.EqualFunc(got, c.want, bytes.Equal) {
+			t.Errorf("%s: %d objects %x, %v, %v; want %d", c.name, len(got), got, ok, err, len(c.want))
+		}
+	}
+	// An object put together over the allocation limit is refused, as a packet over it is.
+	if _, _, err := read(file, size, 1<<20, 299); !errors.Is(err, waxerr.ErrSizeTooLarge) {
+		t.Errorf("err = %v, want the 300-byte object refused under a limit of 299", err)
+	}
+	if got, ok, err := read(file, size, 1, 299); !ok || err != nil || len(got) != 5 {
+		t.Errorf("the first byte of each, under that limit: %d objects, %v, %v", len(got), ok, err)
+	}
+	if _, ok, err := read(file, 0, 1, 1<<20); ok || err != nil {
+		t.Errorf("packets of no one size: %v, %v; want unknown", ok, err)
+	}
 	// A whole packet that cannot be read, its first payload's replicated data running past it, leaves
-	// the count unknown.
+	// the objects unknown.
 	bad := make([]byte, size)
 	copy(bad, []byte{0x82, 0, 0, 0x01, 0x43, 0, 0, 0, 0, 0, 0, 0x42, 0x01, 0, 0, 0, 0x80})
-	src := bytes.NewReader(slices.Concat(first, bad))
-	if got, ok, err := decodedFrames(src, 0, src.Size(), size, 1, false, 1<<20); err != nil || ok {
-		t.Errorf("decodedFrames = %d, %v, %v; want unknown", got, ok, err)
+	if _, ok, err := read(slices.Concat(file, bad), size, 1, 1<<20); ok || err != nil {
+		t.Errorf("behind a packet that cannot be read: %v, %v; want unknown", ok, err)
+	}
+}
+
+// WMA Lossless packets state no frame's length, so the frames of a cut file are what the time its
+// packets span begins, less the last, which runs on past the cut.
+func TestLosslessFrames(t *testing.T) {
+	d := &doc{formatTag: waveFormatWMALossless, sampleRate: 44100, extra: make([]byte, 18)}
+	for ms, want := range map[int64]int64{0: 0, 46: 0, 92: 1, 93: 1, 138: 2, 371: 7, 372: 7} {
+		if got := d.cutLossless(ms); got != want*2048 {
+			t.Errorf("%d ms: %d samples, want %d frames of 2048", ms, got, want)
+		}
+	}
+	if got := (&doc{formatTag: waveFormatWMALossless}).cutLossless(500); got != 0 {
+		t.Errorf("at no rate: %d samples", got)
+	}
+}
+
+// A copy-protected stream's packets are ciphertext, whose frames are not counted.
+func TestNoCountOfCiphertext(t *testing.T) {
+	d := &doc{formatTag: 0x0161, sampleRate: 44100, extra: make([]byte, 10)}
+	if d.counter() == nil {
+		t.Fatal("setup: the stream's frames are not counted")
+	}
+	if d.encrypted = true; d.counter() != nil {
+		t.Error("an encrypted stream's frames are counted")
 	}
 }

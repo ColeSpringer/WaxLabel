@@ -67,6 +67,14 @@ var bitrateTable = [2][3][16]int{
 	},
 }
 
+// bitrateGroup is the version group of [bitrateTable] that MPEG version 1, 2 or 25 is in.
+func bitrateGroup(version int) int {
+	if version == 1 {
+		return 0
+	}
+	return 1
+}
+
 // sampleRateTable[versionGroup][index] gives Hz. versionGroup 0=MPEG1, 1=MPEG2,
 // 2=MPEG2.5.
 var sampleRateTable = [3][4]int{

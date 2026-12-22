@@ -176,7 +176,8 @@ func mdtaPair(ts tag.TagSet, numKey, totKey tag.Key) (string, bool) {
 // returning the mdta keys index alongside them (nil for an iTunes store).
 func buildIlstItems(d *doc, edited tag.TagSet, covr coverWrite, numericGenre bool, cf conflicts) (items []item, keys []string, respelled int) {
 	rd := d.reading()
-	edited, preserved := cf.rebuilt(edited), preservedItems(rd, cf.frozen)
+	// An item both stores hold is the one the movie's does, as a value is.
+	edited, preserved := cf.rebuilt(edited), dedupePreservedItems(preservedItems(rd, cf.frozen), unownedItems(d.trackItems()))
 	if mdtaStore(d) {
 		items, keys = buildMdtaItems(edited, covr, preserved, d.keyNames, ownTotals(rd))
 	} else {
@@ -501,8 +502,8 @@ func planQTMeta(d *doc, edited *core.Media, newKeys []string, allowUdtaOnly, pic
 }
 
 // planQTMetaWrite computes the rewrite when a tag edit has to touch bytes outside the ilst
-// region: an mdta keys index that gained an entry, or udta-level text atoms and a second store
-// being kept in sync with the canonical value.
+// region: an mdta keys index that gained an entry, udta-level text atoms and a second store being
+// kept in sync with the canonical value, or the sound track's own store, which it removes.
 func planQTMetaWrite(d *doc, base, edited *core.Media, newItems []item, qw qtMetaWrite, extraOps []string, structural bool, opts core.WriteOptions, report core.WriteReport) (*core.WritePlan, error) {
 	w := udtaWrite{reps: qw.reps, appends: qw.appends, metaDelta: qw.metaDelta}
 	edits := slices.Clone(qw.second.edits)
@@ -536,7 +537,7 @@ func planQTMetaWrite(d *doc, base, edited *core.Media, newItems []item, qw qtMet
 			free, clamped = reg.freeContent, reg.paddingClamped
 		}
 	}
-	edits, delta, rel, err := closeMoov(d, edits)
+	edits, delta, rel, err := closeMoov(d, d.dropTrackStore(edits))
 	if err != nil {
 		return nil, err
 	}
@@ -557,7 +558,7 @@ func planQTMetaWrite(d *doc, base, edited *core.Media, newItems []item, qw qtMet
 	}
 	result := tagResult(edited, d, stores{items: resultItems, second: qw.second.items, texts: texts},
 		rel, core.CloneChapters(d.chapters))
-	report.Warnings = droppedDupWarnings(report.Warnings, d, base, result, qw.textDups, false)
+	report.Warnings = droppedDupWarnings(report.Warnings, d, base, result, newItems, qw.textDups, false)
 	// Collapse to a no-op when the rebuild re-projected to base's values, as the in-place
 	// ilst path does.
 	if np := core.DowngradeNoOp(core.FormatMP4, edited.Identity.Size, base, result,
@@ -581,7 +582,7 @@ func qtMetaOps(d *doc, qw qtMetaWrite, rel relocation, pics int) []string {
 	if mdtaStore(d) && d.keysGrew(qw.keys) {
 		ops = append(ops, d.storePath()+".keys rewrite")
 	}
-	ops = append(ops, qw.second.ops()...)
+	ops = append(append(ops, qw.second.ops()...), d.trackOps()...)
 	ops = appendShiftOp(ops, d, rel, nil)
 	if pics > 0 {
 		ops = append(ops, fmt.Sprintf("pictures: %d", pics))

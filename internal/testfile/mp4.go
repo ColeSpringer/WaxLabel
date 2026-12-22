@@ -367,6 +367,24 @@ func mp4TrakAt(handler string, trackID, timescale int, stbl []byte, extra ...[]b
 	return MP4Atom("trak", slices.Concat(mp4Tkhd(trackID), slices.Concat(extra...), mdia))
 }
 
+// MP4TrackStoreFile is a second of audio in a sound trak that holds a udta of its own behind its
+// media, of trakUdta, as GStreamer's mp4mux and qtmux put a tag store there, then moovKids. The moov
+// lies behind the mdat or, moovFirst, ahead of it.
+func MP4TrackStoreFile(moovFirst bool, trakUdta []byte, moovKids ...[]byte) []byte {
+	audio := bytes.Repeat([]byte{0xA7}, 120)
+	build := func(at uint32) []byte {
+		stbl := slices.Concat(MP4StsdAudio(), MP4SampleTables([]uint32{at}, [][]int{{60, 60}}))
+		mdia := MP4Atom("mdia", slices.Concat(MP4HdlrSoun(), MP4Mdhd(44100), MP4Atom("minf", MP4Atom("stbl", stbl))))
+		trak := MP4Atom("trak", slices.Concat(mp4Tkhd(1), mdia, MP4Atom("udta", trakUdta)))
+		moov := MP4Atom("moov", slices.Concat(MP4Mvhd(1000, 1000), trak, slices.Concat(moovKids...)))
+		if moovFirst {
+			return slices.Concat(MP4Ftyp(), moov, MP4Atom("mdat", audio))
+		}
+		return slices.Concat(MP4Ftyp(), MP4Atom("mdat", audio), moov)
+	}
+	return build(uint32(bytes.Index(build(0), []byte("mdat")) + 4))
+}
+
 // MP4AVFile is ftyp, a moov of a movie header, a sound track, a video track when video is given
 // and moovKids, then one mdat interleaving the chunks, each audio chunk ahead of the video chunk
 // of its index. An audio chunk is two samples.

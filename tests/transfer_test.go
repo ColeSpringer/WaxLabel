@@ -911,6 +911,86 @@ func TestTransferExcludesOwnAudioKeys(t *testing.T) {
 	}
 }
 
+// What a tool leaves in a file about that file stays with it: mp3gain's undo data and the loudness
+// it aimed at, as `mp3gain -s i` writes them, the length an ID3v2 tag states, what Windows' encoders
+// stamp, and what ffmpeg copies off the MP4, Matroska or WMA file it converted. The destination's own
+// are untouched.
+func TestTransferLeavesToolStampsWithTheirFile(t *testing.T) {
+	mp3gained := testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Work Title"),
+		txxxFrame(3, "MP3GAIN_MINMAX", "089,210"), txxxFrame(3, "MP3GAIN_ALBUM_MINMAX", "080,215"),
+		txxxFrame(3, "MP3GAIN_UNDO", "+004,+004,N"), txxxFrame(3, "REPLAYGAIN_REFERENCE_LOUDNESS", "89.0 dB"),
+		txxxFrame(3, "replaygain_track_gain", "-6.02 dB"))
+	fromMP4 := []vorbis.Comment{
+		{Name: "TITLE", Value: "Work Title"}, {Name: "major_brand", Value: "M4A "}, {Name: "minor_version", Value: "512"},
+		{Name: "compatible_brands", Value: "M4A isomiso2"}, {Name: "handler_name", Value: "SoundHandler"},
+		{Name: "vendor_id", Value: "[0][0][0][0]"},
+		{Name: "iTunSMPB", Value: " 00000000 00000800 000003AF 000000000000AC51 00000000"}, {Name: "Encoding Params", Value: "vers"},
+	}
+	// As mkvmerge states them, and as older versions and MakeMKV do, with a language.
+	fromMatroska := []vorbis.Comment{
+		{Name: "TITLE", Value: "Work Title"}, {Name: "BPS", Value: "116690"}, {Name: "DURATION", Value: "00:00:01.506507744"},
+		{Name: "NUMBER_OF_FRAMES", Value: "76"}, {Name: "NUMBER_OF_BYTES", Value: "21967"},
+		{Name: "_STATISTICS_WRITING_APP", Value: "mkvmerge v97.0"}, {Name: "_STATISTICS_WRITING_DATE_UTC", Value: "2026-12-22 08:39:37"},
+		{Name: "_STATISTICS_TAGS", Value: "BPS DURATION NUMBER_OF_FRAMES NUMBER_OF_BYTES"},
+		{Name: "BPS-eng", Value: "116690"}, {Name: "SOURCE_ID-eng", Value: "001100"}, {Name: "_STATISTICS_TAGS-eng", Value: "BPS SOURCE_ID"},
+	}
+	fromWMA := []vorbis.Comment{
+		{Name: "TITLE", Value: "Work Title"}, {Name: "IsVBR", Value: "1"}, {Name: "MediaFoundationVersion", Value: "2.112"},
+		{Name: "WMFSDKVersion", Value: "12.0.26100.9278"}, {Name: "WMFSDKNeeded", Value: "0.0.0.0000"}, {Name: "DeviceConformanceTemplate", Value: "N1"},
+		{Name: "WM/WMADRCPeakReference", Value: "32767"}, {Name: "WM/WMADRCAverageTarget", Value: "15535"},
+	}
+	for _, src := range []struct {
+		name string
+		data []byte
+		own  int // stamps it holds
+	}{
+		{"mp3gain", slices.Concat(mp3gained, readFixture(t, notagsMP3)), 5},
+		{"ID3v2", slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "Work Title"), testfile.TextFrame(3, "TLEN", "3415210")), readFixture(t, notagsMP3)), 1},
+		{"Windows", readFixture(t, lossless24WMA), 4},
+		{"ffmpeg, an MP4", flacWithCommentBlock(fromMP4), 7},
+		{"ffmpeg, a Matroska file", flacWithCommentBlock(fromMatroska), 10},
+		{"ffmpeg, a WMA", flacWithCommentBlock(fromWMA), 7},
+	} {
+		doc := mustParseBytes(t, src.data)
+		for _, fixture := range []string{notagsMP3, notagsFLAC, "../testdata/notags.m4a"} {
+			t.Run(src.name+" onto "+filepath.Base(fixture), func(t *testing.T) {
+				var own []tag.Key
+				dstBytes := writeBack(t, fixture, func(e *wl.Editor) {
+					for k := range doc.Tags().All() {
+						if k != tag.Title {
+							own = append(own, k)
+							e.Set(k, "7")
+						}
+					}
+				})
+				if len(own) != src.own {
+					t.Fatalf("setup: the source holds %v beside its title, want %d", own, src.own)
+				}
+				before := mustParseBytes(t, dstBytes)
+				plan, report, err := doc.PrepareTransfer(before)
+				if err != nil {
+					t.Fatal(err)
+				}
+				after := mustParseBytes(t, applyToBytes(t, dstBytes, plan))
+				for _, k := range own {
+					if it := transferItemFor(t, report, k); it.Disposition != wl.Excluded || !strings.Contains(it.Reason, "describes this file, not the work") {
+						t.Errorf("%s graded %s (%s), want excluded", k, it.Disposition, it.Reason)
+					}
+					held, _ := before.Get(k)
+					if got, _ := after.Get(k); len(held) != 1 || !slices.Equal(got, held) {
+						t.Errorf("%s went from %q to %q, want the destination's own", k, held, got)
+					}
+				}
+				if want, _ := doc.Get(tag.Title); len(want) > 0 {
+					if v, _ := after.Get(tag.Title); !slices.Equal(v, want) {
+						t.Errorf("TITLE = %q, want it carried", v)
+					}
+				}
+			})
+		}
+	}
+}
+
 // transferItemFor returns the report's item for key.
 func transferItemFor(t *testing.T, r wl.TransferReport, key tag.Key) wl.TransferItem {
 	t.Helper()

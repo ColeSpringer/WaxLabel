@@ -5,10 +5,12 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/colespringer/waxlabel/internal/bits"
 	"github.com/colespringer/waxlabel/internal/core"
+	"github.com/colespringer/waxlabel/internal/frames"
 	"github.com/colespringer/waxlabel/internal/mapping"
 	"github.com/colespringer/waxlabel/tag"
 	"github.com/colespringer/waxlabel/waxerr"
@@ -23,8 +25,8 @@ const hundredNS = 100 * time.Nanosecond
 // parse reads WMA/ASF metadata from the Header Object into a Media.
 // Read-only: document records what was found, no rewrite base. A file cut short, its Data Object
 // running past the end, is as long as its packets measure ([doc.packetLength]), and so is one whose
-// Data Object's size is unset ([doc.unsized]), which states no play duration either. A whole one
-// plays its File Properties duration, which its packets need not match.
+// Data Object's size is unset ([doc.unsized]), which states no play duration either, and a whole one
+// whose stated duration is not what it plays ([doc.statesLength]).
 func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) (*core.Media, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -89,8 +91,8 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	if d.dataStart, d.dataEnd, cut, err = d.locateData(src, limit); err != nil {
 		return nil, err
 	}
-	if cut || d.unsized() {
-		if err := d.packetLength(src, limit); err != nil {
+	if cut || d.unsized() || !d.statesLength() {
+		if err := d.packetLength(src, cut, limit); err != nil {
 			return nil, err
 		}
 	}
@@ -248,6 +250,18 @@ func (d *doc) locateData(src core.ReaderAtSized, limit int64) (start, end int64,
 // Properties states, run to [unsizedEnd].
 func (d *doc) unsized() bool { return d.broadcast && d.packetSize() > 0 }
 
+// statesLength reports whether a whole file plays its File Properties duration. It does where Windows'
+// encoder wrote it for WMA v1 or v2, whose frames do not say how much of the last one plays, and is the
+// best there is where no frames are counted. WMA Pro's is up to a frame more than any decoder plays, and
+// Voice's cut to a millisecond. ffmpeg's muxer, which leaves the File ID zero, states the time the last
+// packet ends at: up to 0.6 s off in a stream copy.
+func (d *doc) statesLength() bool {
+	if d.counter() == nil {
+		return true
+	}
+	return !d.noFileID && (d.formatTag == waveFormatWMAv1 || d.formatTag == waveFormatWMAv2)
+}
+
 // cutPart names what the end of a cut file falls in, for its warning: the Data Object, or, where its
 // size is unset, its last packet, by the bytes that packet lacks.
 func (d *doc) cutPart() string {
@@ -258,13 +272,14 @@ func (d *doc) cutPart() string {
 	return fmt.Sprintf("the last data packet, by %d byte(s),", size-(d.dataEnd-d.dataStart)%size)
 }
 
-// readFileProperties: play duration, preroll, data packet sizes, and the Broadcast flag, under which
-// the file's size, packet count and durations are unset.
+// readFileProperties: File ID, play duration, preroll, data packet sizes, and the Broadcast flag, under
+// which the file's size, packet count and durations are unset.
 // Play duration includes preroll; player length is the difference.
 func (d *doc) readFileProperties(b []byte) {
 	if len(b) < 80 {
 		return
 	}
+	d.noFileID = guid(b[:16]) == guid{}
 	// Range-check before Duration conversion (overflow / negative duration).
 	play, playOK := scaledDuration(binary.LittleEndian.Uint64(b[40:48]), hundredNS)
 	preroll, prerollOK := scaledDuration(binary.LittleEndian.Uint64(b[56:64]), time.Millisecond)
@@ -352,12 +367,15 @@ func (d *doc) readMarkers(b []byte, r *reading) {
 }
 
 // waveFormatWMALossless: depth lives in codec extra bytes, not fixed WAVEFORMATEX.
-const waveFormatWMALossless = 0x0163
+const (
+	waveFormatWMAv1       = 0x0160
+	waveFormatWMAv2       = 0x0161
+	waveFormatWMALossless = 0x0163
+)
 
-// readStreamProperties decodes the first audio stream's number and WAVEFORMATEX, and notes a video
-// stream. WMA v1 and v2 also read from codec extra whether the stream uses the bit reservoir, as
-// ffmpeg's decoder reads it, the second bit of a word at its third byte for v1 and its fifth for v2;
-// WMA Lossless reads its decode depth (16 or 24 only).
+// readStreamProperties decodes the first audio stream's number, WAVEFORMATEX and codec extra
+// ([frames.ParseWaveFormat]), and notes a video stream. WMA Lossless reads its decode depth from the
+// extra (16 or 24 only).
 func (d *doc) readStreamProperties(b []byte) {
 	if len(b) < 54 {
 		return
@@ -377,27 +395,13 @@ func (d *doc) readStreamProperties(b []byte) {
 	d.haveAudio = true
 	d.stream = b[48] & 0x7F
 	copy(d.waveFormat[:], w[:16])
-	d.formatTag = binary.LittleEndian.Uint16(w[0:2])
-	d.channels = int(binary.LittleEndian.Uint16(w[2:4]))
-	d.sampleRate = int(binary.LittleEndian.Uint32(w[4:8]))
+	f, _ := frames.ParseWaveFormat(w)
+	d.formatTag, d.channels, d.sampleRate, d.blockAlign, d.extra = f.Tag, f.Channels, f.Rate, f.Align, slices.Clone(f.Extra)
 	d.byteRate = int(binary.LittleEndian.Uint32(w[8:12]))
 	d.bitsPerSample = int(binary.LittleEndian.Uint16(w[14:16]))
-	var flagsAt int
-	switch d.formatTag {
-	case 0x0160:
-		flagsAt = 2
-	case 0x0161:
-		flagsAt = 4
-	}
-	if flagsAt > 0 && typeLen >= 18 {
-		extra := w[18:min(typeLen, 18+int(binary.LittleEndian.Uint16(w[16:18])))]
-		d.reservoir = len(extra) >= flagsAt+2 && binary.LittleEndian.Uint16(extra[flagsAt:])&0x0002 != 0
-	}
-	if d.formatTag == waveFormatWMALossless && typeLen >= 18 {
-		if cbSize := int(binary.LittleEndian.Uint16(w[16:18])); cbSize >= 18 && 18+cbSize <= typeLen {
-			if depth := int(binary.LittleEndian.Uint16(w[18:20])); depth == 16 || depth == 24 {
-				d.losslessDepth = depth
-			}
+	if d.formatTag == waveFormatWMALossless && len(d.extra) >= 18 {
+		if depth := int(binary.LittleEndian.Uint16(d.extra)); depth == 16 || depth == 24 {
+			d.losslessDepth = depth
 		}
 	}
 }

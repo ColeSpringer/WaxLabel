@@ -512,8 +512,10 @@ func FuzzParse(f *testing.F) {
 	f.Add(relaidJoin)     // Musepack whose audio and trailing bytes a rewrite joins into an APE footer
 	f.Add(relaidOverlap)  // Musepack whose older tag a rewrite uncovers, dropping the duplicate over it
 	f.Add(relaidOverlaps) // the same behind trailing bytes, a Lyrics3 block and an ID3v1 tag
-	f.Add(relaidBudget)   // Musepack whose ID3v1 tags spend the tags a scan takes, which only a strip gives back
-	f.Add(relaidADTS)     // ADTS whose stream runs on from the tag a strip uncovers, which the strip's read must not count
+	// Musepack SV8 cut in a packet's length, which a rewrite's trailing bytes make none.
+	f.Add(slices.Concat(readFixture(f, sv8Stereo)[:48], apeTag(map[string]string{"Title": "Relaid"}), bytes.Repeat([]byte{0xA5}, 40)))
+	f.Add(relaidBudget) // Musepack whose ID3v1 tags spend the tags a scan takes, which only a strip gives back
+	f.Add(relaidADTS)   // ADTS whose stream runs on from the tag a strip uncovers, which the strip's read must not count
 	// WavPack whose damaged first block only a block past the audio, running on into the APE tag an edit
 	// replaces, witnessed: the parse refuses it.
 	f.Add([]byte("ID3000000000000000\x10\x04\x0000000\x00\x00\x00\x0000008A020000wvpk0000\x10\x04\x0000000\x00\x00\x00\x0000008002APETAGEX00000\x00\x00\x000000000A00000000"))
@@ -617,6 +619,46 @@ func FuzzParse(f *testing.F) {
 	if b, err := os.ReadFile(windowsWMA); err == nil {
 		f.Add(b[:windowsWMAPackets+3*windowsWMAPacketLen+1000]) // Windows WMA under the bit reservoir, cut inside a superframe
 	}
+	// WMA Pro and Voice cut after a packet whose last frame runs on into the next.
+	if b, err := os.ReadFile(proWMA); err == nil {
+		f.Add(b[:1699+5*1565])
+	}
+	if b, err := os.ReadFile(voiceWMA); err == nil {
+		f.Add(b[:1727+8*479])
+	}
+	if b, err := os.ReadFile(proTrimWMA); err == nil {
+		f.Add(b) // whole, its frames stating trims
+	}
+	f.Add(testfile.AudioFile(0, 0, [][]byte{mkvACM(0x0161, 40, []byte{4: 2, 9: 0})}, testfile.Cluster(0,
+		testfile.SimpleBlock(1, 0, testfile.XiphLacing, append([]byte{0x37}, make([]byte, 39)...), append([]byte{0x35}, make([]byte, 39)...))))) // WMA v2 in Matroska
+
+	// Matroska tracks counted by what their frames say of themselves: TrueHD, joined, ALAC and WavPack.
+	first, last := truehdUnit(true), truehdUnit(false, 0xD2, 0x34, 0xE0, 0x0A)
+	for codec, blocks := range map[string][][]byte{
+		"A_TRUEHD":   {first, last, slices.Concat(first, truehdUnit(false), last)},
+		"A_ALAC":     {mkvPacket(80, 0x20, 0, 0x04), mkvPacket(80, 0x20, 0, 0x14, 0, 0, 0x15, 0x6C)},
+		"A_WAVPACK4": {mkvPacket(80, 0x22, 0x56), mkvPacket(80, 0x74, 0x22)},
+	} {
+		var frames []byte
+		for i, b := range blocks {
+			frames = append(frames, testfile.SimpleBlock(1, int16(i), testfile.NoLacing, b)...)
+		}
+		config := testfile.El(testfile.IDCodecPrivate, []byte{0, 0, 0x10, 0}, make([]byte, 20)) // ALAC's, 4096 samples a frame
+		f.Add(testfile.AudioFile(0, 100, [][]byte{testfile.AudioTrack(1, codec, 48000, 2, 24, config)}, testfile.Cluster(0, frames)))
+	}
+
+	// GStreamer's MP4, its tags in the sound track, whole and cut in the cover there, and one whose
+	// movie store disagrees, a sibling beside the track's.
+	if b, err := os.ReadFile(gstTrackTags); err == nil {
+		f.Add(b)
+		f.Add(b[:len(b)-600])
+	}
+	f.Add(mp4GstFile(true, testfile.MP4Text("\xa9nam", "Movie Title")))
+	f.Add(testfile.MP4TrackStoreFile(true, mp4Store(append(mp4TrackItems(), mp4SMPBItem(mp4SMPB(2112, 892, 40000)))...),
+		testfile.MP4Atom("udta", mp4Store(mp4SMPBItem(mp4SMPB(2112, 892, 41000)))))) // a gapless item in both stores
+	f.Add(testfile.MP4TrackStoreFile(false, slices.Concat(testfile.MP4Atom("XTRA", []byte("x")), mp4Store(mp4TrackItems()...)),
+		mp4MdtaMeta([]string{"album"}, []string{"Meta Album"})))
+
 	// MP4 lengths: ffmpeg's fragmented layouts, whole and cut, a faststart file cut, and truns of
 	// default samples declaring 2^32-1.
 	for _, data := range [][]byte{mp4FragAAC(), mp4Frag300(), mp4Hybrid(), mp4Ismv()} {
@@ -734,6 +776,18 @@ func FuzzParse(f *testing.F) {
 	countless := mpcSV7Stream(10, 1)
 	copy(countless[4:8], make([]byte, 4))
 	f.Add(slices.Concat(declaring(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), len(countless)), countless, mpcSV7Stream(8, 2)))
+	// Recordings that open inside a frame, on bytes that look like a header, behind a tag, and with a
+	// false pair of frames ahead of the first whole one.
+	f.Add(slices.Concat([]byte{0xFF, 0xFB, 0x53, 0xE3, 0, 0, 0}, adtsStream(1, 2, 50)[:80], adtsStream(2, 30, 200)))
+	for _, s := range midFrameStreams(f) {
+		s.frames = s.frames[:12]
+		file, _ := s.opening(100, 40)
+		chance := slices.Clone(file)
+		copy(chance, []byte{0xFF, 0xFC, 0x21, 0x1A})
+		f.Add(file)
+		f.Add(chance)
+		f.Add(slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), chance))
+	}
 	f.Add(countless)     // alone, as long as its frames walked
 	f.Add(languageMKA()) // comments and a lyric with a TagLanguage
 
@@ -922,7 +976,7 @@ func FuzzParse(f *testing.F) {
 // ilst inside meta, then a follow-up SetChapters on that returned document must splice chpl into
 // self-consistent bytes and parse again cleanly.
 func FuzzChainedMP4ChapterWrite(f *testing.F) {
-	for _, p := range []string{sampleM4B, sampleMP4, notagsMP4} {
+	for _, p := range []string{sampleM4B, sampleMP4, notagsMP4, gstTrackTags} {
 		if b, err := os.ReadFile(p); err == nil {
 			f.Add(b)
 		}

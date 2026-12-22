@@ -7,6 +7,7 @@ import (
 
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/id3"
+	"github.com/colespringer/waxlabel/internal/tail"
 )
 
 // Codec implements core.Codec for MP3.
@@ -107,6 +108,53 @@ func (Codec) SameStream(a, b []byte) bool {
 	f, okA := decodeHeader(a)
 	h, okB := decodeHeader(b)
 	return okA && okB && sameStream(f, h)
+}
+
+// LongestUnit is the length of the longest frame the stream of the frame window opens with can hold
+// ([core.InsideOpener]), padded: of its version, layer and sample rate at the highest bitrate they
+// allow, or, where it states none, of its stream's length ([freeLength]). It is 0 for Layer I: no
+// station sends it, and its header is what small negative numbers and near-white pixels spell.
+func (Codec) LongestUnit(window []byte) int {
+	h, ok := decodeHeader(window)
+	switch {
+	case !ok || h.layer == 1:
+		return 0
+	case h.frameBitrate == 0:
+		h.freeLen = freeLength(window, len(window) < freeSpan(h))
+	default:
+		h.frameBitrate = bitrateTable[bitrateGroup(h.version)][h.layer-1][14] * 1000
+	}
+	h.header[2] |= 2
+	return frameLength(h)
+}
+
+// EndsUnits reports whether rest, the last bytes of the stream window opens with, are its frames to
+// their end ([core.InsideOpener]): free-format ones, whose length too few headers follow to show, are
+// of the length the stream's first frames show.
+func (Codec) EndsUnits(window, rest []byte) bool {
+	h, ok := decodeHeader(window)
+	if !ok {
+		return false
+	}
+	h.freeLen = freeLength(window, len(window) < freeSpan(h))
+	for len(rest) >= 4 {
+		f, ok := h.frame(rest)
+		n := frameLength(f)
+		if !ok || n == 0 {
+			return false
+		}
+		if n >= len(rest) {
+			return true
+		}
+		rest = rest[n:]
+	}
+	return opensHeader(rest, h)
+}
+
+// StreamEnd is where the stream of src from from ends, ahead of the tags behind it
+// ([core.InsideOpener]).
+func (Codec) StreamEnd(src core.ReaderAtSized, from, limit int64) (int64, error) {
+	return tail.Peeled(src, src.Size(), from, limit)
 }
 
 // Parse reads metadata from src into a Media.

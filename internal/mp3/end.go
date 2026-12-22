@@ -214,14 +214,11 @@ func minFrameLen(f mpegInfo) int {
 	if f.frameBitrate == 0 && f.freeLen > 0 {
 		return f.freeLen
 	}
-	group, index := 1, 1
-	if f.version == 1 {
-		group = 0
-		if f.layer == 2 && f.channels == 2 {
-			index = 4
-		}
+	index := 1
+	if f.version == 1 && f.layer == 2 && f.channels == 2 {
+		index = 4
 	}
-	f.frameBitrate = bitrateTable[group][f.layer-1][index] * 1000
+	f.frameBitrate = bitrateTable[bitrateGroup(f.version)][f.layer-1][index] * 1000
 	f.header[2] &^= 2
 	return frameLength(f)
 }

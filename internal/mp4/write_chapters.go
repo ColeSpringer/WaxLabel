@@ -38,7 +38,7 @@ func planChapters(d *doc, base, edited *core.Media, needIlst, picturesChanged bo
 	if err := checkBoxSize32(atomName("udta"), 8+int64(len(reg.udtaPayload))); err != nil {
 		return nil, err
 	}
-	edits := append([]edit{reg.edit()}, cu.extra...)
+	edits := d.dropTrackStore(append([]edit{reg.edit()}, cu.extra...))
 	edits, delta, rel, err := closeMoov(d, edits)
 	if err != nil {
 		return nil, err
@@ -61,14 +61,17 @@ func planChapters(d *doc, base, edited *core.Media, needIlst, picturesChanged bo
 
 	// The written chpl round-trips through its 100 ns / 255-byte encoding.
 	result := tagResult(edited, d, cu.stores(d, needIlst), rel, chplRoundTrip(edited.Chapters))
-	report.Warnings = droppedDupWarnings(report.Warnings, d, base, result, cu.textDups, true)
+	report.Warnings = droppedDupWarnings(report.Warnings, d, base, result, cu.items, cu.textDups, true)
 	return &core.WritePlan{Segments: segs, NoOp: false, Report: report, Result: result}, nil
 }
 
 // droppedDupWarnings reports what the duplicates a write removes hold that the file holds nowhere
-// else: the text atoms dropped with the atom of their name, and on a chapter edit the chpl atoms.
-func droppedDupWarnings(ws []core.Warning, d *doc, base, result *core.Media, texts []core.DuplicateContent, chapterEdit bool) []core.Warning {
+// else: the text atoms dropped with the atom of their name, the sound track's own store, and on a
+// chapter edit the chpl atoms.
+func droppedDupWarnings(ws []core.Warning, d *doc, base, result *core.Media, written []item, texts []core.DuplicateContent, chapterEdit bool) []core.Warning {
 	ws = core.AppendDuplicateBlockDropped(ws, "moov.udta text atom", base.Tags, result.Tags, texts)
+	ws = core.AppendDuplicateBlockDropped(ws, "tag store in the sound track", base.Tags, result.Tags,
+		[]core.DuplicateContent{d.trackContent(base, result, written)})
 	if !chapterEdit {
 		return ws
 	}
@@ -125,14 +128,14 @@ func buildChapterUdta(d *doc, edited *core.Media, needIlst, picturesChanged bool
 	var newKeys []string
 	var qw qtMetaWrite
 	if needIlst {
-		covr := coverItemsToWrite(edited.Pictures, d.items, picturesChanged)
+		covr := coverItemsToWrite(d, edited.Pictures, picturesChanged)
 		// The same encoding decision the ilst path makes, recomputed rather than threaded
 		// through: a chapter edit must not undo an earlier --numeric-genre run either.
-		numericGenre := numericGenreEncoding(d.items, edited.Tags, opts.NumericGenre)
+		numericGenre := numericGenreEncoding(d.sourceItems(), edited.Tags, opts.NumericGenre)
 		var respelled int
 		cu.items, newKeys, respelled = buildIlstItems(d, edited.Tags, covr, numericGenre, cf)
 		cu.ops = respelledOps(respelled)
-		if err := checkBuiltItems(cu.items, d.items, opts.Limits.MaxAllocBytes); err != nil {
+		if err := checkBuiltItems(cu.items, d.sourceItems(), opts.Limits.MaxAllocBytes); err != nil {
 			return cu, err
 		}
 		var err error
@@ -145,7 +148,7 @@ func buildChapterUdta(d *doc, edited *core.Media, needIlst, picturesChanged bool
 		if qw, err = planQTMeta(d, edited, newKeys, false, picturesChanged); err != nil {
 			return cu, err
 		}
-		cu.second, cu.extra, cu.ops = qw.second.items, qw.second.edits, append(cu.ops, qw.second.ops()...)
+		cu.second, cu.extra, cu.ops = qw.second.items, qw.second.edits, slices.Concat(cu.ops, qw.second.ops(), d.trackOps())
 		cu.textDups, cu.reduced = qw.textDups, qw.reducedTexts
 	}
 	inUdta := needIlst && !d.metaAtMoov

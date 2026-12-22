@@ -79,7 +79,7 @@ func planChaptersQT(d *doc, base, edited *core.Media, needIlst, picturesChanged 
 	}
 
 	result := buildQTChapterResult(edited, d, plan, cu.stores(d, needIlst))
-	report.Warnings = droppedDupWarnings(report.Warnings, d, base, result, cu.textDups, true)
+	report.Warnings = droppedDupWarnings(report.Warnings, d, base, result, cu.items, cu.textDups, true)
 	return &core.WritePlan{Segments: segs, NoOp: false, Report: report, Result: result}, nil
 }
 
@@ -165,6 +165,7 @@ func assembleQT(d *doc, edited *core.Media, cu chapterUdta, clearing bool, mts u
 		p.newMdat = renderAtom(atomName("mdat"), chapterSamples(edited.Chapters))
 	}
 
+	edits = d.dropTrackStore(edits)
 	p.moovDelta = sumDelta(edits)
 	// A moov that reaches the end of the file by its declared size takes its real one even
 	// when its length stays, or it would take in the chapter mdat behind it.

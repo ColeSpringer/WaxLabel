@@ -109,6 +109,7 @@ func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabiliti
 			"the long tail is stored as com.apple.iTunes freeform atoms",
 			"values go to one store per file: the ilst when the file has one, moov.udta.meta's ahead of moov.meta's, else its moov.udta text atoms",
 			"moov.udta text atoms and a second ilst follow each write for the keys they hold; a text atom drops a value it cannot hold, and a key the second ilst alone holds stays there",
+			"an ilst in the sound track, where GStreamer's muxers put the tags, is read for what those lack, and a write moves it to the store written",
 			"a key that items of several atoms hold reads from the first; the others, and several items of one atom, stay until the key is edited",
 			"a new mdta entry takes ffmpeg's name for the key, and a track or disc number shares one entry with its total",
 		},
@@ -176,7 +177,7 @@ func (Codec) Capabilities(m *core.Media, opts core.WriteOptions) core.Capabiliti
 	ilst := true
 	if m != nil {
 		if d, ok := m.Native.(*doc); ok && d != nil {
-			refusal, parsed = d.refuseWrite(), d.items
+			refusal, parsed = d.refuseWrite(), d.sourceItems()
 			if len(d.ahead.Stray.Raw) > 0 {
 				// The boxes are always copied as the file holds them, so behind the tag a file
 				// refusing every rewrite takes a strip that changes nothing else.

@@ -87,7 +87,7 @@ func writeTempFile(t *testing.T, name string, content []byte) string {
 }
 
 // readFixture reads a checked-in test file.
-func readFixture(t *testing.T, path string) []byte {
+func readFixture(t testing.TB, path string) []byte {
 	t.Helper()
 	b, err := os.ReadFile(path)
 	if err != nil {

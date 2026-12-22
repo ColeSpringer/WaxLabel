@@ -23,9 +23,10 @@ type doc struct {
 
 	// firstFrameOff is the first ADTS frame: where the tags end, or past a gap, which a rewrite keeps
 	// after the new tag, out of the essence, or in a frame of it where inFrame says that behind the
-	// tag the gap would leave the stream unfound ([id3.MovedOnRewrite]).
+	// tag the gap would leave the stream unfound ([id3.MovedOnRewrite]). bare says the gap needs no
+	// tag ahead of it ([id3.OpensWithoutFront]).
 	firstFrameOff int64
-	inFrame       bool
+	inFrame, bare bool
 	header        adtsHeader // first frame header (essence config)
 	track         core.AudioTrack
 

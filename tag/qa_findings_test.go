@@ -75,22 +75,39 @@ func TestPartialDateToleratesWhitespace(t *testing.T) {
 	}
 }
 
-// TestDescribesOwnAudio checks the copy-exclusion property: keys that describe a file's
-// own audio are flagged, while portable work metadata is not.
+// TestDescribesOwnAudio checks the copy-exclusion property: keys that describe a file, its audio
+// or its container, are flagged, while portable work metadata is not.
 func TestDescribesOwnAudio(t *testing.T) {
 	t.Parallel()
 	own := []Key{
 		Encoder, EncodedBy, EncodingHistory, AcoustIDFingerprint,
 		ReplayGainTrackGain, ReplayGainTrackPeak, ReplayGainAlbumGain, ReplayGainAlbumPeak,
 		"R128_TRACK_GAIN", "R128_ALBUM_GAIN",
+		"MP3GAIN_MINMAX", "MP3GAIN_ALBUM_MINMAX", "MP3GAIN_UNDO",
+		"REPLAYGAIN_REFERENCE_LOUDNESS", "REPLAYGAIN_TRACK_RANGE", "REPLAYGAIN_ALBUM_RANGE",
+		"ENCODER_OPTIONS", "WAVEFORMATEXTENSIBLE_CHANNEL_MASK", "ITUNSMPB", "ITUNNORM", "ENCODING PARAMS", "ENCODING_PARAMS",
+		"MAJOR_BRAND", "MINOR_VERSION", "COMPATIBLE_BRANDS", "HANDLER_NAME", "VENDOR_ID", "COM.ANDROID.VERSION", "TLEN",
+		"BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES", "_STATISTICS_WRITING_APP", "_STATISTICS_WRITING_DATE_UTC", "_STATISTICS_TAGS",
+		"BPS-ENG", "DURATION-ENG", "NUMBER_OF_FRAMES-ENG", "NUMBER_OF_BYTES-ENG", "SOURCE_ID-ENG", "_STATISTICS_TAGS-ENG",
+		"MEDIAFOUNDATIONVERSION", "ISVBR", "WMFSDKVERSION", "WMFSDKNEEDED", "DEVICECONFORMANCETEMPLATE",
+		"WMADRCPEAKREFERENCE", "WMADRCPEAKTARGET", "WMADRCAVERAGEREFERENCE", "WMADRCAVERAGETARGET",
+		"WM/WMADRCPEAKREFERENCE", "WM/WMADRCPEAKTARGET", "WM/WMADRCAVERAGEREFERENCE", "WM/WMADRCAVERAGETARGET",
 	}
 	for _, k := range own {
 		if !k.DescribesOwnAudio() {
-			t.Errorf("%s.DescribesOwnAudio() = false, want true (describes this file's own audio)", k)
+			t.Errorf("%s.DescribesOwnAudio() = false, want true (describes this file, not the work)", k)
 		}
 	}
-	// The AcoustID ID identifies the recording; only the fingerprint is file-specific.
-	notOwn := []Key{AcoustID, Title, Artist, RecordingDate, MBRecordingID, ReplayGainTrackGain + "X"}
+	// The dB checks are for the four gain and peak keys alone: a range is in LU, and mp3gain's
+	// values are no numbers.
+	for _, k := range own[10:] {
+		if IsReplayGainKey(k) || IsR128GainKey(k) || k.Known() {
+			t.Errorf("%s is validated or canonical, want a plain custom key", k)
+		}
+	}
+	// The AcoustID ID identifies the recording; only the fingerprint is file-specific. A SOURCE_ID is
+	// the video a download came from, but for MakeMKV's, which ffmpeg gives with its language.
+	notOwn := []Key{AcoustID, Title, Artist, RecordingDate, MBRecordingID, ReplayGainTrackGain + "X", "SOURCE_ID", "TITLE-ENG", "LANGUAGE"}
 	for _, k := range notOwn {
 		if k.DescribesOwnAudio() {
 			t.Errorf("%s.DescribesOwnAudio() = true, want false (not an own-audio key)", k)

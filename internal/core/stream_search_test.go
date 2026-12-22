@@ -39,6 +39,20 @@ func TestStreamWithinSeesAUnitThatNeedsAThirdOfAWindow(t *testing.T) {
 	}
 }
 
+// A search told to stop past the end of the source ends there, whatever windows it holds: here two
+// that reach the end, each shorter than half a window, the later one put aside.
+func TestStreamWithinStopsAtTheEndOfTheSource(t *testing.T) {
+	s := &streamSearch{src: BytesSource(make([]byte, 40<<10)), limit: 1 << 20}
+	for _, at := range []int64{10_300, 10_000} {
+		if held, err := s.window(at); err != nil || !held {
+			t.Fatalf("setup: a window at %d: %v, %v", at, held, err)
+		}
+	}
+	if at, c, err := s.within(20_000, 20_000+ResyncWindow); err != nil || c != nil {
+		t.Errorf("found %v at %d, %v; want nothing", c, at, err)
+	}
+}
+
 // spanCodec is a stream of units "SPAN" whose length is the 32-bit number 100 bytes into the unit,
 // past its 64-byte head, so the unit spans 104 bytes ([UnitSpanner]). It is registered, as the
 // search for a stream resyncs with the registered codecs.

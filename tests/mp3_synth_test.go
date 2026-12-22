@@ -1104,15 +1104,16 @@ func TestMP3BehindID3WithGapStaysMP3(t *testing.T) {
 	}
 }
 
-// emptiedTagCase runs the last-frame clear on lead + gap + stream for each gap length: the output
-// keeps an empty tag ahead of the gap, padded as the policy sizes any front tag (the old tag's
-// room by default), reads as the same format with the bare stream's digest, and a second clear is a
-// no-op. With no gap the tag goes.
-func emptiedTagCase(t *testing.T, format wl.Format, stream []byte) {
+// emptiedTagCase runs the last-frame clear on lead + gap + stream for gaps no recording that opens
+// inside a frame has ahead of its first whole one, longest being the longest frame of the stream:
+// the output keeps an empty tag ahead of the gap, padded as the policy sizes any front tag (the old
+// tag's room by default), reads as the same format with the bare stream's digest, and a second clear
+// is a no-op. With a shorter gap or none the tag goes.
+func emptiedTagCase(t *testing.T, format wl.Format, stream []byte, longest int) {
 	t.Helper()
 	lead := testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Old Title"))
 	essence := essenceOf(t, stream)
-	for _, n := range []int{1, 2, 64} {
+	for _, n := range []int{longest, longest + 1, longest + 64} {
 		gap := bytes.Repeat([]byte{1}, n)
 		src := slices.Concat(lead, gap, stream)
 		plan, err := mustParseBytes(t, src).Edit().Clear(tag.Title).Prepare()
@@ -1136,7 +1137,7 @@ func emptiedTagCase(t *testing.T, format wl.Format, stream []byte) {
 			t.Errorf("gap %d: a second clear is not a no-op (err %v)", n, err)
 		}
 	}
-	gap := []byte{1, 2, 3}
+	gap := bytes.Repeat([]byte{1, 2, 3}, longest)
 	src := slices.Concat(lead, gap, stream)
 	for name, c := range map[string]struct {
 		policy wl.PaddingPolicy
@@ -1162,20 +1163,23 @@ func emptiedTagCase(t *testing.T, format wl.Format, stream []byte) {
 	if out := applyToBytes(t, slices.Concat(padded, testfile.ID3v1("V1", "", "", "", "", 255)), strip); !bytes.Equal(out, padded) {
 		t.Error("the strip did not leave the empty padded tag, the gap and the stream as they were")
 	}
-	src = slices.Concat(lead, stream)
-	plan, err := mustParseBytes(t, src).Edit().Clear(tag.Title).Prepare()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if out := applyToBytes(t, src, plan); !bytes.Equal(out, stream) {
-		t.Error("with no gap the emptied tag should be removed")
+	for _, gap := range [][]byte{nil, {1}, bytes.Repeat([]byte{1}, longest-1)} {
+		bare := slices.Concat(gap, stream)
+		src = slices.Concat(lead, bare)
+		plan, err := mustParseBytes(t, src).Edit().Clear(tag.Title).Prepare()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := applyToBytes(t, src, plan); !bytes.Equal(out, bare) || !slices.Equal(plan.Report().Operations, []string{"ID3v2 removal"}) {
+			t.Errorf("gap %d: the emptied tag should be removed; operations %v", len(gap), plan.Report().Operations)
+		}
 	}
 }
 
 // Clearing the last frame of an ID3v2 tag that bytes separate from the first MPEG frame keeps an
-// empty tag: without it the file would open with those bytes and no longer read as MP3.
+// empty tag where the file would open with those bytes and no longer read as MP3.
 func TestMP3ClearingTheLastFrameKeepsAHeaderAheadOfLeadingBytes(t *testing.T) {
-	emptiedTagCase(t, wl.FormatMP3, mp3Audio(t))
+	emptiedTagCase(t, wl.FormatMP3, mp3Audio(t), 1045)
 }
 
 // coverWithFrameHeader is a cover item's value, a file name and a JPEG whose comment segment opens
