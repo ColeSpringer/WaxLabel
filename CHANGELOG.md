@@ -25,8 +25,6 @@ All notable changes to this project are documented here.
   Its `Identity` fingerprint is a new one, so a caller that keeps them sees such a file change once.
 - A Matroska or WebM file takes about a sixth fewer reads to parse, a third fewer in an audio file.
 
-## [1.14.1]
-
 ### Fixed
 
 - A long film with a few subtitle tracks reads: past some 14,000 cue points in its Matroska index,
