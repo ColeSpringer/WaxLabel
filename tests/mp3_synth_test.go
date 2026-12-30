@@ -2133,7 +2133,7 @@ func TestMP3JoinOfSeveralRates(t *testing.T) {
 	if tr.TotalSamples != want || tr.SampleRate != 44100 || tr.Codec != alone.Codec || tr.Channels != alone.Channels {
 		t.Errorf("%+v; want %d samples of the first stream's kind, %+v", tr, want, alone)
 	}
-	encoded := 2*300*1152 + 400*576*44100/24000 // at the first rate, delay and padding included
+	const encoded = 2*300*1152 + 400*576*44100/24000 // at the first rate, delay and padding included
 	if rate := (2*300*417 + 400*192) * 8 * 44100 / encoded; tr.Bitrate < rate-1 || tr.Bitrate > rate+1 {
 		t.Errorf("%d bps, want the %d of all three streams", tr.Bitrate, rate)
 	}
