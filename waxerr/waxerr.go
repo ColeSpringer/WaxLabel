@@ -42,7 +42,8 @@ var (
 	// identity recorded at parse time.
 	ErrSourceChanged = errors.New("source changed since parse")
 	// ErrChainedStream means an Ogg stream is chained/multiplexed; reading is
-	// best-effort but writing is refused.
+	// best-effort but writing is refused. A joined MP3 or ADTS stream, which warns
+	// chained-stream too, is written as any other.
 	ErrChainedStream = errors.New("chained stream")
 	// ErrUnalignedStream means an Ogg stream's header and audio are not
 	// cleanly page-aligned, so in-place rewrite is unsafe. Well-formed but

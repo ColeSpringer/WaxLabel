@@ -149,6 +149,8 @@ func TestRebuildReportsJoinedValues(t *testing.T) {
 	edited.Set(tag.Title, "One")
 	edited.Set(tag.Comment, "c1", "c2")
 	edited.Set("MYKEY", "a", "b")
+	// A read splits a list of ids at the slash.
+	edited.Set(tag.MBArtistID, "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d", "83d91898-7763-47d7-b03b-b92132375c47")
 	// One value of two in a frame that holds one is not a join.
 	edited.Set(tag.RecordingDate, "2001", "2002")
 	for _, c := range []struct {

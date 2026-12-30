@@ -44,8 +44,8 @@ var id3TextFrames = map[string]tag.Key{
 var id3KeyFrames = map[tag.Key]string{}
 
 // id3RuleFrames maps the frames internal/id3 decodes by a rule of their own to the keys they read
-// as: a number with its total, a genre list, a comment or lyrics, a date. TDAT and TIME are parts
-// of the date TYER holds.
+// as: a number with its total, a genre list, a comment or lyrics, the musicians, a date. TDAT and
+// TIME are parts of the date TYER holds.
 var id3RuleFrames = map[string][]tag.Key{
 	"TRCK": {tag.TrackNumber, tag.TrackTotal},
 	"TPOS": {tag.DiscNumber, tag.DiscTotal},
@@ -53,6 +53,7 @@ var id3RuleFrames = map[string][]tag.Key{
 	"TCON": {tag.Genre},
 	"COMM": {tag.Comment},
 	"USLT": {tag.Lyrics},
+	"TMCL": {tag.Performer},
 	"TYER": {tag.RecordingDate},
 	"TDAT": {tag.RecordingDate},
 	"TIME": {tag.RecordingDate},

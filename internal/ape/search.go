@@ -48,7 +48,7 @@ func NewSearch(src core.ReaderAtSized, lo, hi, limit int64, maxElements int) (*S
 // that passes every check reading no items but declares items over the limit, or over what the
 // budget has left, is a tag too large to read, refused with [waxerr.ErrSizeTooLarge].
 func (s *Search) Before(hi, minStart int64) (*Tag, bool, error) {
-	marker := []byte(preamble)
+	marker := []byte(Preamble)
 	for {
 		i := bytes.LastIndex(s.win[:min(s.next, max(int(hi-s.lo), 0))], marker)
 		if i < 0 {

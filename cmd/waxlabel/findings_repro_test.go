@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -160,6 +161,13 @@ func TestUnknownKeySuggestions(t *testing.T) {
 	_, errb, _ = runCLI(t, "plan", sampleFLAC, "--clear", "ARTIS")
 	if !strings.Contains(errb, "clearing affects only a custom field") || !strings.Contains(errb, "did you mean ARTIST?") {
 		t.Errorf("--clear ARTIS should note + suggest ARTIST:\n%s", errb)
+	}
+	// CATALOG is an APEv2 item, the catalog number, and a field of its own elsewhere.
+	for _, edit := range [][]string{{"--set", "CATALOG=x"}, {"--clear", "CATALOG"}} {
+		_, errb, _ = runCLI(t, append([]string{"plan", sampleFLAC}, edit...)...)
+		if !strings.Contains(errb, "CATALOGNUMBER in an APEv2 tag") || !strings.Contains(errb, "did you mean CATALOGNUMBER?") {
+			t.Errorf("%v should say what CATALOG is in an APEv2 tag and suggest CATALOGNUMBER:\n%s", edit, errb)
+		}
 	}
 	// A key spelled like an ID3 frame ID means the key that frame holds, not its nearest
 	// spelling (TDRC is two letters from ISRC); a frame that holds no one key gets no guess.
@@ -481,5 +489,41 @@ func TestAddCoverReplacesTheFrontCoverInPlace(t *testing.T) {
 				t.Errorf("pictures = %s; want %s", got, tc.want)
 			}
 		})
+	}
+}
+
+// CATALOG and CATALOGNUMBER are one item of an APEv2 tag, so a set of the one stands beside a clear of
+// the other; elsewhere they are two fields, and each edit has its own.
+func TestSetStandsBesideAClearOfTheSameAPEItem(t *testing.T) {
+	for _, c := range []struct {
+		fixture string
+		want    map[string]string // the keys left, of the two
+	}{
+		{"../../testdata/notags.wv", map[string]string{"CATALOGNUMBER": "NEW"}},
+		{"../../testdata/notags.ape", map[string]string{"CATALOGNUMBER": "NEW"}},
+		{"../../testdata/notags.flac", map[string]string{"CATALOG": "NEW"}},
+	} {
+		for _, write := range []string{"--set", "--add"} {
+			path := copyFixture(t, c.fixture)
+			if _, errb, code := runCLI(t, "set", "--set", "CATALOGNUMBER=OLD", path); code != 0 {
+				t.Fatalf("setup: exit %d: %s", code, errb)
+			}
+			if _, errb, code := runCLI(t, "set", write, "CATALOG=NEW", "--clear", "CATALOGNUMBER", path); code != 0 {
+				t.Fatalf("exit %d: %s", code, errb)
+			}
+			doc, err := wl.ParseFile(t.Context(), path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := map[string]string{}
+			for _, k := range []tag.Key{"CATALOG", tag.CatalogNumber} {
+				if v, ok := doc.Get(k); ok {
+					got[string(k)] = strings.Join(v, "|")
+				}
+			}
+			if !maps.Equal(got, c.want) {
+				t.Errorf("%s %s CATALOG=NEW --clear CATALOGNUMBER: %v, want %v", c.fixture, write, got, c.want)
+			}
+		}
 	}
 }

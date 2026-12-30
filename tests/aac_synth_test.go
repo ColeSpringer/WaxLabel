@@ -443,9 +443,10 @@ func (s sparse) ReadAt(p []byte, off int64) (int, error) {
 // A tag between joined ADTS streams ends where its frames and padding end, as a leading tag does,
 // where frames of the stream open there and run on, frame by frame, to where its size lands: 180
 // frames behind a tag three frames over read 180, and a tag over a whole stream, landing on the
-// first frame of the next, hides none of it. A frame that runs on past where the size lands, or
-// frames of another stream, leave the tag as long as it declares. The tag lies inside the 64 KiB the
-// walk reads at a time or runs on past them.
+// first frame of the next, hides none of it. Nor does one whose size lands inside a frame, which
+// nothing bears out: the search for the stream goes on from where the tag's frames end. Frames of
+// another stream leave the tag as long as it declares. The tag lies inside the 64 KiB the walk reads
+// at a time or runs on past them.
 func TestAACJointTagOverstatingHidesNoStream(t *testing.T) {
 	samples := func(b []byte) uint64 { return mustParseBytes(t, b).Properties().First().TotalSamples }
 	over := func(n int) []byte {
@@ -471,7 +472,7 @@ func TestAACJointTagOverstatingHidesNoStream(t *testing.T) {
 		}{
 			{"180 frames behind a tag three frames over", over(3 * 207), bare, 180 * 1024},
 			{"a tag over a whole stream", over(len(b)), slices.Concat(b, c), 45 * 1024},
-			{"a tag over a whole stream and part of a frame", over(len(b) + 100), slices.Concat(b, c), 0},
+			{"a tag over a whole stream and part of a frame", over(len(b) + 100), slices.Concat(b, c), 45 * 1024},
 			{"a tag over frames of another stream", over(len(mono)), slices.Concat(mono, c), 25 * 1024},
 		} {
 			if got, want := samples(slices.Concat(ahead.data, s.tag, s.behind)), samples(ahead.data)+s.want; got != want {
@@ -509,12 +510,12 @@ func TestAACJoinPastTwoGiBOfTags(t *testing.T) {
 }
 
 // The ADTS frames end the audio. A last frame the end of the file or the tags cut short stays audio,
-// as an MP3's does, while a bad header ends the stream there and leaves the rest as junk.
+// as an MP3's does, while bytes behind the last frame that hold no two frames of the stream one
+// behind the other are junk.
 func TestAACStreamEnd(t *testing.T) {
 	stream := adtsStream(2, 20, 200)
 	cut := stream[:len(stream)-100]
-	corrupt := slices.Clone(stream)
-	corrupt[10*207] = 0xA5 // the eleventh frame loses its sync word
+	lone := slices.Concat(trailerJunk(300), stream[:207], trailerJunk(300))
 	for _, c := range []struct {
 		name  string
 		data  []byte
@@ -523,7 +524,9 @@ func TestAACStreamEnd(t *testing.T) {
 	}{
 		{"last frame cut by the end of the file", cut, cut, 0},
 		{"last frame cut by an ID3v1 tag", slices.Concat(cut, testfile.ID3v1("V1", "", "", "", "", 255)), cut, 0},
-		{"bad header mid-stream", corrupt, corrupt[:10*207], len(corrupt) - 10*207},
+		{"junk behind the last frame", slices.Concat(stream, trailerJunk(70_000)), stream, 70_000},
+		{"a frame alone in junk behind the last one", slices.Concat(stream, lone), stream, len(lone)},
+		{"a frame alone at the end of junk", slices.Concat(stream, trailerJunk(300), stream[:207]), stream, 507},
 		// A tag goes into the stream only when frames of the same stream follow it.
 		{"a tag no frames follow", slices.Concat(stream, ffmpegTag(), trailerJunk(500)), stream, len(ffmpegTag()) + 500},
 		{"a tag before frames of another stream", slices.Concat(stream, ffmpegTag(), adtsStream(1, 20, 200)), stream,
@@ -647,5 +650,306 @@ func TestAACCutInsideTheLastHeader(t *testing.T) {
 				t.Errorf("warnings %v; want trailing-bytes alone", doc.Warnings())
 			}
 		})
+	}
+}
+
+// An ADTS stream that lost bytes from inside one frame to inside a later one, as a radio rip or a
+// dropped download does, reads on where its frames go on, as ffmpeg plays it: the torn frame, whose
+// length ends inside another, is no frame, and nor is one a header lost to damage follows. The bytes
+// from it on stay in the audio, reported, and the digest holds across an edit of a tag. A tag that
+// nothing bears out hides no frame, and takes none with it.
+func TestAACStreamGoesOnPastAHole(t *testing.T) {
+	const size = 207
+	stream := adtsStream(2, 700, 200) // more than two of the walk's reads
+	torn := func(from, to int) []byte { return slices.Concat(stream[:from], stream[to:]) }
+	damaged := slices.Clone(stream)
+	damaged[10*size] = 0xA5 // the eleventh frame loses its sync word
+	twice := slices.Clone(torn(300*size+100, 302*size+50))
+	twice[500*size-(2*size-50)] = 0xA5 // a header again, past the tear
+	// over is a tag of content whose size ends inside the fourth frame behind it.
+	over := func(content []byte) []byte {
+		b := testfile.ID3v2(4, content)
+		copy(b[6:10], testfile.Syncsafe(len(content)+3*size+100))
+		return b
+	}
+	at50 := func(hole ...[]byte) []byte {
+		return slices.Concat(stream[:50*size], slices.Concat(hole...), stream[50*size:])
+	}
+	bare := append([]byte("TAG\x13;020 1"), make([]byte, 118)...)
+	mono := adtsStream(1, 1, 93) // a frame of another configuration
+	held := over(testfile.ID3Frame(4, "PRIV", slices.Concat([]byte("o\x00"), stream[:2*size])))
+	big := testfile.ID3Frame(4, "PRIV", make([]byte, 80_000))
+	for _, c := range []struct {
+		name        string
+		data        []byte
+		frames, gap int
+	}{
+		{"torn in the first read", torn(5*size+100, 8*size+50), 700 - 4, 100 + 157},
+		{"torn where a read ends", torn(316*size+100, 317*size+50), 700 - 2, 100 + 157},
+		{"torn so that its next frame lies across two reads", torn(314*size+100, 314*size+103), 700 - 2, 2*size - 3},
+		{"torn within a frame", torn(5*size+100, 5*size+103), 700 - 2, 2*size - 3},
+		{"a damaged header", damaged, 700 - 2, 2 * size},
+		{"two holes", twice, 700 - 3 - 2, 100 + 157 + 2*size},
+		{"a long run of other bytes", at50(trailerJunk(200_000)), 700 - 1, size + 200_000},
+		{"a frame of another configuration among other bytes", at50(trailerJunk(10), mono), 700 - 1, size + 10 + len(mono)},
+		{"a frame ahead of one of another configuration", at50(trailerJunk(10), stream[:size], mono, trailerJunk(10)), 700 - 1, size + 20 + size + len(mono)},
+		{"a tag whose size ends inside a frame", at50(over(make([]byte, 90))), 700, 100},
+		{"one behind an ID3v1 tag with control bytes", at50(bare, over(make([]byte, 90))), 700, 128 + 100},
+		{"a tag whose size ends inside a frame, frames in it", at50(held), 700, len(held)},
+		// A tag that leads nowhere is read for what the frames ahead of the next allow.
+		{"tags longer than a read, the size of the first alone wrong", slices.Concat(stream, stream, over(big), stream[:50*size], testfile.ID3v2(4, big), stream),
+			3*700 + 50, len(big) + 10},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, c.data)
+			if got := doc.Properties().First().TotalSamples; got != uint64(c.frames)*1024 {
+				t.Errorf("%d frames, want %d", got/1024, c.frames)
+			}
+			if got := nativeSize(doc, "ADTS audio"); got != len(c.data) {
+				t.Errorf("ADTS audio of %d bytes, want the file's %d", got, len(c.data))
+			}
+			w, ok := docWarning(doc, wl.WarnTrailingBytes)
+			if want := fmt.Sprintf("%d byte(s) between the ADTS frames belong to no frame", c.gap); !ok || !strings.HasPrefix(w.Message, want) {
+				t.Errorf("trailing-bytes %q (present %v), want it to begin %q", w.Message, ok, want)
+			}
+			if hasWarning(doc, wl.WarnTruncatedAudio) {
+				t.Error("a hole reads as a truncation")
+			}
+			plan, err := doc.Edit().Set(tag.Album, "x").Prepare()
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := applyToBytes(t, c.data, plan)
+			if !essenceOf(t, out).Equal(essenceOf(t, c.data)) || mustParseBytes(t, out).Properties().First() != doc.Properties().First() {
+				t.Error("an edit of a tag changed the digest or the length")
+			}
+		})
+	}
+}
+
+// A radio rip may open with an intro in a format of its own, the station's frames right behind it or
+// from inside one of them on. The stream goes on in that format, past its holes too, its frames counted
+// at the first one's rate.
+func TestAACStreamGoesOnInAnotherFormat(t *testing.T) {
+	const size = 207
+	intro, station := adtsStream(2, 40, 200), adtsStream(1, 560, 200)
+	for i := 2; i < len(station); i += size {
+		station[i] = 0x4C // 48 kHz
+	}
+	at48 := func(frames uint64) uint64 { return (frames*1024*44100 + 47999) / 48000 }
+	for _, c := range []struct {
+		name string
+		data []byte
+		want uint64
+		hole bool
+	}{
+		{"right behind", slices.Concat(intro, station), 40*1024 + at48(560), false},
+		{"of as many samples a second, in mono", slices.Concat(intro, adtsStream(1, 560, 200)), 600 * 1024, false},
+		{"from inside a frame", slices.Concat(intro, station[100:]), 39*1024 + at48(559), true}, // the frame ahead of a hole is not counted
+		{"with a hole of its own", slices.Concat(intro, station[:300*size+100], station[302*size+50:]), 40*1024 + at48(557), true},
+		{"with a tag of its own", slices.Concat(intro, station[:300*size], testfile.ID3v2(4, make([]byte, 90)), station[300*size:]), 40*1024 + at48(560), false},
+		{"back in the first", slices.Concat(intro, station, intro[100:]), 40*1024 + at48(559) + 39*1024, true},
+		{"its last header cut", slices.Concat(intro, station, station[:4]), 40*1024 + at48(560), false},
+	} {
+		doc := mustParseBytes(t, c.data)
+		if got := doc.Properties().First().TotalSamples; got != c.want {
+			t.Errorf("%s: %d samples, want %d", c.name, got, c.want)
+		}
+		if got := nativeSize(doc, "ADTS audio"); got != len(c.data) {
+			t.Errorf("%s: ADTS audio of %d bytes, want the file's %d", c.name, got, len(c.data))
+		}
+		if hole := strings.Contains(fmt.Sprint(doc.Warnings()), "belong to no frame"); hole != c.hole {
+			t.Errorf("%s: warnings %v, a hole reported %v, want %v", c.name, doc.Warnings(), hole, c.hole)
+		}
+		if !hasWarning(doc, wl.WarnChainedStream) {
+			t.Errorf("%s: warnings %v, want one of the change of format", c.name, doc.Warnings())
+		}
+	}
+}
+
+// An APE tag that no header record opens, among joined ADTS streams or behind a hole, is found by
+// its footer and read out of the audio the walk went on into: the strip keeps the digest.
+func TestAACHoleBeforeAFootersTag(t *testing.T) {
+	stream := adtsStream(2, 60, 200)
+	ape := apeTagText(map[string]string{"Title": "Coda"})
+	for _, c := range []struct {
+		name   string
+		data   []byte
+		frames int
+	}{
+		{"the tag between two streams", slices.Concat(stream, ape, stream), 120},
+		{"a hole ahead of the tag", slices.Concat(stream[:5*207+100], stream[8*207+50:], ape, stream), 60 - 4 + 60},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			doc := mustParseBytes(t, c.data)
+			if got := doc.Properties().First().TotalSamples; got != uint64(c.frames)*1024 || !hasFamily(doc, wl.FamilyAPEv2, tag.Title) {
+				t.Errorf("%d frames, warnings %v; want %d and the APE tag read", got/1024, doc.Warnings(), c.frames)
+			}
+			plan, err := doc.Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip), wl.WithVerifyEssence())
+			if err != nil {
+				t.Fatal(err)
+			}
+			out := applyToBytes(t, c.data, plan)
+			if bytes.Contains(out, []byte("APETAGEX")) || !essenceOf(t, out).Equal(essenceOf(t, c.data)) {
+				t.Error("the strip kept the tag or changed the digest")
+			}
+		})
+	}
+}
+
+// Chapters joined end to end, each with the APE tag Mp3tag ends an ADTS file with, are
+// as long as they are together, however many they are and however long, past the 64 KiB the tail
+// searches and the 32 tags it takes. Each tag is read, stands out of the audio essence and is one a
+// strip takes, which leaves the digest as an edit does.
+func TestAACChaptersWithAPETags(t *testing.T) {
+	at := func(rate byte, frames int) []byte { // rate is the sampling-frequency index
+		s := adtsStream(2, frames, 200)
+		for i := 0; i < len(s); i += 207 {
+			s[i+2] = s[i+2]&^0x3C | rate<<2
+		}
+		return s
+	}
+	const long, short = 400, 20 // frames: 81 KiB, and 4
+	for _, c := range []struct {
+		name          string
+		chapters      int
+		frames        int
+		opens, closes []byte // the other tags of a chapter: ahead of it, and behind its APE tag
+		mixed         bool   // every second chapter at 48 kHz
+	}{
+		{"three", 3, long, nil, nil, false},
+		{"three short ones", 3, short, nil, nil, false},
+		{"forty", 40, long, nil, nil, false},
+		{"forty short ones", 40, short, nil, nil, false},
+		{"five, an ID3v1 tag each", 5, long, nil, id3v1Tag(), false},
+		{"five, all three tags each", 5, long, ffmpegTag(), id3v1Tag(), false},
+		{"five of two rates", 5, long, nil, nil, true},
+		{"two hundred short ones, all three tags each", 200, short, ffmpegTag(), id3v1Tag(), false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var data, bare []byte
+			var want uint64
+			for i := range c.chapters {
+				rate, samples := byte(4), uint64(c.frames)*1024
+				if c.mixed && i%2 == 1 {
+					rate, samples = 3, (samples*44100+47999)/48000
+				}
+				want += samples
+				data = slices.Concat(data, c.opens, at(rate, c.frames), headedAPETag(t, "Title", fmt.Sprint("Part ", i+1)), c.closes)
+				bare = slices.Concat(bare, c.opens, at(rate, c.frames), c.closes)
+			}
+			read := &byteCounter{ReaderAtSized: wl.BytesSource(data)}
+			doc, err := wl.Parse(t.Context(), read)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := doc.Properties().First().TotalSamples; got != want {
+				t.Errorf("%d samples, want the chapters' %d", got, want)
+			}
+			if limit := 4*int64(len(data)) + 512<<10; read.n > limit {
+				t.Errorf("read %d bytes of a file of %d, want at most %d", read.n, len(data), limit)
+			}
+			tags, kept := 0, 0
+			for _, e := range doc.Native().Describe() {
+				if strings.HasPrefix(e.Kind, "APEv2") {
+					tags++
+				}
+			}
+			for _, w := range doc.Warnings() {
+				if strings.Contains(w.Message, "belong to no tag") || strings.Contains(w.Message, "belong to no frame") {
+					t.Errorf("warning %q, want none of bytes that are no audio", w.Message)
+				}
+				if strings.Contains(w.Message, "goes on with across") {
+					kept++
+				}
+			}
+			if chained := hasWarning(doc, wl.WarnChainedStream); chained != c.mixed {
+				t.Errorf("warnings %v, a change of format reported %v, want %v", doc.Warnings(), chained, c.mixed)
+			}
+			if tags != c.chapters || kept != 1 {
+				t.Errorf("%d APE tags and %d warnings of audio across them, want %d and 1", tags, kept, c.chapters)
+			}
+			essence := essenceOf(t, data)
+			strip, err := doc.Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip), wl.WithVerifyEssence())
+			if err != nil {
+				t.Fatal(err)
+			}
+			stripped := applyToBytes(t, data, strip)
+			if n := bytes.Count(stripped, []byte("APETAGEX")); n != 0 || !essenceOf(t, stripped).Equal(essence) {
+				t.Errorf("the strip kept %d APE records or changed the digest", n)
+			}
+			if got := mustParseBytes(t, stripped).Properties().First().TotalSamples; got != want {
+				t.Errorf("stripped: %d samples, want %d", got, want)
+			}
+			if c.opens == nil && c.closes == nil && !bytes.Equal(stripped, bare) {
+				t.Errorf("the strip left %d bytes, want the chapters' %d", len(stripped), len(bare))
+			}
+			edit, err := doc.Edit().Set(tag.Title, "Whole").Prepare(wl.WithVerifyEssence())
+			if err != nil {
+				t.Fatal(err)
+			}
+			edited := applyToBytes(t, data, edit)
+			if got := mustParseBytes(t, edited); got.Properties().First().TotalSamples != want || got.Fields().Title != "Whole" ||
+				!essenceOf(t, edited).Equal(essence) {
+				t.Errorf("edited: %d samples, title %q, digest kept %v", got.Properties().First().TotalSamples, got.Fields().Title, essenceOf(t, edited).Equal(essence))
+			}
+		})
+	}
+}
+
+// A join whose last chapter broke off is reported truncated by what its last frame lacks, however many
+// chapters with APE tags lie ahead of it, and also where a tagger ended it with one all the same.
+func TestAACCutLastChapterBehindAPETagsIsTruncated(t *testing.T) {
+	whole, coda := adtsStream(2, 400, 200), headedAPETag(t, "Title", "Coda")
+	cut := whole[:len(whole)-100]
+	for _, c := range []struct {
+		name  string
+		data  []byte
+		ahead uint64 // the chapters ahead of it
+	}{
+		{"alone", cut, 0},
+		{"behind one", slices.Concat(whole, coda, cut), 1},
+		{"behind two", slices.Concat(whole, coda, whole, coda, cut), 2},
+		{"behind two, with a tag of its own", slices.Concat(whole, coda, whole, coda, cut, coda, id3v1Tag()), 2},
+	} {
+		doc := mustParseBytes(t, c.data)
+		w, _ := docWarning(doc, wl.WarnTruncatedAudio)
+		if want := "the last ADTS frame, by 100 byte(s), declares more audio than the file holds"; !strings.HasPrefix(w.Message, want) {
+			t.Errorf("%s: warnings %v, want one that begins %q", c.name, doc.Warnings(), want)
+		}
+		if got, want := doc.Properties().First().TotalSamples, (c.ahead*400+399)*1024; got != want {
+			t.Errorf("%s: %d samples, want %d", c.name, got, want)
+		}
+	}
+}
+
+// What an ADTS stream costs to read stays within a few times its bytes however many holes, tags
+// that nothing bears out and lone headers it holds.
+func TestAACHolesReadNoMoreThanTheFile(t *testing.T) {
+	two := adtsStream(2, 2, 0)
+	far := []byte{'I', 'D', '3', 4, 0, 0, 0, 0x10, 0, 0} // a tag of 256 KiB, which ends in no frame
+	// Tags whose frames all lead on to one run of more frames than the limit reads, so that nothing
+	// of the tag is stepped over and the frames right behind it are met next.
+	chain := bytes.Repeat(testfile.ID3Frame(3, "TIT2", []byte{0, 'x'}), 10_100)
+	var led []byte
+	for n := 1000; n > 0; n-- {
+		behind := (n-1)*(len(two)+20) + len(two) // the units behind this tag's frame header
+		led = append(led, slices.Concat(two, []byte{'I', 'D', '3', 3, 0, 0, 0, 0x7F, 0x7F, 0x7F}, []byte("PRIV"), testfile.BE32(behind), []byte{0, 0})...)
+	}
+	for name, data := range map[string][]byte{
+		"holes":                         bytes.Repeat(slices.Concat(two, []byte{0xA5}), 40_000),
+		"APE tags past the limit":       bytes.Repeat(slices.Concat(two, headedAPETag(t, "Title", "T")), 20_000),
+		"lone headers":                  slices.Concat(two, bytes.Repeat(slices.Concat(two[:7], []byte{0xA5}), 100_000)),
+		"tags past the read":            bytes.Repeat(slices.Concat(two, far), 20_000),
+		"tags whose frames run far":     slices.Concat(led, two, chain),
+		"syncs of a long frame, no end": slices.Concat(two, bytes.Repeat([]byte{0xFF, 0xF1, 0x50, 0x83, 0xFF, 0xE0, 0xA5}, 100_000)),
+	} {
+		read := &byteCounter{ReaderAtSized: wl.BytesSource(data)}
+		if _, err := wl.Parse(t.Context(), read, wl.WithLimits(wl.Limits{MaxElements: 10_000})); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if limit := 4*int64(len(data)) + 512<<10; read.n > limit {
+			t.Errorf("%s: read %d bytes of a file of %d, want at most %d", name, read.n, len(data), limit)
+		}
 	}
 }

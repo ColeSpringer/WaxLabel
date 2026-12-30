@@ -1,4 +1,4 @@
-// This file covers APEv2 item names. Convention table for foobar2000/Mp3tag spellings.
+// This file covers APEv2 item names. Convention table for foobar2000/Mp3tag/Picard spellings.
 package mapping
 
 import (
@@ -33,6 +33,7 @@ var apeKeys = map[string]tag.Key{
 	"label":                   tag.Label,
 	"musicbrainz_albumstatus": tag.ReleaseStatus,
 	"musicbrainz_albumtype":   tag.ReleaseType,
+	"mixartist":               tag.Remixer, // Picard and Mp3tag
 	// Matroska native spellings (tag/aliases.go edit aliases); needed so sets replace, not append.
 	"lead_performer": tag.Artist,
 	"date_recorded":  tag.RecordingDate,
@@ -73,6 +74,7 @@ var apeNames = map[tag.Key]string{
 	tag.ISRC:          "ISRC",
 	tag.CatalogNumber: "Catalog",
 	tag.Label:         "Label",
+	tag.Remixer:       "MixArtist",
 }
 
 // CanonicalAPE maps a native APE item name to its canonical key: apeKeys, then [tag.AliasKey],

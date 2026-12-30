@@ -203,22 +203,23 @@ func rejectEmptyScalarFlags(cmd *cobra.Command) error {
 // patch compiles --set/--add/--clear into a presence-aware patch.
 // Malformed input or the same key in write and clear is a usage error (exit 2); a key the
 // tag model refuses keeps its own class (invalid-key, exit 2 too).
-// Clears run last, so set+add vs clear conflicts are rejected up front.
+// set+add vs clear conflicts are rejected up front. Clears run first: two keys that one file
+// holds as one, as an APEv2 tag does CATALOG and CATALOGNUMBER, keep what is written.
 func (e *editFlags) patch() (tag.TagPatch, error) {
-	var p tag.TagPatch
+	var p, writes tag.TagPatch
 	for _, kv := range e.set {
 		k, v, err := splitAssign(kv)
 		if err != nil {
 			return p, err
 		}
-		p.Set(k, v)
+		writes.Set(k, v)
 	}
 	for _, kv := range e.add {
 		k, v, err := splitAssign(kv)
 		if err != nil {
 			return p, err
 		}
-		p.Add(k, v)
+		writes.Add(k, v)
 	}
 	// set+add on one key is legal; (set|add) vs clear is not.
 	for _, ks := range e.clear {
@@ -226,18 +227,19 @@ func (e *editFlags) patch() (tag.TagPatch, error) {
 		if err != nil {
 			return p, err
 		}
-		if p.Writes(k) {
+		if writes.Writes(k) {
 			return p, usagef("%s is given to both --set/--add and --clear; remove one (they conflict)", tag.ElideKey(k))
 		}
 		p.Clear(k)
 	}
 	if e.stripEncoder {
 		// --strip-encoder clears ENCODER; name that flag in conflict messages.
-		if p.Writes(tag.Encoder) {
+		if writes.Writes(tag.Encoder) {
 			return p, usagef("%s is given to both --set/--add and --strip-encoder; remove one (they conflict)", tag.Encoder)
 		}
 		p.Clear(tag.Encoder)
 	}
+	p.Append(writes)
 	return p, nil
 }
 
@@ -879,7 +881,11 @@ func notifyUnknownKeys(errOut io.Writer, ce *compiledEdit, strict, asJSON bool) 
 	})
 	notes := &cappedNotes{w: errOut, noun: "unknown key(s)"}
 	for _, k := range note {
-		notes.printf("note: %s is not a known key; treated as a custom field where the format permits%s\n", tag.ElideKey(k), didYouMean(k))
+		as := "treated as a custom field where the format permits"
+		if held, ok := apeItemKey(k); ok {
+			as = fmt.Sprintf("it is %s in an APEv2 tag, and elsewhere %s", held, as)
+		}
+		notes.printf("note: %s is not a known key; %s%s\n", tag.ElideKey(k), as, didYouMean(k))
 	}
 	notes.done()
 	// One trailing hint after per-key lines, not repeated per key.
@@ -889,13 +895,24 @@ func notifyUnknownKeys(errOut io.Writer, ce *compiledEdit, strict, asJSON bool) 
 	return err
 }
 
+// apeItemKey is the key an APEv2 item named k reads as, where that is another: an edit of k is one of
+// that key in a file whose own tag is APEv2.
+func apeItemKey(k tag.Key) (tag.Key, bool) {
+	held, ok := mapping.CanonicalAPE(string(k))
+	return held, ok && held != k
+}
+
 // didYouMean returns "; did you mean KEY?", or "": the key an ID3 frame ID stands for, where
-// k is spelled like one, else the nearest spelling ([tag.ClosestKey]).
+// k is spelled like one, the key an APEv2 item of that name reads as, else the nearest spelling
+// ([tag.ClosestKey]).
 func didYouMean(k tag.Key) string {
 	if held, frame := id3.FrameIDKey(string(k)); frame {
 		if held == "" {
 			return ""
 		}
+		return fmt.Sprintf("; did you mean %s?", held)
+	}
+	if held, ok := apeItemKey(k); ok {
 		return fmt.Sprintf("; did you mean %s?", held)
 	}
 	if s, ok := tag.ClosestKey(string(k)); ok {
@@ -925,7 +942,11 @@ func notifyClearKeys(errOut io.Writer, ce *compiledEdit, asJSON bool) {
 				tag.ElideKey(k), owned, ownedClearFlags[owned], owned)
 			continue
 		}
-		notes.printf("note: %s is not a known key (clearing affects only a custom field of that exact name)%s\n", tag.ElideKey(k), didYouMean(k))
+		only := "a custom field of that exact name"
+		if held, ok := apeItemKey(k); ok {
+			only += fmt.Sprintf(", or %s in an APEv2 tag", held)
+		}
+		notes.printf("note: %s is not a known key (clearing affects only %s)%s\n", tag.ElideKey(k), only, didYouMean(k))
 	}
 }
 

@@ -1,6 +1,7 @@
 package id3
 
 import (
+	"cmp"
 	"fmt"
 	"maps"
 	"slices"
@@ -107,11 +108,12 @@ type RebuildInfo struct {
 	// DroppedEmptyValues lists changed keys set to an all-empty value that no frame was
 	// written for. Plain text frames store a present-empty value; the genre, number-pair,
 	// movement and date frames do not. Read off the rendered frames. An involved-people
-	// role is DroppedInvolvedEmpties' to list. See detectDroppedEmptyValues.
+	// credit is DroppedInvolvedEmpties' to list. See detectDroppedEmptyValues.
 	DroppedEmptyValues []tag.Key
-	// DroppedInvolvedEmpties lists changed involved-people role keys carrying an empty
-	// value. TIPL/IPLS store function/name pairs and drop a nameless pair on write and
-	// read, so an empty at any position vanishes. See detectDroppedInvolvedEmpties.
+	// DroppedInvolvedEmpties lists changed involved-people keys, the roles and PERFORMER,
+	// carrying an empty value. TIPL, TMCL and IPLS store function/name pairs and drop a
+	// nameless pair on write and read, so an empty at any position vanishes. See
+	// detectDroppedInvolvedEmpties.
 	DroppedInvolvedEmpties []tag.Key
 	// ChapterOverflow is set when a chapter edit clamped a start or end past the CHAP
 	// frame's 32-bit millisecond field (~49.7 days).
@@ -162,7 +164,7 @@ func RebuildFrames(orig []Frame, base, edited tag.TagSet, version byte,
 	produced := map[string]bool{}
 	dirty := map[string]bool{}
 	for k := range changed {
-		for _, rid := range keyRenderIDs(k, version) {
+		for _, rid := range renderIDs(k, edited, version) {
 			dirty[rid] = true
 		}
 	}
@@ -185,9 +187,15 @@ func RebuildFrames(orig []Frame, base, edited tag.TagSet, version byte,
 	// original frames for the re-rendered ones.
 	var origSyltLang, origSyltDesc string // first projecting lyrics SYLT's language and descriptor (authored-set fallback)
 	var sawSyltLang bool
-	origTXXXDesc := map[string]string{}       // TXXX render token -> original description (verbatim casing)
-	var origInvolved []involvedPerson         // unmodelled well-formed TIPL/IPLS involvements, preserved on write
-	seenInvolved := map[involvedPerson]bool{} // dedup across repeated or multiple involved-people frames
+	origTXXXDesc := map[string]string{} // TXXX render token -> original description (verbatim casing)
+	// The performers' pairs a TIPL or IPLS re-rendered for its roles holds behind them: the file's
+	// own, unless the edit changes PERFORMER, which then writes them all to IPLS in v2.3 and, out of
+	// these frames, to TMCL in v2.4 or where they keep apart ([performersApart]).
+	var performers []involvedPerson
+	performersChanged := changed[tag.Performer]
+	if performersChanged && version < 4 && !performersApart(edited, version) {
+		performers = performerPairs(edited)
+	}
 	for _, f := range orig {
 		switch f.ID {
 		case "SYLT":
@@ -210,22 +218,11 @@ func RebuildFrames(orig []Frame, base, edited tag.TagSet, version byte,
 				}
 			}
 		case "TIPL", "IPLS":
-			// Recover unmodelled involvements (mastering, recording, ...) so a role edit that
-			// re-renders this frame keeps them. The known-check uses the read path's case-folding
-			// lookup: a capitalized "Producer" already re-emits from edited, and exact matching
-			// would duplicate it. Dedup by exact (function, name) across repeated frames. The
-			// write version equals the source version, so a preserved unknown stays in the frame
-			// it came from. Splitting v2.4 TMCL instrument credits out of TIPL is deferred (see
-			// the package's TMCL scope note).
-			for _, p := range decodeInvolvedPeople(f.Body) {
-				if _, known := mapping.ID3InvolvedRoleKey(p.Function); known {
-					continue
-				}
-				if seenInvolved[p] {
-					continue
-				}
-				seenInvolved[p] = true
-				origInvolved = append(origInvolved, p)
+			switch held := performersBesideRoles(f); {
+			case !performersChanged:
+				performers = append(performers, held...)
+			case len(held) > 0:
+				dirty[keyRenderIDs(tag.Producer, version)[0]] = true
 			}
 		}
 	}
@@ -252,12 +249,15 @@ func RebuildFrames(orig []Frame, base, edited tag.TagSet, version byte,
 			u := textFrames(rid, orig, core.AlignTextItems(se.Lyrics, edited, tag.Lyrics), version, opts.Multi)
 			frames, info.DroppedLyrics = u.frames, u.dropped
 		default:
-			frames, v23multi = renderUnit(rid, edited, version, opts, origTXXXDesc, origInvolved)
+			frames, v23multi = renderUnit(rid, edited, version, opts, origTXXXDesc, performers)
 		}
 		units[rid] = renderedUnit{frames, v23multi}
 		unitFrames = append(unitFrames, frames...)
 	}
 	held := frameValues(unitFrames, version)
+	if !performersChanged {
+		held.Delete(tag.Performer) // the pairs a unit carries are its frame's own: another that repeats them stays
+	}
 
 	root := rootTOC(orig)
 	for i, f := range orig {
@@ -410,7 +410,7 @@ func RebuildFrames(orig []Frame, base, edited tag.TagSet, version byte,
 	info.ExtraPairValues = detectExtraPairValues(changed, edited)
 	info.DroppedTrailingValues = detectDroppedTrailingValues(changed, edited, version, opts.Multi, commentTrailingEmpty)
 	info.DroppedEmptyValues = detectDroppedEmptyValues(changed, edited, produced, version, info)
-	info.DroppedInvolvedEmpties = detectDroppedInvolvedEmpties(changed, edited)
+	info.DroppedInvolvedEmpties = detectDroppedInvolvedEmpties(changed, edited, version)
 	info.JoinedValues = detectJoinedValues(changed, edited, out, version, opts.Multi)
 	return out, info
 }
@@ -653,10 +653,9 @@ func frameRenderID(f Frame) (string, bool) {
 		// Apple's movement frames are managed but not T-prefixed, so the T-prefix
 		// tail below never reaches them.
 		return f.ID, true
-	case "TIPL", "IPLS":
-		// Managed so a role edit re-renders the frame and drops a stale cross-version
-		// sibling. TIPL already reaches the T-prefix tail; naming IPLS makes it managed too.
-		// TMCL stays a pass-through T frame.
+	case "TIPL", "TMCL", "IPLS":
+		// Managed so an edit of a credit re-renders the frame and drops a stale cross-version
+		// sibling. TIPL and TMCL reach the T-prefix tail; naming IPLS makes it managed too.
 		return f.ID, true
 	}
 	if isDateFrame(f.ID) {
@@ -710,7 +709,11 @@ func frameKeys(f Frame) []tag.Key {
 			return nil
 		}
 	case "TIPL", "IPLS":
-		return slices.Clone(mapping.ID3InvolvedKeys())
+		keys := slices.Clone(mapping.ID3InvolvedKeys())
+		if len(performersBesideRoles(f)) > 0 {
+			keys = append(keys, tag.Performer)
+		}
+		return keys
 	}
 	if keys, ok := mapping.ID3RuleFrameKeys(f.ID); ok {
 		return slices.Clone(keys)
@@ -783,6 +786,15 @@ func heldBy(f Frame, held tag.TagSet, version byte) bool {
 	return true
 }
 
+// renderIDs is [keyRenderIDs] for the values edited holds of key: performers that keep apart
+// ([performersApart]) go to their user text frame.
+func renderIDs(key tag.Key, edited tag.TagSet, version byte) []string {
+	if key == tag.Performer && performersApart(edited, version) {
+		return []string{"TXXX\x00PERFORMER"}
+	}
+	return keyRenderIDs(key, version)
+}
+
 // keyRenderIDs returns the render tokens a change to key dirties under the write
 // version.
 func keyRenderIDs(key tag.Key, version byte) []string {
@@ -823,6 +835,11 @@ func keyRenderIDs(key tag.Key, version byte) []string {
 			return []string{"TIPL"}
 		}
 		return []string{"IPLS"}
+	case tag.Performer:
+		if version >= 4 {
+			return []string{"TMCL"}
+		}
+		return []string{"IPLS"}
 	}
 	if id, ok := mapping.ID3KeyFrame(key); ok {
 		return []string{id}
@@ -834,9 +851,9 @@ func keyRenderIDs(key tag.Key, version byte) []string {
 }
 
 // ownTextFrameKey reports whether a custom key is spelled as a text frame ID that the read
-// path projects as the custom key of that name, one with no meaning of its own here (TMCL,
+// path projects as the custom key of that name, one with no meaning of its own here (TKEY,
 // or an unknown TFOO), so the key round-trips in that frame. Any other frame-ID spelling
-// (a mapped frame, a date, TCON, TRCK, TPOS, TIPL, TXXX) is stored as TXXX described by
+// (a mapped frame, a date, TCON, TRCK, TPOS, TIPL, TMCL, TXXX) is stored as TXXX described by
 // the ID, since its own frame would read back as something else.
 func ownTextFrameKey(key tag.Key) bool {
 	// conformantFrameID guarantees len == 4, so id[0] is safe, and keeps the allowed byte
@@ -846,7 +863,7 @@ func ownTextFrameKey(key tag.Key) bool {
 		return false
 	}
 	switch id {
-	case "TXXX", "TCON", "TRCK", "TPOS", "TIPL":
+	case "TXXX", "TCON", "TRCK", "TPOS", "TIPL", "TMCL":
 		return false
 	}
 	_, mapped := mapping.ID3FrameKey(id)
@@ -855,8 +872,9 @@ func ownTextFrameKey(key tag.Key) bool {
 
 // renderUnit renders the frame(s) for a render token from the edited tag set,
 // returning an empty slice when the underlying field is now absent (the frame is
-// dropped). It also reports whether a v2.3 NUL-separated multi-value was emitted.
-func renderUnit(token string, edited tag.TagSet, version byte, opts WriteOpts, origTXXXDesc map[string]string, origInvolved []involvedPerson) ([]Frame, bool) {
+// dropped). It also reports whether a v2.3 NUL-separated multi-value was emitted. performers are
+// the performers' pairs a TIPL or IPLS holds behind its roles.
+func renderUnit(token string, edited tag.TagSet, version byte, opts WriteOpts, origTXXXDesc map[string]string, performers []involvedPerson) ([]Frame, bool) {
 	switch {
 	case strings.HasPrefix(token, "TXXX\x00"):
 		key := txxxKeyForToken(token[len("TXXX\x00"):])
@@ -913,9 +931,8 @@ func renderUnit(token string, edited tag.TagSet, version byte, opts WriteOpts, o
 		return renderDatePart(version, "TORY", edited, tag.OriginalDate, partYear)
 	case token == "TIPL" || token == "IPLS":
 		// Gather all five role keys from edited, not just changed ones: an unchanged sibling
-		// role on the same frame must re-emit. Then append the recovered unknown involvements
-		// (already filtered and deduped in RebuildFrames) in original order.
-		var flat []string
+		// role on the same frame must re-emit.
+		var people []involvedPerson
 		for _, k := range mapping.ID3InvolvedKeys() {
 			fn, ok := mapping.ID3InvolvedFunction(k)
 			if !ok {
@@ -929,18 +946,12 @@ func renderUnit(token string, edited tag.TagSet, version byte, opts WriteOpts, o
 				if name == "" {
 					continue // a nameless credit carries no data and would not read back
 				}
-				flat = append(flat, fn, name)
+				people = append(people, involvedPerson{fn, name})
 			}
 		}
-		for _, p := range origInvolved {
-			flat = append(flat, p.Function, p.Name)
-		}
-		if len(flat) == 0 {
-			return nil, false
-		}
-		// The function/name NUL-separation is the spec-defined TIPL/IPLS body, not the v2.3
-		// multi-value extension, so bypass renderByPolicy and report v23multi=false.
-		return []Frame{{ID: token, Body: encodeTextFrame(chooseEncoding(version, flat), flat)}}, false
+		return involvedFrames(version, token, append(people, performers...)), false
+	case token == "TMCL":
+		return involvedFrames(version, token, performerPairs(edited)), false
 	default: // simple or pass-through text frame
 		key, mapped := mapping.ID3FrameKey(token)
 		if !mapped {
@@ -958,6 +969,44 @@ func renderUnit(token string, edited tag.TagSet, version byte, opts WriteOpts, o
 		}
 		return renderText(version, token, vals, opts.Multi)
 	}
+}
+
+// involvedFrames is the one frame id that holds people as function/name pairs, none for no pair. The
+// NUL-separation is the body the specification defines, not the v2.3 multi-value extension, so
+// the multi-value policy has no say.
+func involvedFrames(version byte, id string, people []involvedPerson) []Frame {
+	if len(people) == 0 {
+		return nil
+	}
+	flat := make([]string, 0, 2*len(people))
+	for _, p := range people {
+		flat = append(flat, p.Function, p.Name)
+	}
+	return []Frame{{ID: id, Body: encodeTextFrame(chooseEncoding(version, flat), flat)}}
+}
+
+// performersApart reports whether the PERFORMER values of edited keep to a user text frame, as
+// every key with no frame of its own does: in v2.3, whose one list would read a performer with a
+// production role, an engineer, as that credit.
+func performersApart(edited tag.TagSet, version byte) bool {
+	return version < 4 && slices.ContainsFunc(performerPairs(edited), func(p involvedPerson) bool {
+		k, _ := credit("IPLS", p)
+		return k != tag.Performer
+	})
+}
+
+// performerPairs are the pairs the PERFORMER values of edited make, in order, each split as the
+// typed view splits it: the role its function, noRole for a bare name. A value with no name makes
+// none ([detectDroppedInvolvedEmpties]).
+func performerPairs(edited tag.TagSet) []involvedPerson {
+	vals, _ := edited.Get(tag.Performer)
+	var out []involvedPerson
+	for _, v := range vals {
+		if c := tag.ParsePerformer(v); c.Name != "" {
+			out = append(out, involvedPerson{Function: cmp.Or(c.Role, noRole), Name: c.Name})
+		}
+	}
+	return out
 }
 
 // DefaultLanguage is the language a comment or lyric written without one gets, the one players
@@ -1317,7 +1366,7 @@ func detectExtraPairValues(changed map[tag.Key]bool, edited tag.TagSet) []ExtraV
 // (len > 1, final "") that a NUL-separated frame cannot store: it emits no trailing
 // terminator, and decodeStringsTracked strips exactly that empty on read. Only v2.4 and
 // v2.3 under ID3MultiNullSep write NUL-separated; repeat-frame keeps the empty as its own
-// frame and slash-join collapses the whole value, so neither warns. Involved-people roles
+// frame and slash-join collapses the whole value, so neither warns. Involved-people credits
 // are excluded: detectDroppedInvolvedEmpties covers them (WRITER is a TXXX key and stays
 // here). So are COMMENT, whose frames hold the texts of one description and language each
 // (commentTrailingEmpty is [textFrames]' verdict), LYRICS, one frame per text, and the keys of
@@ -1332,7 +1381,7 @@ func detectDroppedTrailingValues(changed map[tag.Key]bool, edited tag.TagSet, ve
 		return dropped // repeat-frame preserves the empty; slash-join collapses the whole multi-value
 	}
 	for k := range changed {
-		if _, isInvolvedRole := mapping.ID3InvolvedFunction(k); isInvolvedRole {
+		if involvedKey(k, edited, version) {
 			continue // handled by detectDroppedInvolvedEmpties (all positions, all versions/policies)
 		}
 		if k == tag.Comment || k == tag.Lyrics || PairFrameKey(k) {
@@ -1352,8 +1401,9 @@ func detectDroppedTrailingValues(changed map[tag.Key]bool, edited tag.TagSet, ve
 
 // detectJoinedValues finds the changed keys whose several values frames holds as one, joined by
 // the slash policy: a read gives the one joined value, so the values are no longer apart. Decided
-// from what frames reads back as, so it covers every frame the policy renders, and none under
-// v2.4, which separates values natively. Sorted for deterministic order.
+// from what frames reads back as, so it covers every frame the policy renders, but no list of
+// MusicBrainz ids, which a read splits, and none under v2.4, which separates values natively.
+// Sorted for deterministic order.
 func detectJoinedValues(changed map[tag.Key]bool, edited tag.TagSet, frames []Frame, version byte, pol core.ID3MultiValuePolicy) []tag.Key {
 	if pol != core.ID3MultiSlash {
 		return nil
@@ -1372,7 +1422,7 @@ func detectJoinedValues(changed map[tag.Key]bool, edited tag.TagSet, frames []Fr
 
 // detectDroppedEmptyValues finds the changed keys set to an all-empty value for which no
 // frame was written, so the key reads back absent. Keys the date and total detectors
-// already report are skipped so one drop warns once, and so is an involved-people role,
+// already report are skipped so one drop warns once, and so is an involved-people credit,
 // whose every empty detectDroppedInvolvedEmpties reports.
 func detectDroppedEmptyValues(changed map[tag.Key]bool, edited tag.TagSet, produced map[string]bool, version byte, info RebuildInfo) []tag.Key {
 	reported := make(map[tag.Key]bool, len(info.DroppedDates)+len(info.DroppedTotals))
@@ -1388,7 +1438,7 @@ func detectDroppedEmptyValues(changed map[tag.Key]bool, edited tag.TagSet, produ
 		if !ok || len(vals) == 0 || !allEmpty(vals) || reported[k] {
 			continue
 		}
-		if _, isInvolvedRole := mapping.ID3InvolvedFunction(k); isInvolvedRole {
+		if involvedKey(k, edited, version) {
 			continue
 		}
 		wrote := false
@@ -1403,17 +1453,22 @@ func detectDroppedEmptyValues(changed map[tag.Key]bool, edited tag.TagSet, produ
 	return dropped
 }
 
-// detectDroppedInvolvedEmpties finds the changed involved-people role keys whose value
-// carries an empty element. TIPL/IPLS store function/name pairs; renderUnit skips a
+// involvedKey reports whether the values edited holds of k are credits the involved-people frames
+// hold: a production role's, or PERFORMER's unless they keep apart ([performersApart]).
+func involvedKey(k tag.Key, edited tag.TagSet, version byte) bool {
+	_, role := mapping.ID3InvolvedFunction(k)
+	return role || k == tag.Performer && !performersApart(edited, version)
+}
+
+// detectDroppedInvolvedEmpties finds the changed involved-people keys ([involvedKey]) whose value
+// carries an empty element. The frames store function/name pairs; renderUnit skips a
 // nameless pair and decodeInvolvedPeople drops one on read, so an empty at any position
 // vanishes on every version and policy. Sorted for deterministic order.
-func detectDroppedInvolvedEmpties(changed map[tag.Key]bool, edited tag.TagSet) []tag.Key {
+func detectDroppedInvolvedEmpties(changed map[tag.Key]bool, edited tag.TagSet, version byte) []tag.Key {
 	var dropped []tag.Key
-	for _, k := range mapping.ID3InvolvedKeys() {
-		if !changed[k] {
-			continue
-		}
-		if vals, ok := edited.Get(k); ok && slices.Contains(vals, "") {
+	for k := range changed {
+		nameless := func(v string) bool { return v == "" || k == tag.Performer && tag.ParsePerformer(v).Name == "" }
+		if involvedKey(k, edited, version) && edited.AnyValue(k, nameless) {
 			dropped = append(dropped, k)
 		}
 	}
@@ -1857,21 +1912,25 @@ func RebuildError(info RebuildInfo) error {
 }
 
 // PerFieldCapabilities builds the per-key capability overrides shared by MP3, AAC, AIFF,
-// and WAV. ORIGINALDATE is AccessPartial when the codec writes ID3v2.3, whose TORY frame
+// and WAV. PERFORMER's names the frame its credits are in, by version.
+// ORIGINALDATE is AccessPartial when the codec writes ID3v2.3, whose TORY frame
 // keeps only the year; this drives the transfer grade and the value-reduced edit warning.
 // GENRE is AccessPartial when --numeric-genre is set and the ID3 tag is the codec's
 // authoritative genre store (genreViaID3: always for MP3/AAC/AIFF, for WAV only with an
 // id3 chunk, since LIST/INFO IGNR keeps the genre as text). Without --numeric-genre the
-// GENRE override is value-scoped: only a bare numeric reference grades Lossy. Returns nil
-// when none applies.
+// GENRE override is value-scoped: only a bare numeric reference grades Lossy.
 func PerFieldCapabilities(writeVersion byte, numericGenre, genreViaID3 bool) map[tag.Key]core.Capability {
-	var perField map[tag.Key]core.Capability
-	add := func(k tag.Key, c core.Capability) {
-		if perField == nil {
-			perField = map[tag.Key]core.Capability{}
-		}
-		perField[k] = c
+	perField := map[tag.Key]core.Capability{}
+	add := func(k tag.Key, c core.Capability) { perField[k] = c }
+	performer := core.Capability{
+		Read: core.AccessFull, Write: core.AccessFull,
+		Representation: "ID3 " + keyRenderIDs(tag.Performer, writeVersion)[0],
+		Fidelity:       "a credit is a pair of its role and its name",
 	}
+	if writeVersion == 3 {
+		performer.Fidelity += "; credits one of which has a production role are kept in TXXX:PERFORMER"
+	}
+	add(tag.Performer, performer)
 	if writeVersion == 3 {
 		// Grade v2.3 date transfers by value. TORY is year-only; TYER+TDAT+TIME keeps date
 		// values to the minute. Values with no numeric year render no frame, so the drop

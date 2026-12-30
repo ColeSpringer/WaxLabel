@@ -92,7 +92,7 @@ func (Codec) Parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseO
 		w, err := audioEnd(ctx, in, d.audioStart, boundary, streamInfo, placeholder, limit)
 		walkWarnings, samples = w.warnings, w.samples
 		return w.end, err
-	})
+	}, nil)
 	if err != nil {
 		return nil, err
 	}

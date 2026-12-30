@@ -12,7 +12,7 @@ import (
 // apeWithFooter: footer-only tag; footerCount may overstate for cap tests.
 func apeWithFooter(body []byte, footerCount uint32) []byte {
 	foot := make([]byte, footerLen)
-	copy(foot[0:8], preamble)
+	copy(foot[0:8], Preamble)
 	binary.LittleEndian.PutUint32(foot[8:12], 2000)
 	binary.LittleEndian.PutUint32(foot[12:16], uint32(len(body)+footerLen))
 	binary.LittleEndian.PutUint32(foot[16:20], footerCount)

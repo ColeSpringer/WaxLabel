@@ -29,7 +29,7 @@ func TestKeyAliases(t *testing.T) {
 		{ReleaseDate, []string{"DATE_RELEASE", "DATE_RELEASED"}},
 		{EncodedBy, []string{"ENCODED_BY"}},
 		{CatalogNumber, []string{"CATALOG_NUMBER"}},
-		{Remixer, []string{"REMIXED_BY"}},
+		{Remixer, []string{"MIXARTIST", "REMIXED_BY"}},
 		{Grouping, []string{"CONTENT_GROUP"}},
 	}
 	for _, tc := range cases {

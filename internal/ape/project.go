@@ -65,8 +65,9 @@ func Project(t *Tag) Projection {
 	}
 
 	ts := core.BuildTagSet(contribs)
-	// Same track/disc pair normalization as the text codecs.
+	// Same track/disc pair and joined id normalization as the text codecs.
 	tag.NormalizeNumberPairs(&ts)
+	tag.NormalizeIDLists(&ts)
 	return Projection{
 		Tags:     ts,
 		Pictures: pics,

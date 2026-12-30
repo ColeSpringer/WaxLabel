@@ -35,9 +35,14 @@ func lameFrame(flags byte, count uint32, encoder string, delay, padding int) []b
 
 // lameIn writes that header and extension into f, an MPEG-1 Layer III stereo frame, and returns it.
 func lameIn(f []byte, flags byte, count uint32, encoder string, delay, padding int) []byte {
-	copy(f[36:], "Info")
-	f[43] = flags
-	at := 44
+	return lameAt(f, 36, flags, count, encoder, delay, padding)
+}
+
+// lameAt is lameIn with the header at at, behind the side information of f's kind.
+func lameAt(f []byte, at int, flags byte, count uint32, encoder string, delay, padding int) []byte {
+	copy(f[at:], "Info")
+	f[at+7] = flags
+	at += 8
 	if flags&1 != 0 {
 		binary.BigEndian.PutUint32(f[at:], count)
 		at += 4
@@ -160,11 +165,18 @@ func TestReadVBRVouchesByTheMusicLength(t *testing.T) {
 	}
 }
 
+// sumOf is the sum of streams of MPEG-1 Layer III at 44.1 kHz that hold frames, of bytes, whose
+// headers trim trim samples off them.
+func sumOf(frames uint64, bytes int64, trim uint64, rate, tags int) streams {
+	return streams{frames: frames, bytes: bytes, encoded: frames * 1152, samples: frames*1152 - trim, rate: rate, tags: tags}
+}
+
 // A stream whose header carries the extension loses what ffmpeg and mpg123 skip: the delay and the
 // decoder's 529 samples at the head, and the padding past those 529 at the tail. One holding fewer
 // frames than its header counts, cut short, loses the head's and what it still holds of that tail.
 // Without the extension nothing comes off, and a trim that would leave nothing is not believed.
 func TestStreamsAddTrimsAsDecodersDo(t *testing.T) {
+	f, _ := decodeHeader(frame44())
 	for _, c := range []struct {
 		name string
 		s    stream
@@ -185,10 +197,11 @@ func TestStreamsAddTrimsAsDecodersDo(t *testing.T) {
 		{"a trim past the frames", stream{frames: 1, counted: 1, delay: 576, padding: 1260, extension: true}, 0},
 		{"a head trim past the frames", stream{frames: 1, counted: 100, delay: 700, extension: true}, 0},
 		{"a trim that leaves one sample", stream{frames: 1, counted: 1, padding: 1151, extension: true}, 1151},
+		{"a trim that leaves none", stream{frames: 1, counted: 1, padding: 1152, extension: true}, 0},
 	} {
 		var sum streams
-		if sum.add(c.s, 1152); sum.trim != c.trim || sum.frames != c.s.frames {
-			t.Errorf("%s: %d frames, trim %d; want %d, %d", c.name, sum.frames, sum.trim, c.s.frames, c.trim)
+		if sum.add(c.s, f, 44100); sum.encoded-sum.samples != c.trim || sum.encoded != c.s.frames*1152 || sum.frames != c.s.frames {
+			t.Errorf("%s: %d frames, trim %d; want %d, %d", c.name, sum.frames, sum.encoded-sum.samples, c.s.frames, c.trim)
 		}
 	}
 }
@@ -260,10 +273,10 @@ func TestBuildTrackTrimsEncoderDelays(t *testing.T) {
 	info, _ := decodeHeader(frame44())
 	info.vbrFrames = 100
 	var plain, trimmed, short streams
-	plain.add(info.stated(100*417), 1152)
+	plain.add(info.stated(100*417), info, 44100)
 	untrimmed := buildTrack(info, plain)
 	info.encDelay, info.encPadding, info.extension = 576, 1080, true
-	trimmed.add(info.stated(100*417), 1152)
+	trimmed.add(info.stated(100*417), info, 44100)
 	tr := buildTrack(info, trimmed)
 	if tr.TotalSamples != 100*1152-576-1080 || tr.Duration != core.SamplesToDuration(tr.TotalSamples, 44100) {
 		t.Errorf("TotalSamples %d, duration %v; want %d samples", tr.TotalSamples, tr.Duration, 100*1152-576-1080)
@@ -272,7 +285,7 @@ func TestBuildTrackTrimsEncoderDelays(t *testing.T) {
 		t.Errorf("bitrate %d, want the untrimmed stream's %d", tr.Bitrate, untrimmed.Bitrate)
 	}
 	info.vbrFrames, info.encDelay, info.encPadding = 1, 4095, 4095
-	short.add(info.stated(417), 1152)
+	short.add(info.stated(417), info, 44100)
 	if got := buildTrack(info, short).TotalSamples; got != 1152 {
 		t.Errorf("TotalSamples = %d, want the untrimmed 1152", got)
 	}
@@ -284,7 +297,7 @@ func TestBuildTrackTrimsEncoderDelays(t *testing.T) {
 // Counted frames give a stream its length, and their bytes its average bitrate.
 func TestBuildTrackFromWalkedFrames(t *testing.T) {
 	info, _ := decodeHeader(frame44())
-	run := streams{frames: 20, bytes: 10*417 + 10*626}
+	run := sumOf(20, 10*417+10*626, 0, 0, 0)
 	tr := buildTrack(info, run)
 	if tr.TotalSamples != 20*1152 || tr.Duration != core.SamplesToDuration(20*1152, 44100) {
 		t.Errorf("TotalSamples %d, duration %v; want 20 frames' worth", tr.TotalSamples, tr.Duration)
@@ -293,10 +306,12 @@ func TestBuildTrackFromWalkedFrames(t *testing.T) {
 		t.Errorf("bitrate = %d, want the frames' average %d", tr.Bitrate, want)
 	}
 	// Frames a walk found to share a bitrate report it.
-	if tr := buildTrack(info, streams{frames: 20, bytes: 20 * 417, rate: 128000}); tr.TotalSamples != 20*1152 || tr.Bitrate != 128000 {
+	if tr := buildTrack(info, sumOf(20, 20*417, 0, 128000, 0)); tr.TotalSamples != 20*1152 || tr.Bitrate != 128000 {
 		t.Errorf("frames of one bitrate: %d samples at %d bps, want %d at 128000", tr.TotalSamples, tr.Bitrate, 20*1152)
 	}
-	if tr := buildTrack(info, streams{frames: 1<<60 + 1, bytes: 1 << 62}); tr.TotalSamples != 0 || tr.Duration != 0 {
+	var vast streams
+	vast.add(stream{frames: 1<<60 + 1, bytes: 1 << 62}, info, 44100)
+	if tr := buildTrack(info, vast); tr.TotalSamples != 0 || tr.Duration != 0 {
 		t.Errorf("more frames than a sample count holds: %d samples, %v; want no length", tr.TotalSamples, tr.Duration)
 	}
 }
@@ -304,6 +319,7 @@ func TestBuildTrackFromWalkedFrames(t *testing.T) {
 // Sums share a bitrate only where both hold it, or one holds no frame; their tags add up. A stream
 // counted into a sum brings the bitrate its frames share the same way, whatever measured it.
 func TestStreamsPlus(t *testing.T) {
+	f, _ := decodeHeader(frame44())
 	walked, other, stated := streams{frames: 3, rate: 128000, tags: 1}, streams{frames: 2, rate: 192000}, streams{frames: 5, tags: 2}
 	for _, c := range []struct {
 		name string
@@ -332,11 +348,11 @@ func TestStreamsPlus(t *testing.T) {
 		{stream{frames: 4, bytes: 4 * 626, rate: 192000}, 0},
 		{stream{frames: 1, bytes: 417, rate: 128000}, 0},
 	} {
-		if sum.add(c.s, 1152); sum.rate != c.rate {
+		if sum.add(c.s, f, 44100); sum.rate != c.rate {
 			t.Errorf("stream %d counted in: bitrate %d, want %d", i, sum.rate, c.rate)
 		}
 	}
-	if want := (streams{frames: 10, bytes: 6*417 + 4*626, trim: 1656}); sum != want {
+	if want := sumOf(10, 6*417+4*626, 1656, 0, 0); sum != want {
 		t.Errorf("the streams counted in: %+v, want %+v", sum, want)
 	}
 }
@@ -351,7 +367,7 @@ func TestBuildTrackReportsAHeadedStreamsFrames(t *testing.T) {
 		copy(data[36:], tag)
 		info, _ := headOf(data)
 		var sum streams
-		sum.add(info.stated(100*626), 1152)
+		sum.add(info.stated(100*626), info, 44100)
 		if tr := buildTrack(info, sum); tr.TotalSamples != 100*1152-576-1080 || tr.Bitrate != want {
 			t.Errorf("%s: %d samples at %d bps, want %d at %d", tag, tr.TotalSamples, tr.Bitrate, 100*1152-576-1080, want)
 		}
@@ -367,7 +383,7 @@ func TestBuildTrackReportsAHeadedStreamsFrames(t *testing.T) {
 	// Free-format frames behind the header are of the bitrate their length gives.
 	info, _ := headOf(freeHeaded(100, free500(), 576, 1080))
 	var sum streams
-	sum.add(info.stated(100*500), 1152)
+	sum.add(info.stated(100*500), info, 44100)
 	if tr := buildTrack(info, sum); tr.TotalSamples != 100*1152-576-1080 || tr.Bitrate != rate500 {
 		t.Errorf("free-format: %d samples at %d bps, want %d at %d", tr.TotalSamples, tr.Bitrate, 100*1152-576-1080, rate500)
 	}
@@ -409,44 +425,6 @@ func TestCodecNames(t *testing.T) {
 
 // frame192 is an MPEG-1 Layer III frame at 192 kbps and 44.1 kHz.
 func frame192() []byte { return frameOf(626, 0xB0) }
-
-// A frame that sets the padding bit among the frames that follow one another from the start of the
-// window, whatever their bitrates, pads the stream; one behind a break or a cut last frame does not
-// count. Frames that state no bitrate are followed by the length found for them.
-func TestAnyPadded(t *testing.T) {
-	f, _ := decodeHeader(frame44())
-	padded := frameOf(418, 0x92)
-	for _, c := range []struct {
-		name   string
-		window []byte
-		padded bool
-	}{
-		{"one bitrate", frames(frame44(), 20), false},
-		{"a padded frame of the same bitrate", slices.Concat(frame44(), padded, frame44()), true},
-		{"a second bitrate", slices.Concat(frames(frame44(), 5), frame192(), frame44()), false},
-		{"a padded frame past a second bitrate", slices.Concat(frame44(), frame192(), padded), true},
-		{"a padded frame behind junk", slices.Concat(frames(frame44(), 5), junkOf(9), padded), false},
-		{"a last frame the window cuts", slices.Concat(frames(frame44(), 5), frameOf(418, 0x92)[:3]), false},
-	} {
-		if got := anyPadded(c.window, f, true); got != c.padded {
-			t.Errorf("%s: padded %v, want %v", c.name, got, c.padded)
-		}
-	}
-	for _, c := range []struct {
-		name   string
-		window []byte
-		padded bool
-	}{
-		{"free-format frames of one length", frames(free500(), 20), false},
-		{"a padded free-format frame", slices.Concat(free500(), freePadded(), frames(free500(), 3)), true},
-		{"a padded free-format frame behind junk", slices.Concat(frames(free500(), 5), junkOf(9), freePadded(), frames(free500(), 3)), false},
-	} {
-		head, ok := headOf(c.window)
-		if got := anyPadded(c.window, head, true); !ok || got != c.padded {
-			t.Errorf("%s: padded %v (a first frame %v); want %v", c.name, got, ok, c.padded)
-		}
-	}
-}
 
 // tagOf is an ID3v2.4 tag holding body, and wrongTag one whose header declares off more bytes than
 // it holds, or fewer.
@@ -501,7 +479,8 @@ func TestWalkMPEGFrames(t *testing.T) {
 		{"a header in the junk that no frame follows", slices.Concat(frames(frame44(), 3), lone, frames(frame44(), 2)), nil, 5},
 		{"one frame after the junk, ending the stream", slices.Concat(frames(frame44(), 3), junkOf(50), frame44()), nil, 4},
 		{"frames opening where a read of junk ends", slices.Concat(frame44(), junkOf(walkBuffer-417), frames(frame44(), 3)), nil, 4},
-		{"another stream after the frames", slices.Concat(frames(frame44(), 3), frames(frame48(), 3)), nil, 3},
+		{"a stream of another kind after the frames", slices.Concat(frames(frame44(), 3), frames(frame48(), 3)), nil, 6},
+		{"two frames of another kind after the frames", slices.Concat(frames(frame44(), 3), frames(frame48(), 2)), nil, 3},
 		{"a cut last frame", slices.Concat(frames(frame44(), 3), frame44()[:200]), nil, 3},
 		{"a free-format frame no other follows", slices.Concat(frames(frame44(), 2), frameOf(417, 0x00)), nil, 2},
 		{"a free-format header in the junk", slices.Concat(frames(frame44(), 2), free500(), junkOf(50), frames(frame44(), 2)), nil, 4},
@@ -558,8 +537,10 @@ func TestWalkMPEGFrames(t *testing.T) {
 
 	// The bytes counted are the frames' own, not the junk walked past.
 	junked := slices.Concat(frames(frame44(), 3), junkOf(70000), frames(frame192(), 2))
-	if run, _ := walkMPEGFrames(context.Background(), core.BytesSource(junked), f, [][2]int64{{0, int64(len(junked))}}, testLimits); run != (streams{frames: 5, bytes: 3*417 + 2*626}) {
-		t.Errorf("run past junk = %+v, want 5 frames of %d bytes", run, 3*417+2*626)
+	want := sumOf(5, 3*417+2*626, 0, 0, 0)
+	want.gap = 70000
+	if run, _ := walkMPEGFrames(context.Background(), core.BytesSource(junked), f, [][2]int64{{0, int64(len(junked))}}, testLimits); run != want {
+		t.Errorf("run past junk = %+v, want %+v", run, want)
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -619,112 +600,155 @@ func TestWalkMPEGFramesByStream(t *testing.T) {
 		data []byte
 		want streams
 	}{
-		{"a free-format header's frame is no audio", slices.Concat(freeHead, frames(free500(), 3)), streams{3, 1500, 1656, rate500, 0}},
+		{"a free-format header's frame is no audio", slices.Concat(freeHead, frames(free500(), 3)), sumOf(3, 1500, 1656, rate500, 0)},
 		{"a free-format headed stream behind a headed one", slices.Concat(head, frames(frame44(), 3), freeHead, frames(free500(), 4)),
-			streams{7, 3*417 + 2000, 2 * 1656, 0, 0}},
+			sumOf(7, 3*417+2000, 2*1656, 0, 0)},
 		{"a headed stream behind a free-format headed one", slices.Concat(freeHead, frames(free500(), 3), other, frames(frame44(), 2)),
-			streams{5, 1500 + 2*417, 1656 + 1805, 0, 0}},
+			sumOf(5, 1500+2*417, 1656+1805, 0, 0)},
 		{"free-format headed streams of two lengths", slices.Concat(freeHead, frames(free500(), 3), freeOther, frames(free600(), 4)),
-			streams{7, 1500 + 2400, 1656 + 1805, 0, 0}},
+			sumOf(7, 1500+2400, 1656+1805, 0, 0)},
 		{"free-format headed streams of one length", slices.Concat(freeHead, frames(free500(), 3), freeHead, frames(free500(), 4)),
-			streams{7, 3500, 2 * 1656, rate500, 0}},
+			sumOf(7, 3500, 2*1656, rate500, 0)},
 		{"a free-format headerless stream of another length behind a headed one", slices.Concat(freeHead, frames(free500(), 3), frames(free600(), 4)),
-			streams{7, 1500 + 2400, 1656, 0, 0}},
-		{"a free-format header no frame follows", slices.Concat(frames(free500(), 3), freeHead), streams{3, 1500, 0, rate500, 0}},
+			sumOf(7, 1500+2400, 1656, 0, 0)},
+		{"a free-format header no frame follows", slices.Concat(frames(free500(), 3), freeHead), sumOf(3, 1500, 0, rate500, 0)},
 		{"a free-format header frame of another length than its frames", slices.Concat(freeHead[:200], frames(frameOf(60, 0x00), 9)),
-			streams{9, 540, 0, 8 * 60 * 44100 / 1152, 0}},
-		{"free-format frames past a tag", slices.Concat(frames(frame44(), 3), id3v2Tag(40), frames(free500(), 3)), streams{6, 3*417 + 1500, 0, 0, 1}},
-		{"a tag between free-format frames", slices.Concat(frames(free500(), 3), tagOf(inPriv), frames(free500(), 3)), streams{6, 3000, 0, rate500, 1}},
+			sumOf(9, 540, 0, 8*60*44100/1152, 0)},
+		{"free-format frames past a tag", slices.Concat(frames(frame44(), 3), id3v2Tag(40), frames(free500(), 3)), sumOf(6, 3*417+1500, 0, 0, 1)},
+		{"a tag between free-format frames", slices.Concat(frames(free500(), 3), tagOf(inPriv), frames(free500(), 3)), sumOf(6, 3000, 0, rate500, 1)},
 		{"a tag whose frame spells free-format frames", slices.Concat(frames(free500(), 3), tagOf(privOf(frames(free500(), 4))), id3v1Tag(), frames(free500(), 2)),
-			streams{5, 2500, 0, rate500, 2}},
+			sumOf(5, 2500, 0, rate500, 2)},
 		{"free-format frames lying raw in a tag", slices.Concat(frames(free500(), 3), tagOf(frames(free500(), 4)), id3v1Tag(), frames(free500(), 2)),
-			streams{9, 4500, 0, rate500, 2}},
-		{"a tag ahead of one free-format frame that ends the range", slices.Concat(frames(free500(), 3), tagOf(inPriv), free500()), streams{4, 2000, 0, rate500, 1}},
+			sumOf(9, 4500, 0, rate500, 2)},
+		{"a tag ahead of one free-format frame that ends the range", slices.Concat(frames(free500(), 3), tagOf(inPriv), free500()), sumOf(4, 2000, 0, rate500, 1)},
 		// A header follows the frame ahead of the tag at twice its length, and a third at that distance.
-		{"a tag as long as the free-format frames around it", slices.Concat(frames(free500(), 3), tagOf(make([]byte, 490)), frames(free500(), 3)), streams{6, 3000, 0, rate500, 1}},
+		{"a tag as long as the free-format frames around it", slices.Concat(frames(free500(), 3), tagOf(make([]byte, 490)), frames(free500(), 3)), sumOf(6, 3000, 0, rate500, 1)},
 		// Bytes that are no frame, whole frames long, are none of the frame ahead of them.
-		{"junk as long as the free-format frames around it", slices.Concat(frames(free500(), 3), junkOf(500), frames(free500(), 3)), streams{6, 3000, 0, rate500, 0}},
-		{"junk twice as long as the free-format frames around it", slices.Concat(frames(free500(), 3), junkOf(1000), frames(free500(), 4)), streams{7, 3500, 0, rate500, 0}},
+		{"junk as long as the free-format frames around it", slices.Concat(frames(free500(), 3), junkOf(500), frames(free500(), 3)), sumOf(6, 3000, 0, rate500, 0)},
+		{"junk twice as long as the free-format frames around it", slices.Concat(frames(free500(), 3), junkOf(1000), frames(free500(), 4)), sumOf(7, 3500, 0, rate500, 0)},
 		{"a free-format frame whose header is damaged", func() []byte {
 			b := frames(free500(), 12)
 			b[4*500] = 0
 			return b
-		}(), streams{11, 5500, 0, rate500, 0}},
-		{"a free-format header frame behind a damaged header", slices.Concat(frames(free500(), 3), junkOf(500), freeHead, frames(free500(), 3)), streams{6, 3000, 1656, rate500, 0}},
+		}(), sumOf(11, 5500, 0, rate500, 0)},
+		{"a free-format header frame behind a damaged header", slices.Concat(frames(free500(), 3), junkOf(500), freeHead, frames(free500(), 3)), sumOf(6, 3000, 1656, rate500, 0)},
 		{"an ID3v1 tag as long as the free-format frames around it", slices.Concat(frames(frameOf(128, 0x00), 5), id3v1Tag(), frames(frameOf(128, 0x00), 5)),
-			streams{10, 1280, 0, 8 * 128 * 44100 / 1152, 1}},
+			sumOf(10, 1280, 0, 8*128*44100/1152, 1)},
 		{"a free-format headed stream past a tag longer than a read", slices.Concat(head, frames(frame44(), 3), tagOf(privOf(frames(free500(), 400))), freeOther,
-			frames(free600(), 4)), streams{7, 3*417 + 2400, 1656 + 1805, 0, 1}},
+			frames(free600(), 4)), sumOf(7, 3*417+2400, 1656+1805, 0, 1)},
 		{"a tag whose size overstates ahead of free-format frames", slices.Concat(frames(free500(), 3), wrongTag(make([]byte, 90), 1100), frames(free500(), 5)),
-			streams{8, 4000, 0, rate500, 0}},
-		{"free-format frames that pad behind a header", slices.Concat(freeHead, free500(), freePadded(), freePadded(), free500()), streams{4, 2002, 1656, rate500, 0}},
-		{"a header's frame is no audio", slices.Concat(head, frames(frame44(), 3)), streams{3, 3 * 417, 1656, 128000, 0}},
-		{"a headed stream after a headerless one", slices.Concat(frames(frame44(), 3), head, frames(frame192(), 3)), streams{6, 3*417 + 3*626, 1656, 0, 0}},
-		{"a headed stream cut short", slices.Concat(head, frames(frame44(), 2)), streams{2, 2 * 417, 576 + 529, 128000, 0}},
-		{"two headed streams", slices.Concat(head, frames(frame44(), 3), other, frames(frame44(), 2)), streams{5, 5 * 417, 1656 + 1805, 128000, 0}},
-		{"a header past junk", slices.Concat(frames(frame44(), 3), junkOf(50), head, frames(frame44(), 3)), streams{6, 6 * 417, 1656, 128000, 0}},
+			sumOf(8, 4000, 0, rate500, 0)},
+		{"free-format frames that pad behind a header", slices.Concat(freeHead, free500(), freePadded(), freePadded(), free500()), sumOf(4, 2002, 1656, rate500, 0)},
+		{"a header's frame is no audio", slices.Concat(head, frames(frame44(), 3)), sumOf(3, 3*417, 1656, 128000, 0)},
+		{"a headed stream after a headerless one", slices.Concat(frames(frame44(), 3), head, frames(frame192(), 3)), sumOf(6, 3*417+3*626, 1656, 0, 0)},
+		{"a headed stream cut short", slices.Concat(head, frames(frame44(), 2)), sumOf(2, 2*417, 576+529, 128000, 0)},
+		{"two headed streams", slices.Concat(head, frames(frame44(), 3), other, frames(frame44(), 2)), sumOf(5, 5*417, 1656+1805, 128000, 0)},
+		{"a header past junk", slices.Concat(frames(frame44(), 3), junkOf(50), head, frames(frame44(), 3)), sumOf(6, 6*417, 1656, 128000, 0)},
 		// The first read ends 67 bytes into the header's frame, short of the delays.
-		{"a header across two reads", slices.Concat(frames(frame44(), 157), head, frames(frame44(), 3)), streams{160, 160 * 417, 1656, 128000, 0}},
-		{"a header past a tag", slices.Concat(head, frames(frame44(), 3), id3v1Tag(), id3v2Tag(40), other, frames(frame44(), 2)), streams{5, 5 * 417, 1656 + 1805, 128000, 2}},
+		{"a header across two reads", slices.Concat(frames(frame44(), 157), head, frames(frame44(), 3)), sumOf(160, 160*417, 1656, 128000, 0)},
+		{"a header past a tag", slices.Concat(head, frames(frame44(), 3), id3v1Tag(), id3v2Tag(40), other, frames(frame44(), 2)), sumOf(5, 5*417, 1656+1805, 128000, 2)},
 		{"a delay and padding that would leave nothing", slices.Concat(lameFrame(0x00, 0, "LAME3.100", 4095, 4095), frame44(), head, frames(frame44(), 3)),
-			streams{4, 4 * 417, 1656, 128000, 0}},
-		{"a header no frame follows", slices.Concat(frames(frame44(), 3), head), streams{3, 3 * 417, 0, 128000, 0}},
-		{"a header the range cuts", slices.Concat(frames(frame44(), 3), head[:200]), streams{3, 3 * 417, 0, 128000, 0}},
-		{"a tag's body", slices.Concat(frames(frame44(), 3), tagOf(inPriv), frames(frame44(), 2)), streams{5, 5 * 417, 0, 128000, 1}},
-		{"frames lying raw in a tag's body", slices.Concat(frames(frame44(), 3), tagOf(inTag), frames(frame44(), 2)), streams{9, 9 * 417, 0, 128000, 1}},
-		{"tags one after another", slices.Concat(frames(frame44(), 3), tagOf(inPriv), id3v1Tag(), tagOf(inPriv), frames(frame44(), 2)), streams{5, 5 * 417, 0, 128000, 3}},
+			sumOf(4, 4*417, 1656, 128000, 0)},
+		{"a header no frame follows", slices.Concat(frames(frame44(), 3), head), sumOf(3, 3*417, 0, 128000, 0)},
+		{"a header the range cuts", slices.Concat(frames(frame44(), 3), head[:200]), sumOf(3, 3*417, 0, 128000, 0)},
+		{"a tag's body", slices.Concat(frames(frame44(), 3), tagOf(inPriv), frames(frame44(), 2)), sumOf(5, 5*417, 0, 128000, 1)},
+		{"frames lying raw in a tag's body", slices.Concat(frames(frame44(), 3), tagOf(inTag), frames(frame44(), 2)), sumOf(9, 9*417, 0, 128000, 1)},
+		{"tags one after another", slices.Concat(frames(frame44(), 3), tagOf(inPriv), id3v1Tag(), tagOf(inPriv), frames(frame44(), 2)), sumOf(5, 5*417, 0, 128000, 3)},
 		{"tags one after another, frames lying raw in them", slices.Concat(frames(frame44(), 3), tagOf(inTag), id3v1Tag(), tagOf(inTag), frames(frame44(), 2)),
-			streams{13, 13 * 417, 0, 128000, 3}},
-		{"a tag that runs to the end", slices.Concat(frames(frame44(), 3), tagOf(inPriv)), streams{3, 3 * 417, 0, 128000, 0}},
-		{"a tag that runs to the end, frames lying raw in it", slices.Concat(frames(frame44(), 3), tagOf(inTag)), streams{7, 7 * 417, 0, 128000, 1}},
-		{"a tag ahead of one frame that ends the range", slices.Concat(frames(frame44(), 3), tagOf(inPriv), frame44()), streams{4, 4 * 417, 0, 128000, 1}},
+			sumOf(13, 13*417, 0, 128000, 3)},
+		{"a tag that runs to the end", slices.Concat(frames(frame44(), 3), tagOf(inPriv)), sumOf(3, 3*417, 0, 128000, 0)},
+		{"a tag that runs to the end, frames lying raw in it", slices.Concat(frames(frame44(), 3), tagOf(inTag)), sumOf(7, 7*417, 0, 128000, 1)},
+		{"a tag ahead of one frame that ends the range", slices.Concat(frames(frame44(), 3), tagOf(inPriv), frame44()), sumOf(4, 4*417, 0, 128000, 1)},
 		{"a tag ahead of one frame that ends the range, frames lying raw in it", slices.Concat(frames(frame44(), 3), tagOf(inTag), frame44()),
-			streams{8, 8 * 417, 0, 128000, 1}},
-		{"a tag longer than a read", slices.Concat(frames(frame44(), 3), tagOf(privOf(frames(frame44(), 400))), frames(frame44(), 2)), streams{5, 5 * 417, 0, 128000, 1}},
+			sumOf(8, 8*417, 0, 128000, 1)},
+		{"a tag longer than a read", slices.Concat(frames(frame44(), 3), tagOf(privOf(frames(frame44(), 400))), frames(frame44(), 2)), sumOf(5, 5*417, 0, 128000, 1)},
 		{"a tag longer than a read, frames lying raw in it", slices.Concat(frames(frame44(), 3), tagOf(frames(frame44(), 400)), frames(frame44(), 2)),
-			streams{405, 405 * 417, 0, 128000, 1}},
+			sumOf(405, 405*417, 0, 128000, 1)},
 		// The frames behind a damaged second header bear out the first, so the tag lands on a frame.
 		{"a tag ahead of frames whose second header is damaged", slices.Concat(frames(frame44(), 3), tagOf(inPriv), damaged(frame44())),
-			streams{7, 7 * 417, 0, 128000, 1}},
+			sumOf(7, 7*417, 0, 128000, 1)},
 		{"a tag longer than a read ahead of frames at 320 kbps whose second header is damaged", slices.Concat(frames(frame44(), 3),
-			tagOf(privOf(frames(frame44(), 400))), damaged(frameOf(1044, 0xE0))), streams{7, 3*417 + 4*1044, 0, 0, 1}},
+			tagOf(privOf(frames(frame44(), 400))), damaged(frameOf(1044, 0xE0))), sumOf(7, 3*417+4*1044, 0, 0, 1)},
 		// Its frames and padding end where a header frame opens, whatever the size lands on.
-		{"a tag whose size overstates", slices.Concat(frames(frame44(), 3), wrongTag(make([]byte, 90), 1000), head, frames(frame44(), 5)), streams{8, 8 * 417, 1656, 128000, 1}},
+		{"a tag whose size overstates", slices.Concat(frames(frame44(), 3), wrongTag(make([]byte, 90), 1000), head, frames(frame44(), 5)), sumOf(8, 8*417, 1656, 128000, 1)},
 		{"a tag whose size overstates past a read", slices.Concat(frames(frame44(), 3), wrongTag(make([]byte, 90), 100000), frames(frame44(), 300)),
-			streams{303, 303 * 417, 0, 128000, 0}},
-		{"a tag whose size understates", slices.Concat(frames(frame44(), 3), wrongTag(make([]byte, 90), -60), head, frames(frame44(), 5)), streams{8, 8 * 417, 1656, 128000, 0}},
+			sumOf(303, 303*417, 0, 128000, 0)},
+		{"a tag whose size understates", slices.Concat(frames(frame44(), 3), wrongTag(make([]byte, 90), -60), head, frames(frame44(), 5)), sumOf(8, 8*417, 1656, 128000, 0)},
 		// The search goes on where the tag's frames end, not inside them, so frames lying raw there are found.
 		{"a tag whose size lands on a lone header", slices.Concat(frames(frame44(), 3), tagOf(inPriv), frame44()[:4], junkOf(40), frames(frame44(), 2)),
-			streams{5, 5 * 417, 0, 128000, 0}},
+			sumOf(5, 5*417, 0, 128000, 0)},
 		{"a tag whose size lands on a lone header, frames lying raw in it", slices.Concat(frames(frame44(), 3), tagOf(inTag), frame44()[:4], junkOf(40),
-			frames(frame44(), 2)), streams{9, 9 * 417, 0, 128000, 0}},
-		{"a tag whose size runs past the range", slices.Concat(frames(frame44(), 3), wrongTag(inTag, 10)), streams{7, 7 * 417, 0, 128000, 0}},
-		{"a tag ahead of a header no frame follows", slices.Concat(frames(frame44(), 3), id3v2Tag(40), head), streams{3, 3 * 417, 0, 128000, 1}},
+			frames(frame44(), 2)), sumOf(9, 9*417, 0, 128000, 0)},
+		{"a tag whose size runs past the range", slices.Concat(frames(frame44(), 3), wrongTag(inTag, 10)), sumOf(7, 7*417, 0, 128000, 0)},
+		{"a tag ahead of a header no frame follows", slices.Concat(frames(frame44(), 3), id3v2Tag(40), head), sumOf(3, 3*417, 0, 128000, 1)},
 		{"tags that bytes follow, then frames", slices.Concat(frames(frame44(), 3), id3v2Tag(40), id3v1Tag(), junkOf(50), frames(frame44(), 2)),
-			streams{5, 5 * 417, 0, 128000, 0}},
-		{"frames of one other bitrate behind a header", slices.Concat(head, frames(frame192(), 4)), streams{4, 4 * 626, 1656, 192000, 0}},
+			sumOf(5, 5*417, 0, 128000, 0)},
+		{"frames of one other bitrate behind a header", slices.Concat(head, frames(frame192(), 4)), sumOf(4, 4*626, 1656, 192000, 0)},
+		// A frame a cut left runs over the tag and into the header frame of the file joined behind it:
+		// it is no frame, and they open that file.
+		{"a cut frame ahead of a tag and a header", slices.Concat(head, frames(frame44(), 2), frame44()[:200], id3v2Tag(40), other, frames(frame44(), 2)),
+			sumOf(4, 4*417, 576+529+1805, 128000, 1)},
+		{"a cut frame ahead of a header", slices.Concat(head, frames(frame44(), 2), frame44()[:200], other, frames(frame44(), 2)),
+			sumOf(4, 4*417, 576+529+1805, 128000, 0)},
+		{"a frame cut behind its header, ahead of a tag", slices.Concat(head, frames(frame44(), 2), frame44()[:4], id3v2Tag(40), other, frames(frame44(), 2)),
+			sumOf(4, 4*417, 576+529+1805, 128000, 1)},
+		{"a frame a byte short, ahead of a header", slices.Concat(head, frames(frame44(), 2), frame44()[:416], other, frames(frame44(), 2)),
+			sumOf(4, 4*417, 576+529+1805, 128000, 0)},
+		{"a cut frame ahead of a tag longer than it, before a headerless stream", slices.Concat(frames(frame44(), 3), frame44()[:200], tagOf(privOf(junkOf(3000))), frames(frame192(), 3)),
+			sumOf(6, 3*417+3*626, 0, 0, 1)},
+		{"a cut frame of another bitrate ahead of a header", slices.Concat(frames(frame44(), 3), frame192()[:200], other, frames(frame44(), 2)),
+			sumOf(5, 5*417, 1805, 128000, 0)},
+		{"a cut header frame ahead of a header", slices.Concat(frames(frame44(), 3), head[:200], other, frames(frame44(), 2)), sumOf(5, 5*417, 1805, 128000, 0)},
+		{"a cut frame ahead of a header frame alone", slices.Concat(frames(frame44(), 3), frame44()[:200], other), sumOf(3, 3*417, 0, 128000, 0)},
+		{"a cut frame ahead of a header whose second frame is damaged", slices.Concat(frames(frame44(), 3), frame44()[:200], other, damaged(frame44())[417:]),
+			sumOf(6, 6*417, 1805, 128000, 0)},
+		{"a cut free-format frame ahead of a tag and a header", slices.Concat(freeHead, frames(free500(), 3), free500()[:200], id3v2Tag(40), other, frames(frame44(), 2)),
+			sumOf(5, 1500+2*417, 1656+1805, 0, 1)},
+		// The first read ends inside the cut frame, and where its length does.
+		{"a cut frame ahead of a header across two reads", slices.Concat(frames(frame44(), 157), frame44()[:60], other, frames(frame44(), 2)),
+			sumOf(159, 159*417, 1805, 128000, 0)},
+		{"a cut frame ahead of a header, its length ending with a read", slices.Concat(frames(frameOf(1044, 0xE0), 44), frame192(), frames(frame44(), 44),
+			frame192()[:200], other, frames(frame44(), 2)), sumOf(91, 44*1044+626+46*417, 1805, 0, 0)},
+		// A tag whose frames end short of its size, frames running on from there by their lengths to where
+		// it lands, that of one cut ahead of another tag among them; and running on no further than that one.
+		{"a cut frame among those a tag's frames lead to", slices.Concat(frames(frame44(), 3), wrongTag(privOf(nil), 5*417), frames(frame44(), 2),
+			frame44()[:99], id3v2Tag(308), frames(frame44(), 5)), sumOf(10, 10*417, 0, 128000, 2)},
+		{"a cut frame among those a tag's frames lead to, bytes of no frame behind it", slices.Concat(frames(frame44(), 3), wrongTag(privOf(nil), 5*417+10),
+			frames(frame44(), 2), frame44()[:99], id3v2Tag(308), frame44(), junkOf(10), frames(frame44(), 4)), sumOf(6, 6*417, 0, 128000, 1)},
+		{"a header alone in junk, its length running over an APE tag to a sync byte", slices.Concat(frames(frame44(), 3), junkOf(1),
+			frame44()[:4], junkOf(40), apeTag(60), junkOf(417-4-40-124), []byte{0xFF}, junkOf(20), frames(frame44(), 4)), sumOf(7, 7*417, 0, 128000, 0)},
+		{"a cut frame found in junk, its length ending with a read at a frame of the next file", slices.Concat(frames(frame44(), 3), junkOf(walkBuffer-4*417-10),
+			frame44()[:159], id3v2Tag(40), frames(frameOf(208, 0x50), 9)), sumOf(12, 3*417+9*208, 0, 0, 1)},
+		// Bytes lost from inside a frame leave it counted, as players play it: a plain frame inside it
+		// opens no file, nor does a header no frame follows or a tag nothing stands behind.
+		{"a torn frame", slices.Concat(frames(frame44(), 3), frame44()[:200], frame44()[300:], frames(frame44(), 3)), sumOf(6, 6*417, 0, 128000, 0)},
+		{"a frame ahead of junk, a header spelled in it", slices.Concat(frames(frame44(), 3), frame44()[:200], other[:150], junkOf(117), frames(frame44(), 3)),
+			sumOf(7, 7*417, 0, 128000, 0)},
+		{"a frame ahead of junk, a tag spelled in it", slices.Concat(frames(frame44(), 3), frame44()[:200], id3v2Tag(40), junkOf(217), frames(frame44(), 3)),
+			sumOf(7, 7*417, 0, 128000, 0)},
 		{"a tag behind a tag whose size is wrong", slices.Concat(frames(frame44(), 3), id3v2Tag(40), wrongTag(make([]byte, 90), 1000), frames(frame44(), 5)),
-			streams{8, 8 * 417, 0, 128000, 0}},
+			sumOf(8, 8*417, 0, 128000, 0)},
 		{"true tags behind a tag whose size is wrong", slices.Concat(frames(frame44(), 3), wrongTag(make([]byte, 90), 1000), id3v1Tag(), tagOf(inPriv), frames(frame44(), 2)),
-			streams{5, 5 * 417, 0, 128000, 2}},
+			sumOf(5, 5*417, 0, 128000, 2)},
 		{"true tags behind a tag whose size is wrong, frames lying raw in them", slices.Concat(frames(frame44(), 3), wrongTag(make([]byte, 90), 1000), id3v1Tag(),
-			tagOf(inTag), frames(frame44(), 2)), streams{9, 9 * 417, 0, 128000, 2}},
-		{"a tag behind bytes that are no frame", slices.Concat(frames(frame44(), 3), junkOf(50), tagOf(inPriv), frames(frame44(), 2)), streams{5, 5 * 417, 0, 128000, 1}},
+			tagOf(inTag), frames(frame44(), 2)), sumOf(9, 9*417, 0, 128000, 2)},
+		{"a tag behind bytes that are no frame", slices.Concat(frames(frame44(), 3), junkOf(50), tagOf(inPriv), frames(frame44(), 2)), sumOf(5, 5*417, 0, 128000, 1)},
 		{"a tag behind bytes that are no frame, frames lying raw in it", slices.Concat(frames(frame44(), 3), junkOf(50), tagOf(inTag), frames(frame44(), 2)),
-			streams{9, 9 * 417, 0, 128000, 1}},
+			sumOf(9, 9*417, 0, 128000, 1)},
 		// The first read ends two bytes into the tag, and one byte into the ID3v1 tag.
 		{"a tag behind bytes that are no frame, across two reads", slices.Concat(frames(frame44(), 3), junkOf(walkBuffer-3*417-2), tagOf(inPriv), frames(frame44(), 2)),
-			streams{5, 5 * 417, 0, 128000, 1}},
+			sumOf(5, 5*417, 0, 128000, 1)},
 		{"a tag behind bytes that are no frame, across two reads, frames lying raw in it", slices.Concat(frames(frame44(), 3), junkOf(walkBuffer-3*417-2),
-			tagOf(inTag), frames(frame44(), 2)), streams{9, 9 * 417, 0, 128000, 1}},
+			tagOf(inTag), frames(frame44(), 2)), sumOf(9, 9*417, 0, 128000, 1)},
 		{"an ID3v1 tag behind bytes that are no frame, across two reads", slices.Concat(frames(frame44(), 3), junkOf(walkBuffer-3*417-1), id3v1Tag(), tagOf(inPriv), frames(frame44(), 2)),
-			streams{5, 5 * 417, 0, 128000, 2}},
+			sumOf(5, 5*417, 0, 128000, 2)},
 		{"an ID3v1 tag behind bytes that are no frame, across two reads, frames lying raw in the tag behind it", slices.Concat(frames(frame44(), 3),
-			junkOf(walkBuffer-3*417-1), id3v1Tag(), tagOf(inTag), frames(frame44(), 2)), streams{9, 9 * 417, 0, 128000, 2}},
+			junkOf(walkBuffer-3*417-1), id3v1Tag(), tagOf(inTag), frames(frame44(), 2)), sumOf(9, 9*417, 0, 128000, 2)},
 	} {
 		ranges := [][2]int64{{0, int64(len(c.data))}}
 		src := &span{ReaderAtSized: core.BytesSource(c.data)}
 		got, err := walkMPEGFrames(context.Background(), src, f, ranges, testLimits)
+		c.want.gap = walkInMemory(c.data, f, ranges).gap // told there by the frames and tags on both sides
 		if err != nil || got != c.want {
 			t.Errorf("%s: %+v (err %v), want %+v", c.name, got, err, c.want)
 		}
@@ -741,7 +765,7 @@ func TestWalkMPEGFramesByStream(t *testing.T) {
 	for body, want := range map[string]uint64{string(inPriv): 5, string(inTag): 9} {
 		tagged := slices.Concat(frames(frame44(), 3), tagOf([]byte(body)), frames(frame44(), 2))
 		if got, err := walkMPEGFrames(context.Background(), core.BytesSource(tagged), f, [][2]int64{{0, 3 * 417}, {3 * 417, int64(len(tagged))}}, testLimits); err != nil ||
-			got != (streams{want, int64(want) * 417, 0, 128000, 1}) {
+			got != sumOf(want, int64(want)*417, 0, 128000, 1) {
 			t.Errorf("a tag opening a range, %d frames to count: %+v (err %v), want them past one tag", want, got, err)
 		}
 	}
@@ -751,6 +775,13 @@ func TestWalkMPEGFramesByStream(t *testing.T) {
 	if _, err := walkMPEGFrames(context.Background(), src, f, [][2]int64{{0, int64(len(far))}}, testLimits); !errors.Is(err, syscall.EIO) {
 		t.Errorf("a failed read behind a tag: err = %v, want the read's own failure", err)
 	}
+}
+
+// xingFrameOf is the start of a frame of the bitrate rate states whose Xing header states nothing.
+func xingFrameOf(rate byte) []byte {
+	f := frameOf(100, rate)
+	copy(f[36:], "Xing")
+	return f
 }
 
 // However many tags declare sizes that nothing bears out, and wherever those land, the walk reads
@@ -774,6 +805,53 @@ func TestWalkMPEGFramesReadsAreBoundedByTheBytesWalked(t *testing.T) {
 		if bound := int64(len(data))*3/2 + 4*walkBuffer; src.n > bound {
 			t.Errorf("%s: read %d bytes of %d in %d reads, want at most %d", name, src.n, len(data), src.reads, bound)
 		}
+	}
+	// Frames that junk follows, each looked into for a file that opens there: bodies that spell tags of
+	// sizes landing far, header frames no frame follows, and nothing.
+	spelling := func(size int, rate byte, body []byte) []byte {
+		b := frameOf(size, rate)
+		for at := 4; at+len(body) <= size && len(body) > 0; at += len(body) {
+			copy(b[at:], body)
+		}
+		return slices.Concat(frameOf(size, rate), b, []byte{0xA5}) // the first bears the second out
+	}
+	for name, unit := range map[string][]byte{
+		"tags that land far spelled in frames":  spelling(1044, 0xE0, wrongTag(nil, 200001)),
+		"tags that land near spelled in frames": spelling(1044, 0xE0, wrongTag(nil, 60002)),
+		"header frames spelled in frames":       spelling(1044, 0xE0, lameFrame(0x0F, 3, "LAME3.100", 0, 0)[:60]),
+		"long header frames spelled in frames":  spelling(1044, 0xE0, xingFrameOf(0xE0)[:48]),
+		"free-format headers spelled in frames": spelling(417, 0x90, []byte{0xFF, 0xFB, 0x00, 0x00}),
+		"frames alone":                          spelling(417, 0x90, nil),
+	} {
+		g, _ := decodeHeader(unit)
+		const units = 10000
+		data := bytes.Repeat(unit, units)
+		src := &span{ReaderAtSized: core.BytesSource(data)}
+		got, err := walkMPEGFrames(context.Background(), src, g, [][2]int64{{0, int64(len(data))}}, testLimits)
+		if err != nil || got.frames != 2*units {
+			t.Errorf("%s: %d frames (err %v), want %d", name, got.frames, err, 2*units)
+		}
+		if bound := int64(len(data))*8/5 + 4*walkBuffer; src.n > bound {
+			t.Errorf("%s: read %d bytes of %d in %d reads, want at most %d", name, src.n, len(data), src.reads, bound)
+		}
+	}
+	// Tags in cut frames, every size of which lands on the end, where the frames each cut opens and those
+	// each tag opens run on to alike: following the ones and counting the others is two passes at most.
+	group := make([]byte, 939)
+	for at, rate := range map[int]byte{0: 0x90, 105: 0x90, 417: 0xA0, 522: 0x90} {
+		copy(group[at:], []byte{0xFF, 0xFB, rate, 0})
+	}
+	runs := bytes.Repeat(group, 2000)
+	for at := 95; at < len(runs); at += len(group) {
+		copy(runs[at:], wrongTag(nil, len(runs)-at-10))
+	}
+	src := &span{ReaderAtSized: core.BytesSource(runs)}
+	g, _ := decodeHeader(runs)
+	if _, err := walkMPEGFrames(context.Background(), src, g, [][2]int64{{0, int64(len(runs))}}, testLimits); err != nil {
+		t.Fatal(err)
+	}
+	if bound := int64(len(runs))*5/2 + 4*walkBuffer; src.n > bound {
+		t.Errorf("tags in cut frames that all land on the end: read %d bytes of %d in %d reads, want at most %d", src.n, len(runs), src.reads, bound)
 	}
 	// Only bytes walked pay: not those ahead of a walk that starts deep in a file, as one that takes
 	// over from the headers does, nor those between its ranges.
@@ -814,7 +892,7 @@ func TestWalkMPEGFramesStepsOverEveryTrueTag(t *testing.T) {
 		data := slices.Concat(bytes.Repeat(unit, units), frames(frame44(), 2))
 		half, end := int64(units/2*len(unit)), int64(len(data))
 		n := uint64(2*units+2) + units*c.raw
-		want := streams{frames: n, bytes: int64(n) * 417, rate: 128000, tags: units}
+		want := sumOf(n, int64(n)*417, 0, 128000, units)
 		for name, ranges := range map[string][][2]int64{"one range": {{0, end}}, "two ranges": {{0, half}, {half, end}}} {
 			if got, err := walkMPEGFrames(context.Background(), core.BytesSource(data), f, ranges, testLimits); err != nil || got != want {
 				t.Errorf("%s, %s: %+v (err %v), want %+v", c.name, name, got, err, want)
@@ -853,7 +931,7 @@ func TestWalkMPEGFramesBelievesALandingPastItsShare(t *testing.T) {
 				data := slices.Concat(frames(frame44(), ahead), opening.tags, c.tag, frames(frame44(), 10))
 				got, err := walkMPEGFrames(context.Background(), core.BytesSource(data), f, [][2]int64{{0, int64(len(data))}}, testLimits)
 				n := uint64(ahead + 10)
-				if want := (streams{frames: n, bytes: int64(n) * 417, rate: 128000, tags: 1 + opening.n}); err != nil || got != want {
+				if want := sumOf(n, int64(n)*417, 0, 128000, 1+opening.n); err != nil || got != want {
 					t.Errorf("%s, %s, %d frames ahead: %+v (err %v), want %+v", c.name, opening.name, ahead, got, err, want)
 				}
 			}
@@ -878,105 +956,11 @@ func TestWalkMPEGFramesReadsATagPastItsBufferAtOnce(t *testing.T) {
 		data := slices.Concat(frames(frame44(), 156), tag, frames(frame44(), 10)) // the tag opens 484 bytes short of 64 KiB
 		src := &span{ReaderAtSized: core.BytesSource(data)}
 		got, err := walkMPEGFrames(context.Background(), src, f, [][2]int64{{0, int64(len(data))}}, testLimits)
-		if want := (streams{frames: 166, bytes: 166 * 417, rate: 128000, tags: 1}); err != nil || got != want {
+		if want := sumOf(166, 166*417, 0, 128000, 1); err != nil || got != want {
 			t.Errorf("%s: %+v (err %v), want %+v", name, got, err, want)
 		}
 		if src.reads > 4 {
 			t.Errorf("%s: %d reads, want 4: the buffer, the tag's bytes past it, the frame where it lands and the buffer from there", name, src.reads)
-		}
-	}
-}
-
-// A byte count leads to the next stream only when it can hold the frames stated with it, all but
-// one of them. Behind an Info header, which fronts a stream of one bitrate, they are of the bitrate
-// of the frame behind the header's, and of the length frames of one bitrate take: the one they
-// average where the stream's first frames show it to pad, else the unpadded one. Behind a Xing
-// or VBRI header they are of the shortest length the stream can hold. Frames that state no bitrate
-// are of the length found for them, whatever the header; a header whose frame, or the one behind it,
-// states no bitrate and has no length found gives none to hold the count to.
-func TestByteCountHoldsItsFrames(t *testing.T) {
-	head := func(tag string, frame []byte, count, size uint32) mpegInfo {
-		data := slices.Concat(xingFrame(count, size), frame, frame)
-		copy(data[36:], tag)
-		_, f, _ := parseMPEG(data, false)
-		return f
-	}
-	// A free-format header frame of the length of the 60-byte frames it counts, three of which follow it.
-	sized := func(tag string, frame []byte, count, size uint32) mpegInfo {
-		data := slices.Concat(freeXingFrame(60), frames(frame, 3))
-		copy(data[36:], tag)
-		binary.BigEndian.PutUint32(data[44:], count)
-		binary.BigEndian.PutUint32(data[48:], size)
-		_, f, _ := parseMPEG(data, false)
-		return f
-	}
-	// A free-format header frame of 240 bytes over 60-byte frames, nine of which follow it.
-	long := func(count, size uint32) mpegInfo {
-		data := slices.Concat(freeXingFrame(240), frames(frameOf(60, 0x00), 9))
-		binary.BigEndian.PutUint32(data[44:], count)
-		binary.BigEndian.PutUint32(data[48:], size)
-		_, f, _ := parseMPEG(data, false)
-		return f
-	}
-	padded := frameOf(418, 0x92)
-	const hour = 3600 * 44100 / 1152 // frames
-	// An Info frame and n frames of the 417.96 bytes that 128 kbps at 44.1 kHz averages.
-	averaging := func(n int) uint32 { return uint32(417 + int64(n)*144*128000/44100) }
-	free := func(head, frame []byte) mpegInfo {
-		copy(head[36:], "Info")
-		binary.BigEndian.PutUint32(head[44:], 300)
-		binary.BigEndian.PutUint32(head[48:], uint32(len(head)+300*len(frame)))
-		_, f, _ := parseMPEG(slices.Concat(head, frame, frame), false)
-		return f
-	}
-	// Its first padded frame lies past the bytes a hop reads where a stream opens.
-	late := slices.Concat(xingFrame(hour, averaging(hour-20)), frames(frame44(), 7), padded)
-	copy(late[36:], "Info")
-	_, lateInfo, _ := parseMPEG(late, false)
-	for _, c := range []struct {
-		name string
-		f    mpegInfo
-		ok   bool
-	}{
-		{"an Info header over an hour of frames that pad", head("Info", padded, hour, averaging(hour)), true},
-		{"the same, a frame short", head("Info", padded, hour, averaging(hour-1)), true},
-		{"the same, two frames short", head("Info", padded, hour, averaging(hour-2)), false},
-		{"the same, 20 frames short", head("Info", padded, hour, averaging(hour-20)), false},
-		{"an hour of frames that never pad, 20 frames short of what padded ones would hold", head("Info", frame44(), hour, averaging(hour-20)), true},
-		{"the same of frames that pad only past where a stream's head is read", lateInfo, true},
-		{"a Xing header over frames that pad, a byte short of the shortest", head("Xing", padded, 300, 299*104-1), false},
-		{"the same, holding the shortest", head("Xing", padded, 300, 299*104), true},
-		{"a free-format Info frame over frames shorter than any bitrate gives", free(freeXingFrame(200), frameOf(60, 0x00)), true},
-		{"an Info frame over free-format frames shorter than any bitrate gives", free(xingFrame(0, 0), frameOf(60, 0x00)), true},
-		{"a free-format Info header over its stream", sized("Info", frameOf(60, 0x00), 300, 301*60), true},
-		{"the same, a frame short", sized("Info", frameOf(60, 0x00), 300, 299*60), true},
-		{"the same, a byte shorter", sized("Info", frameOf(60, 0x00), 300, 299*60-1), false},
-		{"the same of frames that pad, held to their unpadded length", sized("Info", frameOf(61, 0x02), 300, 299*60), true},
-		{"a free-format Xing header a byte short of its frames", sized("Xing", frameOf(60, 0x00), 300, 299*60-1), false},
-		{"a free-format Xing frame four times as long as its frames, holding them", long(300, 299*60), true},
-		{"the same, a byte short of them", long(300, 299*60-1), false},
-		{"an Info header over its stream", head("Info", frame44(), 300, 301*417), true},
-		{"an Info header a frame short", head("Info", frame44(), 300, 299*417), true},
-		{"an Info header a byte shorter", head("Info", frame44(), 300, 299*417-1), false},
-		{"an Info header 20 frames short", head("Info", frame44(), 300, 281*417), false},
-		{"an Info frame of a lower bitrate than its frames", head("Info", frame192(), 300, 417+300*626), true},
-		{"the same, short at its frames' length", head("Info", frame192(), 300, 299*626-1), false},
-		{"a Xing header 20 frames short of frames at its own bitrate", head("Xing", frame44(), 300, 281*417), true},
-		{"a Xing header too short for the lowest bitrate", head("Xing", frame44(), 300, 299*104-1), false},
-		{"a VBRI header 20 frames short", func() mpegInfo {
-			data := slices.Concat(frame44(), frame44(), frame44())
-			copy(data[36:], "VBRI")
-			binary.BigEndian.PutUint32(data[46:], 281*417)
-			binary.BigEndian.PutUint32(data[50:], 300)
-			_, f, _ := parseMPEG(data, false)
-			return f
-		}(), true},
-	} {
-		if !c.f.vbrHeader || c.f.vbrFrames == 0 {
-			t.Fatalf("setup, %s: header %v counting %d frames", c.name, c.f.vbrHeader, c.f.vbrFrames)
-		}
-		if got := c.f.countHolds(); got != c.ok {
-			t.Errorf("%s: holds %v, want %v", c.name, got, c.ok)
 		}
 	}
 }
@@ -990,6 +974,7 @@ func TestByteCountHoldsItsFrames(t *testing.T) {
 // test.
 func walkInMemory(data []byte, f mpegInfo, ranges [][2]int64) (sum streams) {
 	var cur stream
+	rate := f.sampleRate
 	frameAt := func(pos, end int64, from mpegInfo) (mpegInfo, int64) {
 		if pos+4 > end {
 			return mpegInfo{}, 0
@@ -1006,63 +991,174 @@ func walkInMemory(data []byte, f mpegInfo, ranges [][2]int64) (sum streams) {
 	// borne is whether a frame follows h, the frame at pos, or headers behind a damaged one bear
 	// its free-format length out.
 	borne := func(pos, end int64, h mpegInfo) bool { return new(freeHeads).borne(data[pos:end], 0, h, true) }
-	// pastTag is where the walk goes on past the tags at pos, as PassJoint passes them, and how many
-	// it steps over; where it steps over none, where the search goes on, pos where no tag opens there.
-	pastTag := func(pos, end int64) (int64, int, bool) {
-		if _, ok := id3.JoinedTagSize(data[pos:end]); !ok {
-			return pos, 0, false
+	// other is the frame at pos where it opens a stream of another kind.
+	other := func(pos, end int64) (mpegInfo, bool) {
+		g, ok := opensOther(data[pos:end], last)
+		if ok {
+			readVBR(data[pos:pos+int64(frameLength(g))], &g)
+		}
+		return g, ok
+	}
+	// opens is whether a frame of the stream opens at at that another bears out, or a stream of
+	// another kind, and whether that frame holds a VBR header.
+	opens := func(at, end int64) (frame, header bool) {
+		if h, n := frameAt(at, end, last); n > 0 {
+			_, next := frameAt(at+n, end, h)
+			on := at+n == end || next > 0 || borne(at, end, h)
+			return on, on && h.vbrHeader
+		}
+		g, ok := other(at, end)
+		return ok, ok && g.vbrHeader
+	}
+	// pass is where PassJoint passes the tags at pos to, no tag passed where none opens there. trust
+	// takes frames that open where a tag's frames end to run on to where its size lands.
+	pass := func(pos, end int64, trust bool) id3.JointPass {
+		if !id3.OpensJoint(data[pos:end]) {
+			return id3.JointPass{At: pos, From: pos}
 		}
 		p, _ := id3.PassJoint(core.BytesSource(data), pos, end, testLimits, heldJoint{
 			opens: func(at int64) (bool, bool, error) {
-				h, n := frameAt(at, end, last)
-				if _, next := frameAt(at+n, end, h); n == 0 || at+n != end && next == 0 && !borne(at, end, h) {
-					return false, false, nil
-				}
-				return true, h.vbrHeader, nil
+				frame, header := opens(at, end)
+				return frame, header, nil
 			},
 			runs: func(at, to int64) (bool, error) {
-				for h := last; at < to; {
+				for h := last; !trust && at < to; {
 					var n int64
 					if h, n = frameAt(at, end, h); n == 0 {
 						return false, nil
 					}
 					at += n
 				}
-				return at == to, nil
+				return trust || at == to, nil
 			},
 		})
-		if p.On || p.At == end || p.Stopped && p.Tags > 0 {
+		return p
+	}
+	// pastTag is where the walk goes on past the tags at pos, and how many it steps over; where it
+	// steps over none, where the search goes on, pos where no tag opens there.
+	pastTag := func(pos, end int64) (int64, int, bool) {
+		p := pass(pos, end, false)
+		if p.Tags > 0 && (p.On || p.At == end || p.Stopped) {
 			return p.At, p.Tags, true
 		}
 		return p.From, 0, false
 	}
+	// before is the walk ahead of the frame counted last, from at to end.
+	var before struct {
+		at, end int64
+		sum     streams
+		cur     stream
+	}
+	// may is whether a frame at at refers to no data ahead of it, as a file's first does.
+	may := func(at, end int64) bool {
+		h, ok := decodeHeader(data[at:end])
+		return ok && opensPlain(data[at:end], h)
+	}
+	// inside is where a file opens inside that frame: at a tag the stream, or one of another kind, goes
+	// on past, frames that open where a tag's frames end taken on trust as the walk takes them, at a
+	// header frame, at the APE tag of the file before, at a frame of the stream that may be a file's
+	// first or at any of another kind; 0 for nowhere. With a frame of audio at its end an ID3v1 tag's
+	// magic alone is one where the tag ends inside, or at the end ahead of a frame that may be the first.
+	inside := func(end int64, audio bool) int64 {
+		// Else none of them opens without its magic, or such a frame ahead of one of another bitrate.
+		shows := !audio
+		for at := before.at + 1; at < min(before.end, end) && !shows; at++ {
+			shows = data[before.at+2]>>4 != data[before.end+2]>>4 && may(at, end) ||
+				slices.ContainsFunc([]string{"ID3", "TAG", "Xing", "Info", "VBRI"}, func(m string) bool {
+					return bytes.HasPrefix(data[at:end], []byte(m))
+				})
+		}
+		for at := before.at + 1; at < min(before.end, end) && shows; at++ {
+			on, header := opens(at, end)
+			_, known := id3.JoinedTagSize(data[at:end])
+			p := pass(at, end, true)
+			tag := p.Tags > 0 && p.On && (known || !audio || at+128 < before.end || at+128 == before.end && may(before.end, end))
+			if bytes.HasPrefix(data[at:end], []byte("APETAGEX")) {
+				to := min(at+32, end) // behind the footer, where this is one
+				behind, _ := opens(to, end)
+				_, v1or2 := id3.JoinedTagSize(data[to:end])
+				tag = !audio || behind || v1or2 || at+32 == end
+			}
+			plain := false
+			if h, ok := decodeHeader(data[at:end]); ok && on && !header {
+				plain = !sameStream(last, h) || may(at, end)
+			}
+			if tag || plain || on && header {
+				return at
+			}
+		}
+		return 0
+	}
 	confirmed, passed := true, 0
+	// known are the frames counted and the tags stepped over, as they lie in the ranges put one behind
+	// another: the bytes between them, up to the last frame, are the gap.
+	type part struct {
+		from, to int64
+		frame    bool
+	}
+	known, base := []part{{}}, int64(0)
 	for _, r := range ranges {
+		before.end = -1
+		add := func(from, to int64, frame bool) {
+			known = append(known, part{base + from - r[0], base + to - r[0], frame})
+		}
 		for pos := r[0]; pos+4 <= r[1]; {
 			h, n := frameAt(pos, r[1], last)
 			if _, next := frameAt(pos+n, r[1], h); n > 0 && !confirmed && pos+n != r[1] && next == 0 && !borne(pos, r[1], h) {
 				n = 0
 			}
+			if pos == before.end {
+				if at := inside(r[1], n > 0 && !h.vbrHeader); at > 0 {
+					sum, cur, pos, before.end = before.sum, stream{}, at, -1
+					sum.add(before.cur, last, rate)
+					known = known[:len(known)-1]
+					continue
+				}
+			}
 			if n == 0 {
 				if to, tags, stepped := pastTag(pos, r[1]); stepped {
+					add(pos, to, false)
 					pos, confirmed, passed = to, true, passed+tags
 					continue
 				} else if to > pos {
 					pos, confirmed, passed = to, false, 0
+					for !known[len(known)-1].frame && len(known) > 1 {
+						known = known[:len(known)-1]
+					}
 					continue
 				}
+				if g, ok := other(pos, r[1]); ok {
+					sum.add(cur, last, rate)
+					cur, last, sum.kinds = stream{}, g, sum.kinds+1
+					h, n = g, int64(frameLength(g))
+				}
+			}
+			if n > 0 && pos+n <= r[1] {
+				before.at, before.end, before.sum, before.cur = pos, pos+n, sum, cur
+				add(pos, pos+n, true)
 			}
 			switch {
 			case n == 0:
+				if bytes.HasPrefix(data[pos:r[1]], []byte("APETAGEX")) {
+					sum.add(cur, last, rate)
+					cur = stream{}
+				}
 				pos, confirmed, passed = pos+1, false, 0
+				for !known[len(known)-1].frame && len(known) > 1 { // tags no frame follows count for nothing
+					known = known[:len(known)-1]
+				}
 			case pos+n > r[1]:
 				pos = r[1]
 			case h.vbrHeader:
-				sum.add(cur, f.samplesPerFrame)
+				sum.add(cur, last, rate)
 				cur = h.opening()
 				sum.tags, passed = sum.tags+passed, 0
 				pos, confirmed, last = pos+n, true, h
 			default:
+				if passed > 0 || !confirmed && cur.frames > 0 && may(pos, r[1]) {
+					sum.add(cur, last, rate)
+					cur = stream{}
+				}
 				if cur.frames == 0 {
 					cur.rate = h.bitrate()
 				} else if cur.rate != h.bitrate() {
@@ -1073,9 +1169,16 @@ func walkInMemory(data []byte, f mpegInfo, ranges [][2]int64) (sum streams) {
 				pos, confirmed, last = pos+n, true, h
 			}
 		}
-		confirmed = false
+		confirmed, base = false, base+r[1]-r[0]
 	}
-	sum.add(cur, f.samplesPerFrame)
+	between := int64(0)
+	for i, k := range known[1:] {
+		between += k.from - known[i].to
+		if k.frame {
+			sum.gap, between = sum.gap+between, 0
+		}
+	}
+	sum.add(cur, last, rate)
 	return sum
 }
 
@@ -1088,18 +1191,54 @@ type heldJoint struct {
 func (s heldJoint) Opens(at int64) (bool, bool, error) { return s.opens(at) }
 func (s heldJoint) Runs(at, to int64) (bool, error)    { return s.runs(at, to) }
 
-// Streams of frames, headed and not, some of frames that state no bitrate, of several lengths and
-// padded, with a damaged header or one a body spells, tags of true and false sizes, frames held in a
+// Streams of frames, headed and not, cut, torn or whole, some of frames that state no bitrate, of
+// several lengths and padded, with a damaged header or one a body spells, or a tag's magic, tags of
+// true and false sizes, frames held in a
 // frame of a tag or lying raw in it, overstating by whole frames or not, junk dense with sync bytes
 // and headers nothing follows, free-format ones among them, longer than the walk's buffer and cut into
 // ranges anywhere, count the same read 64 KiB at a time as held whole.
 func TestWalkMPEGFramesMatchesAnInMemoryWalk(t *testing.T) {
 	f, _ := decodeHeader(frame44())
 	rng := rand.New(rand.NewPCG(1, 2))
-	for range 60 {
+	for i := range 80 {
+		if i == 40 {
+			rng = rand.New(rand.NewPCG(8, 2))
+		}
 		data := frames(frame44(), 1+rng.IntN(3))
 		for len(data) < 150<<10 {
-			switch rng.IntN(22) {
+			switch rng.IntN(28) {
+			case 22:
+				data = append(data, frames(frame48(), 1+rng.IntN(12))...)
+			case 23:
+				data = append(data, frames(frame24(), 1+rng.IntN(12))...)
+			case 24:
+				h := lameAt(frame24(), 21, 0x03, 9, "LAME3.100", rng.IntN(4096), rng.IntN(4096))
+				data = slices.Concat(data, id3v2Tag(rng.IntN(60)), h, frames(frame24(), rng.IntN(20)))
+			case 25: // a cut frame ahead of a stream of another kind, or its own, its frames shorter or not
+				cut := [...][]byte{frame44(), frameOf(1044, 0xE0)}[rng.IntN(2)]
+				next := [...][]byte{frame44(), frameOf(208, 0x50), frame48(), frame24()}[rng.IntN(4)]
+				tag := [...][]byte{nil, id3v2Tag(rng.IntN(600)), id3v1Tag(), apeTag(rng.IntN(600)), append([]byte("TAG\x13"), make([]byte, 124)...)}[rng.IntN(5)]
+				var head []byte
+				if rng.IntN(2) == 0 {
+					head = lameFrame(0x0F, 9, "LAME3.100", rng.IntN(4096), rng.IntN(4096))
+				}
+				at := 1 + rng.IntN(len(cut)-1)
+				if n := len(tag) + len(head) + rng.IntN(3)*len(next); rng.IntN(2) == 0 && n < len(cut) {
+					at = max(len(cut)-n, 1) // whose length runs just to a frame of it
+				}
+				run := frames
+				if rng.IntN(2) == 0 {
+					run = encoded
+				}
+				data = slices.Concat(data, run(cut, 2), run(cut, 2)[len(cut):][:at], tag, head, run(next, 4+rng.IntN(5)))
+			case 26: // a stream that lost bytes, of one bitrate or of two
+				run := slices.Concat(encoded(frame44(), 2+rng.IntN(4)), encoded(frameOf(208, 0x50), 9)[208:], encoded(frame44(), 5)[417:])
+				from := rng.IntN(len(run))
+				data = slices.Concat(data, run[:from], run[min(from+rng.IntN(900), len(run)):])
+			case 27: // short frames, one of which spells an ID3v1 tag's magic
+				short := encoded(frameKind([4]byte{0xFF, 0xFB, 0x10, 0xC0}, 104), 4+rng.IntN(9))
+				copy(short[6+rng.IntN(len(short)-9):], "TAG")
+				data = append(data, short...)
 			case 18:
 				data = append(data, tagOf(frames(frame44(), rng.IntN(10)))...)
 			case 19:
@@ -1180,13 +1319,13 @@ func TestWalkMPEGFramesMatchesAnInMemoryWalk(t *testing.T) {
 // reads a stream; the first stream it does not lead from, and those after, are left to measure.
 func TestHopStreams(t *testing.T) {
 	a, b, c := headed(300, frame44(), 576, 1080), headed(200, frame192(), 1105, 700), headed(250, frame44(), 576, 0)
-	sa, sb, sc := streams{frames: 300, bytes: 300 * 417, trim: 1656, rate: 128000}, streams{frames: 200, bytes: 200 * 626, trim: 1805, rate: 192000},
-		streams{frames: 250, bytes: 250 * 417, trim: 576 + 529, rate: 128000} // a padding under the decoder's 529 samples
+	sa, sb, sc := sumOf(300, 300*417, 1656, 128000, 0), sumOf(200, 200*626, 1805, 192000, 0),
+		sumOf(250, 250*417, 576+529, 128000, 0) // a padding under the decoder's 529 samples
 	// Streams of frames that state no bitrate, behind Info frames of their own length.
 	fa, fb := freeHeaded(300, free500(), 576, 1080), freeHeaded(200, free600(), 1105, 700)
-	sfa, sfb := streams{frames: 300, bytes: 300 * 500, trim: 1656, rate: rate500}, streams{frames: 200, bytes: 200 * 600, trim: 1805, rate: 8 * 600 * 44100 / 1152}
+	sfa, sfb := sumOf(300, 300*500, 1656, rate500, 0), sumOf(200, 200*600, 1805, 8*600*44100/1152, 0)
 	long := freeHeaded(300, frameOf(2000, 0x00), 576, 1080) // a frame and the header behind it are more than a probe reads first
-	slong := streams{frames: 300, bytes: 300 * 2000, trim: 1656, rate: 8 * 2000 * 44100 / 1152}
+	slong := sumOf(300, 300*2000, 1656, 8*2000*44100/1152, 0)
 	shortFree := freeHeaded(300, free500(), 576, 1080)
 	setBytes(shortFree, 299*500-1) // too small for its frames, though it ends on none
 	noCount := slices.Concat(lameFrame(0x02, 0, "LAME3.100", 576, 1080), frames(frame44(), 5))
@@ -1214,9 +1353,12 @@ func TestHopStreams(t *testing.T) {
 		{"tags that run to the end", slices.Concat(a, b, id3v2Tag(40)), 0, sa.plus(sb), 0, -1},
 		{"junk past the end of the audio", slices.Concat(a, b, junkOf(500)), len(a) + len(b), sa.plus(sb), 0, -1},
 		{"junk after the last stream", slices.Concat(a, b, junkOf(500)), 0, sa, 0, int64(len(a))},
-		{"a headerless stream after", slices.Concat(a, frames(frame44(), 50)), 0, sa, 0, int64(len(a))},
+		// A plain frame where a count ends opens no file: it may be the stream's own.
+		{"a headerless stream after", slices.Concat(a, frames(frame44(), 50)), 0, streams{}, 0, 0},
 		{"a headerless stream after, behind tags", slices.Concat(a, id3v1Tag(), id3v2Tag(40), frames(frame44(), 50)), 0, sa, 2, int64(len(a) + 128 + 50)},
-		{"a headerless stream between", slices.Concat(a, frames(frame44(), 50), b), 0, sa, 0, int64(len(a))},
+		{"a headerless stream between", slices.Concat(a, frames(frame44(), 50), b), 0, streams{}, 0, 0},
+		{"a headerless stream between, behind a tag", slices.Concat(a, id3v2Tag(40), frames(frame44(), 50), b), 0, sa, 1, int64(len(a) + 50)},
+		{"a headerless stream after two", slices.Concat(a, b, frames(frame44(), 50)), 0, sa, 0, int64(len(a))},
 		{"a header without a frame count", slices.Concat(a, b, noCount, c), 0, sa.plus(sb), 0, int64(len(a) + len(b))},
 		{"a header without a byte count", slices.Concat(a, noBytes), 0, sa, 0, int64(len(a))},
 		{"a byte count past the end by less than a frame", slices.Concat(a, b[:len(b)-100]), 0, sa, 0, int64(len(a))},
@@ -1230,7 +1372,7 @@ func TestHopStreams(t *testing.T) {
 		{"a tag of bytes no frame holds whose size overstates, between later streams", slices.Concat(a, id3v2Tag(10), b, wrongTag(junkOf(90), 1000), c), 0,
 			sa, 1, int64(len(a) + 20)},
 		{"a tag no stream follows", slices.Concat(a, id3v2Tag(40), junkOf(500)), 0, streams{}, 0, 0},
-		{"more streams than are hopped", bytes.Repeat(tiny, maxHops+5), 0, streams{frames: 2 * maxHops, bytes: 2 * maxHops * 417, trim: maxHops * 529, rate: 128000}, 0,
+		{"more streams than are hopped", bytes.Repeat(tiny, maxHops+5), 0, sumOf(2*maxHops, 2*maxHops*417, maxHops*529, 128000, 0), 0,
 			int64(maxHops * len(tiny))},
 		{"a byte count too small for its frames", slices.Concat(small, b), 0, streams{}, 0, 0},
 		{"a byte count too small for its frames, in a later stream", slices.Concat(a, small, b), 0, sa, 0, int64(len(a))},
@@ -1244,7 +1386,7 @@ func TestHopStreams(t *testing.T) {
 		{"a free-format stream between", slices.Concat(a, id3v2Tag(40), fa, id3v1Tag(), b), 0, sa.plus(sfa).plus(sb), 2, -1},
 		{"free-format streams of two lengths", slices.Concat(fa, fb, fa), 0, sfa.plus(sfb).plus(sfa), 0, -1},
 		{"a free-format stream of long frames after", slices.Concat(a, long, b), 0, sa.plus(slong).plus(sb), 0, -1},
-		{"a headerless free-format stream after", slices.Concat(a, frames(free500(), 50)), 0, sa, 0, int64(len(a))},
+		{"a headerless free-format stream after", slices.Concat(a, frames(free500(), 50)), 0, streams{}, 0, 0},
 		{"a headerless free-format stream after, behind tags", slices.Concat(fa, id3v1Tag(), id3v2Tag(40), frames(free600(), 50)), 0, sfa, 2, int64(len(fa) + 128 + 50)},
 		{"a free-format byte count too small for its frames", slices.Concat(a, shortFree, b), 0, sa, 0, int64(len(a))},
 	}
@@ -1848,34 +1990,33 @@ func TestReadHeadSizesAFreeFormatStream(t *testing.T) {
 	lone := freeXingFrame(200)
 	copy(lone[36:], "Info")
 	for _, c := range []struct {
-		name       string
-		data       []byte
-		ends       bool
-		length     int  // the free-format length it hands on
-		own        int  // of the first frame
-		header     bool // the first frame holds a VBR header
-		next       int  // the bitrate of the frame behind it
-		free, pads bool // the frame behind it states no bitrate, and a frame pads
+		name   string
+		data   []byte
+		ends   bool
+		length int  // the free-format length it hands on
+		own    int  // of the first frame
+		header bool // the first frame holds a VBR header
+		next   int  // the bitrate of the frame behind it
 	}{
-		{"an Info frame of its frames' length", freeHeaded(5, free500(), 576, 1080), false, 500, 500, true, rate500, true, false},
-		{"frames with no header", frames(free500(), 5), false, 500, 500, false, rate500, true, false},
-		{"frames that pad", slices.Concat(free500(), freePadded(), free500(), free500()), false, 500, 500, false, rate500, true, true},
-		{"a first frame that pads", slices.Concat(freePadded(), free500(), free500()), false, 500, 501, false, rate500, true, true},
-		{"two frames to the end of the range", frames(free500(), 2), true, 500, 500, false, rate500, true, false},
-		{"two frames with more to come", frames(free500(), 2), false, 0, 0, false, 0, false, false},
-		{"an Info frame of another length than its frames", slices.Concat(lone, frames(frameOf(60, 0x00), 5)), false, 0, 0, true, 0, false, false},
+		{"an Info frame of its frames' length", freeHeaded(5, free500(), 576, 1080), false, 500, 500, true, rate500},
+		{"frames with no header", frames(free500(), 5), false, 500, 500, false, rate500},
+		{"frames that pad", slices.Concat(free500(), freePadded(), free500(), free500()), false, 500, 500, false, rate500},
+		{"a first frame that pads", slices.Concat(freePadded(), free500(), free500()), false, 500, 501, false, rate500},
+		{"two frames to the end of the range", frames(free500(), 2), true, 500, 500, false, rate500},
+		{"two frames with more to come", frames(free500(), 2), false, 0, 0, false, 0},
+		{"an Info frame of another length than its frames", slices.Concat(lone, frames(frameOf(60, 0x00), 5)), false, 0, 0, true, 0},
 		// 240 bytes are four of its frames, so a header stands where it ends and a third that far on.
-		{"a Xing frame four times as long as its frames", slices.Concat(freeXingFrame(240), frames(frameOf(60, 0x00), 9)), false, 240, 240, true, rate60, true, false},
+		{"a Xing frame four times as long as its frames", slices.Concat(freeXingFrame(240), frames(frameOf(60, 0x00), 9)), false, 240, 240, true, rate60},
 		{"an Info frame that states its bitrate over free-format frames", slices.Concat(lameFrame(0x03, 5, "LAME3.100", 0, 0), frames(frameOf(60, 0x00), 5)),
-			false, 60, 417, true, rate60, true, false},
+			false, 60, 417, true, rate60},
 		{"the same with one frame behind it and more to come", slices.Concat(lameFrame(0x03, 5, "LAME3.100", 0, 0), frames(frameOf(60, 0x00), 2)),
-			false, 0, 417, true, 0, true, false},
-		{"a frame that states its bitrate", frames(frame44(), 5), false, 0, 417, false, 128000, false, false},
+			false, 0, 417, true, 0},
+		{"a frame that states its bitrate", frames(frame44(), 5), false, 0, 417, false, 128000},
 	} {
 		_, f, ok := parseMPEG(c.data, c.ends)
-		if !ok || f.freeLen != c.length || frameLength(f) != c.own || f.vbrHeader != c.header || f.nextBitrate != c.next || f.nextFree != c.free || f.pads != c.pads {
-			t.Errorf("%s: frames of %d bytes, the first %d, header %v, next %d bps (free %v), pads %v (found %v); want %d, %d, %v, %d (%v), %v", c.name,
-				f.freeLen, frameLength(f), f.vbrHeader, f.nextBitrate, f.nextFree, f.pads, ok, c.length, c.own, c.header, c.next, c.free, c.pads)
+		if !ok || f.freeLen != c.length || frameLength(f) != c.own || f.vbrHeader != c.header || f.nextBitrate != c.next {
+			t.Errorf("%s: frames of %d bytes, the first %d, header %v, next %d bps (found %v); want %d, %d, %v, %d", c.name,
+				f.freeLen, frameLength(f), f.vbrHeader, f.nextBitrate, ok, c.length, c.own, c.header, c.next)
 		}
 	}
 }

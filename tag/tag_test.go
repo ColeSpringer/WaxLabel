@@ -581,6 +581,12 @@ func TestPerformersParenthesizedValues(t *testing.T) {
 		{"()", PerformerCredit{Name: "()"}},
 		{"Name ()", PerformerCredit{Name: "Name ()"}},
 		{"Bare", PerformerCredit{Name: "Bare"}},
+		// A role holds parentheses of its own, as a MusicBrainz credit does.
+		{"Foo (guitar (solo))", PerformerCredit{Name: "Foo", Role: "guitar (solo)"}},
+		{"Foo (Bar) (vocals (lead) and bass (1, 3))", PerformerCredit{Name: "Foo (Bar)", Role: "vocals (lead) and bass (1, 3)"}},
+		{"Foo guitar))", PerformerCredit{Name: "Foo guitar))"}},
+		{"f(x)", PerformerCredit{Name: "f(x)"}}, // a role stands apart
+		{"f(x) (vocals)", PerformerCredit{Name: "f(x)", Role: "vocals"}},
 	}
 	for _, c := range cases {
 		got := parsePerformers([]string{c.value})
@@ -591,6 +597,13 @@ func TestPerformersParenthesizedValues(t *testing.T) {
 		if rt := formatPerformers(got); len(rt) != 1 || rt[0] != c.value {
 			t.Errorf("round-trip %q -> %v (not verbatim)", c.value, rt)
 		}
+		// The one-value halves an involved-people frame is read and written by.
+		if one := ParsePerformer(c.value); one != c.want || one.String() != c.value {
+			t.Errorf("ParsePerformer(%q) = %#v, back to %q; want %#v and the value", c.value, one, one.String(), c.want)
+		}
+	}
+	if got := (PerformerCredit{Role: "guitar"}).String(); got != "(guitar)" {
+		t.Errorf("a credit with no name reads %q, want its role in parentheses", got)
 	}
 }
 

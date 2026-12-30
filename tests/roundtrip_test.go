@@ -5,10 +5,12 @@ import (
 	"context"
 	"math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"testing"
 
 	wl "github.com/colespringer/waxlabel"
+	"github.com/colespringer/waxlabel/internal/testfile"
 	"github.com/colespringer/waxlabel/tag"
 )
 
@@ -148,6 +150,61 @@ func TestTypedRoundTrip(t *testing.T) {
 	}
 	if len(got.MusicBrainz.ArtistID) != 2 {
 		t.Errorf("MB artist ids = %v", got.MusicBrainz.ArtistID)
+	}
+}
+
+// The typed fields written back change nothing, and with one changed that one alone: a field holds one
+// value where the file may hold several, as a Picard MP3 of a medley two work ids and an APE tag two
+// remixers, and a number where the file spells one its own way. A field that says something else sets
+// its key whole, and so does one that an earlier edit of its key would leave otherwise.
+func TestTypedFieldsWrittenBack(t *testing.T) {
+	wv, err := os.ReadFile(notagsWV)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, src := range map[string][]byte{
+		"mp3": slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T"), testfile.TextFrame(3, "TRCK", "04/09"),
+			txxxFrame(3, "MusicBrainz Work Id", mbidA+"/"+mbidB)), mp3Audio(t)),
+		"flac": flacWithComments("TITLE=T", "ALBUMARTIST=A", "ALBUMARTIST=B", "TRACKNUMBER=04", "COMPILATION=true", "PERFORMER=Ann  (guitar)", "MUSICBRAINZ_WORKID="+mbidA, "MUSICBRAINZ_WORKID="+mbidB),
+		"wv":   slices.Concat(wv, apeTagText(map[string]string{"Title": "T", "MixArtist": "R1\x00R2"})),
+	} {
+		doc := mustParseBytes(t, src)
+		if plan, err := doc.Edit().SetTags(doc.Fields()).Prepare(); err != nil || !plan.IsNoOp() {
+			t.Errorf("%s: the fields written back are no no-op (err %v): %v", name, err, plan.Changes())
+		}
+		fields := doc.Fields()
+		fields.Title = "New"
+		plan, err := doc.Edit().SetTags(fields).Prepare()
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := doc.Tags()
+		want.Set(tag.Title, "New")
+		if got := mustParseBytes(t, applyToBytes(t, src, plan)).Tags(); !got.Equal(want) {
+			t.Errorf("%s: with the title changed the tags are %v, want %v", name, got, want)
+		}
+		own := doc.Fields().Title
+		for what, ed := range map[string]*wl.Editor{
+			"a title set before":     doc.Edit().Set(tag.Title, "Other"),
+			"a title cleared before": doc.Edit().Clear(tag.Title),
+			"a title added before":   doc.Edit().Add(tag.Title, "Other"),
+		} {
+			plan, err := ed.SetTags(doc.Fields()).Prepare()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, _ := mustParseBytes(t, applyToBytes(t, src, plan)).Get(tag.Title); !slices.Equal(got, []string{own}) {
+				t.Errorf("%s, %s: TITLE = %q, want the field's %q", name, what, got, own)
+			}
+		}
+	}
+	doc := mustParseBytes(t, flacWithComments("ALBUMARTIST=A", "ALBUMARTIST=B"))
+	plan, err := doc.Edit().SetTags(tag.Tags{AlbumArtist: "C"}).Prepare()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := mustParseBytes(t, applyToBytes(t, flacWithComments("ALBUMARTIST=A", "ALBUMARTIST=B"), plan)).Get(tag.AlbumArtist); !slices.Equal(got, []string{"C"}) {
+		t.Errorf("another album artist: ALBUMARTIST = %q, want C alone", got)
 	}
 }
 

@@ -65,7 +65,7 @@ func TestRenderHeaderAndFooterFlags(t *testing.T) {
 		t.Fatalf("Render: %v", err)
 	}
 	head, foot := raw[:footerLen], raw[len(raw)-footerLen:]
-	if string(head[0:8]) != preamble || string(foot[0:8]) != preamble {
+	if string(head[0:8]) != Preamble || string(foot[0:8]) != Preamble {
 		t.Fatal("missing APETAGEX preamble on the header or footer")
 	}
 	if got := binary.LittleEndian.Uint32(head[20:24]); got != flagHasHeader|flagIsHeader {
@@ -990,7 +990,7 @@ func TestRenderPreservesVersionAndShape(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.HasPrefix(raw, []byte(preamble)) {
+	if bytes.HasPrefix(raw, []byte(Preamble)) {
 		t.Error("a footer-only tag must not gain a header record")
 	}
 	tg, ok, err := ParseAt(core.BytesSource(raw), int64(len(raw)), 1<<20, 1000)

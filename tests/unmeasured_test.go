@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -405,6 +406,32 @@ func TestUnmeasuredADTSShapes(t *testing.T) {
 				t.Errorf("%v not reported, legacy tags of %v, warnings %v; want %v, %v, no-audio-frames %v", lost, legacy, doc.Warnings(), tc.lost, tc.legacy, tc.no)
 			}
 		})
+	}
+}
+
+// Of the APE tags that end the chapters of a joined ADTS file, those amid audio no parse reads are not
+// read: of short chapters all are, of long ones the last.
+func TestUnmeasuredADTSChaptersWithAPETags(t *testing.T) {
+	for frames, want := range map[int]int{20: 3, 400: 1} { // 4 and 81 KiB
+		var data []byte
+		for i := range 3 {
+			data = slices.Concat(data, adtsStream(2, frames, 200), headedAPETag(t, "Title", fmt.Sprint("Part ", i+1)))
+		}
+		doc, err := wl.Parse(t.Context(), wl.BytesSource(data), wl.WithUnmeasuredAudio())
+		if err != nil {
+			t.Fatal(err)
+		}
+		titles := func(doc *wl.Document) (n int) {
+			for _, f := range doc.Families() {
+				if f.Family == wl.FamilyAPEv2 && f.Key == tag.Title {
+					n++
+				}
+			}
+			return n
+		}
+		if got, measured := titles(doc), titles(mustParseBytes(t, data)); got != want || measured != 3 {
+			t.Errorf("chapters of %d frames: %d APE titles unmeasured and %d measured, want %d and 3", frames, got, measured, want)
+		}
 	}
 }
 

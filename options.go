@@ -64,8 +64,11 @@ func WithSourceName(name string) ParseOption {
 // joined MP3 streams; [WarnPageGap]; [WarnChainedStream]; lint's chapter-past-duration. An Ogg
 // file's stray-leading-id3 warning does not say what a write would do. Where only a walk finds the
 // audio's end (ADTS, Ogg), the audio is taken to run to the tags that end the file, so a file with
-// other bytes there has another fingerprint ([Document.Identity]). An ID3 chapter at or past the end
-// of the audio keeps its stored end where only frames give the length.
+// other bytes there has another fingerprint ([Document.Identity]), and an ID3v1 tag that only the
+// audio's end tells from audio, as Debian's id3v2 writes for a title in Cyrillic, is not read. Nor is
+// an APE tag amid the audio of an ADTS file joined of chapters that each end with one, but for those
+// in the last 64 KiB ahead of the tags that end the file. An ID3 chapter at or past the end of the
+// audio keeps its stored end where only frames give the length.
 //
 // Still stepped are the headers that lead to metadata or to the audio's end: a Matroska file's
 // top-level elements, one read a Cluster, and every child of a Cluster of unknown size, as a

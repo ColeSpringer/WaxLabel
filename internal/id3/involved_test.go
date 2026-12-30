@@ -25,9 +25,9 @@ func onlyInvolvedFrame(t *testing.T, out []Frame, id string) []involvedPerson {
 }
 
 // TestInvolvedPeopleRoundTrip is the base case for both versions: the modeled roles
-// project (folding the Picard functions), an unknown involvement does not, and editing
-// one role re-renders a single frame that keeps the untouched sibling roles and the
-// unknown involvement. A conformant multi-person frame must not trip the v2.3 multi flag.
+// project (folding the Picard functions), any other involvement is a performer's, and
+// editing one role re-renders a single frame that keeps the untouched sibling roles and the
+// other involvement. A conformant multi-person frame must not trip the v2.3 multi flag.
 func TestInvolvedPeopleRoundTrip(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -49,14 +49,10 @@ func TestInvolvedPeopleRoundTrip(t *testing.T) {
 				{tag.Producer, []string{"Alice"}},
 				{tag.Mixer, []string{"Bob"}},
 				{tag.DJMixer, []string{"Cara"}},
+				{tag.Performer, []string{"Dave (mastering)"}},
 			} {
 				if got, _ := base.Get(c.key); !slices.Equal(got, c.want) {
 					t.Errorf("%s = %v, want %v", c.key, got, c.want)
-				}
-			}
-			for _, k := range base.Keys() {
-				if vals, _ := base.Get(k); slices.Contains(vals, "Dave") {
-					t.Errorf("unknown involvement projected under %s = %v; want unprojected", k, vals)
 				}
 			}
 
@@ -115,9 +111,9 @@ func TestInvolvedPeopleCapitalizedFunctionNoDuplicate(t *testing.T) {
 	}
 }
 
-// TestInvolvedPeopleUnknownDedup checks a non-conformant frame that repeats the same unknown
-// pair writes it only once after a rewrite.
-func TestInvolvedPeopleUnknownDedup(t *testing.T) {
+// TestInvolvedPeopleRepeatedPairKept checks an edit of a role changes no other value: a pair the
+// frame repeats reads as two PERFORMER values and stays two.
+func TestInvolvedPeopleRepeatedPairKept(t *testing.T) {
 	orig := []Frame{{ID: "TIPL", Body: encodeTextFrame(encLatin1,
 		[]string{"producer", "Alice", "mastering", "Dave", "mastering", "Dave"})}}
 	base := Project(buildTag(t, 4, orig)).Tags
@@ -125,14 +121,14 @@ func TestInvolvedPeopleUnknownDedup(t *testing.T) {
 	edited.Set(tag.Producer, "Alice2")
 	out, _ := RebuildFrames(orig, base, edited, 4, StructuredEdit{}, WriteOpts{})
 	got := onlyInvolvedFrame(t, out, "TIPL")
-	want := []involvedPerson{{"producer", "Alice2"}, {"mastering", "Dave"}}
+	want := []involvedPerson{{"producer", "Alice2"}, {"mastering", "Dave"}, {"mastering", "Dave"}}
 	if !slices.Equal(got, want) {
-		t.Errorf("rebuilt TIPL = %v, want %v (a duplicate unknown must dedup to one)", got, want)
+		t.Errorf("rebuilt TIPL = %v, want %v (a role edit must leave the performers' values)", got, want)
 	}
 }
 
-// TestInvolvedPeopleUnknownOrderPreserved checks two distinct unknown involvements survive an
-// edit in their original order.
+// TestInvolvedPeopleUnknownOrderPreserved checks two involvements that are no production role
+// survive a role edit in their original order.
 func TestInvolvedPeopleUnknownOrderPreserved(t *testing.T) {
 	orig := []Frame{{ID: "TIPL", Body: encodeTextFrame(encLatin1,
 		[]string{"producer", "Alice", "mastering", "Dave", "recording", "Rita"})}}
@@ -171,7 +167,7 @@ func TestInvolvedPeopleV23MultiPersonNoWarning(t *testing.T) {
 }
 
 // TestInvolvedPeopleCrossVersionDrop covers a role edit that changes the write version: a
-// v2.3 IPLS rewritten as v2.4 leaves one TIPL, no stale IPLS, and carries the unknown
+// v2.3 IPLS rewritten as v2.4 leaves one TIPL, no stale IPLS, and carries the other
 // involvement across.
 func TestInvolvedPeopleCrossVersionDrop(t *testing.T) {
 	orig := []Frame{{ID: "IPLS", Body: encodeTextFrame(encLatin1,
@@ -232,7 +228,8 @@ func TestInvolvedPeopleEmptyValueDropped(t *testing.T) {
 }
 
 // TestKeyRenderIDsInvolvedRoles pins the version-branched render targets: the five roles
-// dirty TIPL on v2.4 and IPLS on v2.3, while WRITER takes the generic TXXX fallback.
+// dirty TIPL on v2.4 and IPLS on v2.3, PERFORMER TMCL and IPLS, while WRITER takes the generic
+// TXXX fallback.
 func TestKeyRenderIDsInvolvedRoles(t *testing.T) {
 	for _, k := range []tag.Key{tag.Producer, tag.Engineer, tag.Mixer, tag.Arranger, tag.DJMixer} {
 		if got := keyRenderIDs(k, 4); !slices.Equal(got, []string{"TIPL"}) {
@@ -241,6 +238,9 @@ func TestKeyRenderIDsInvolvedRoles(t *testing.T) {
 		if got := keyRenderIDs(k, 3); !slices.Equal(got, []string{"IPLS"}) {
 			t.Errorf("keyRenderIDs(%s, 3) = %v, want [IPLS]", k, got)
 		}
+	}
+	if got4, got3 := keyRenderIDs(tag.Performer, 4), keyRenderIDs(tag.Performer, 3); !slices.Equal(got4, []string{"TMCL"}) || !slices.Equal(got3, []string{"IPLS"}) {
+		t.Errorf("keyRenderIDs(PERFORMER) = %v and %v, want [TMCL] in v2.4 and [IPLS] in v2.3", got4, got3)
 	}
 	if got := keyRenderIDs(tag.Writer, 4); !slices.Equal(got, []string{"TXXX\x00WRITER"}) {
 		t.Errorf("keyRenderIDs(WRITER, 4) = %v, want [TXXX\\x00WRITER]", got)

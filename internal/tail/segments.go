@@ -171,13 +171,28 @@ func legacyContent(l Layout) (out []core.LegacyContent, ws []core.Warning) {
 	return out, ws
 }
 
+// acrossTags is how many bytes the stream goes on with behind tags, in how many stretches.
+func (l Layout) acrossTags() (n int64, stretches int) {
+	tagged := false
+	for _, r := range l.Regions {
+		if r.Kind != KindJunk {
+			tagged = true
+		} else if tagged && r.audio {
+			n, stretches = n+r.Len, stretches+1
+		}
+	}
+	return n, stretches
+}
+
 // Warnings reports l: its ID3v1 tags with their count, in one warning however many runs hold them,
 // each Lyrics3 block, the junk (subject places it, as [core.WarnTrailing] takes it, unless it stays
 // in the essence, because the audio end is unknown or the stream goes on with it across a tag, when
-// the APE tag before or after it places it), more than one APE tag, and a footer whose tag would
-// start below the floor. Whether an APE tag is legacy is the codec's to report.
+// the APE tag before or after it places it; what the stream goes on with behind tags is one warning,
+// however many the files joined), more than one APE tag, and a footer whose tag would start below the
+// floor. Whether an APE tag is legacy is the codec's to report.
 func Warnings(l Layout, subject string) []core.Warning {
 	var ws []core.Warning
+	across, stretches := l.acrossTags()
 	if m := l.misplaced; m.Len > 0 {
 		ws = core.Warn(ws, core.WarnMalformedTagEntry, fmt.Sprintf(
 			"an APE tag footer ending at offset %d places its tag at offset %d, inside the stream header or first audio unit; the tag is not read",
@@ -205,6 +220,9 @@ func Warnings(l Layout, subject string) []core.Warning {
 			case !l.EndKnown:
 				ws = core.WarnTrailing(ws, r.Len, where,
 					"belong to no tag and stay in the audio essence, since the audio end is unknown")
+			case r.audio && tagged && stretches > 1:
+				ws = core.WarnTrailing(ws, across, "after APE tags", "are audio the stream goes on with across the tags, kept in the audio essence")
+				across = 0 // said once: no warning is made of 0 bytes
 			case r.audio:
 				ws = core.WarnTrailing(ws, r.Len, where, "are audio the stream goes on with across the tag, kept in the audio essence")
 			default:

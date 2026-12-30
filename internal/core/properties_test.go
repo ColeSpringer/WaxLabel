@@ -1,6 +1,9 @@
 package core
 
-import "testing"
+import (
+	"math"
+	"testing"
+)
 
 func TestAverageBitrate(t *testing.T) {
 	cases := []struct {
@@ -179,5 +182,30 @@ func TestOutputGainWarningDiscardClassification(t *testing.T) {
 	}
 	if IsDiscardWarning(WarnOutputGainR128Tags) {
 		t.Error("WarnOutputGainR128Tags is advisory, not a discard")
+	}
+}
+
+// Samples counted at another rate are rounded up; none where a rate is missing, and the most a
+// count holds where they do not fit.
+func TestSamplesAtRate(t *testing.T) {
+	for _, c := range []struct {
+		n        uint64
+		from, to int
+		want     uint64
+	}{
+		{1000, 44100, 44100, 1000},
+		{0, 44100, 48000, 0},
+		{1152, 44100, 24000, 627},
+		{576, 24000, 44100, 1059},
+		{44100, 44100, 24000, 24000},
+		{100, 0, 44100, 0},
+		{100, 44100, 0, 0},
+		{100, 0, 0, 100},
+		{math.MaxUint64, 24000, 48000, math.MaxUint64},
+		{math.MaxUint64, 48000, 24000, math.MaxUint64/2 + 1},
+	} {
+		if got := SamplesAtRate(c.n, c.from, c.to); got != c.want {
+			t.Errorf("SamplesAtRate(%d, %d, %d) = %d, want %d", c.n, c.from, c.to, got, c.want)
+		}
 	}
 }

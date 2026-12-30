@@ -31,7 +31,7 @@ func apeTagStart(b []byte) int {
 
 // headedAPETag renders an APEv2 tag with a header record holding the text items kv lists as key,
 // value pairs.
-func headedAPETag(t *testing.T, kv ...string) []byte {
+func headedAPETag(t testing.TB, kv ...string) []byte {
 	t.Helper()
 	var items []ape.Item
 	for i := 0; i+1 < len(kv); i += 2 {

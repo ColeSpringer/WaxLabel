@@ -113,6 +113,7 @@ func TestNameTableRowsReadAsListed(t *testing.T) {
 		{wl.FamilyMP4, "atom", "tvsn"}:    {atom("tvsn", 21, testfile.BE32(6)), [][]string{{"6"}}},
 		{wl.FamilyID3v2, "frame", "COMM"}: {mp3WithFrames(t, commFrame(4, "eng", "", marker)), [][]string{{marker}}},
 		{wl.FamilyID3v2, "frame", "USLT"}: {mp3WithFrames(t, usltFrame(4, "eng", "", marker)), [][]string{{marker}}},
+		{wl.FamilyID3v2, "frame", "TMCL"}: {mp3WithFrames(t, testfile.ID3Frame(4, "TMCL", []byte("\x03guitar\x00"+marker))), [][]string{{marker + " (guitar)"}}},
 		{wl.FamilyID3v2, "frame", "TDAT"}: {v23(testfile.TextFrame(3, "TYER", "1999"), testfile.TextFrame(3, "TDAT", "0102")),
 			[][]string{{"1999-02-01"}}},
 		{wl.FamilyID3v2, "frame", "TIME"}: {v23(testfile.TextFrame(3, "TYER", "1999"), testfile.TextFrame(3, "TDAT", "0102"),
@@ -237,6 +238,7 @@ func TestFreeNameStoresReadBeyondTheirRows(t *testing.T) {
 		{"TXXX", "mood", "MOOD", ""},
 		{"TXXX", "acoustid id", tag.AcoustID, ""},
 		{"TIPL", "PRODUCER", tag.Producer, ""},
+		{"TIPL", "guitar", tag.Performer, ""},
 		{"item", "date", tag.RecordingDate, ""},
 		{"item", "mood", "MOOD", ""},
 		{"item", "ALBUM ARTIST", tag.AlbumArtist, ""},
@@ -262,6 +264,9 @@ func TestFreeNameStoresReadBeyondTheirRows(t *testing.T) {
 		var rowKeys []tag.Key
 		if c.key != "" {
 			want[c.key], rowKeys = []string{"v"}, []tag.Key{c.key}
+		}
+		if c.key == tag.Performer {
+			want[c.key] = []string{"v (" + c.name + ")"} // the function is the credit's role
 		}
 		file := files[family[c.store]][c.store](c.name, "v")
 		if got := tagMap(mustParseBytes(t, file)); !maps.EqualFunc(got, want, slices.Equal[[]string]) {

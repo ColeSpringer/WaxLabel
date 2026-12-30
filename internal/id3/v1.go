@@ -3,6 +3,7 @@ package id3
 import (
 	"strconv"
 	"strings"
+	"unicode/utf16"
 
 	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/tag"
@@ -19,6 +20,9 @@ type V1 struct {
 	Track   int    // ID3v1.1 only (0 if absent)
 	Genre   string // resolved name, or "" if unset/unknown
 }
+
+// v1Size is the length of an ID3v1 tag.
+const v1Size = 128
 
 // ParseV1 decodes a 128-byte ID3v1 trailer. ok is false if b is not a tag.
 func ParseV1(b []byte) (*V1, bool) {
@@ -92,6 +96,13 @@ func LooksLikeID3v1(b []byte) bool {
 	return true
 }
 
+// BareV1 reports whether b opens with a block of an ID3v1 tag's length and magic, whatever its
+// fields hold: Debian's id3v2 stores the low byte of each UTF-16 unit there, a control byte for
+// Cyrillic or a curly quote, and other taggers a year that is none. Nothing in it tells it from
+// audio, so it is a tag only where what stands around it says so: where the audio ends, or between
+// joined streams ([PassJoint]).
+func BareV1(b []byte) bool { return len(b) >= v1Size && string(b[:3]) == "TAG" }
+
 // v1TextByte reports whether c is acceptable in an ID3v1 Latin-1 text field. It
 // rejects only the C0/C1-style binary control bytes a real tag never contains,
 // allowing NUL/space padding, tab/CR/LF, printable ASCII, and every high-bit
@@ -157,15 +168,32 @@ func (v *V1) width(key tag.Key) int {
 
 // V1Echoes reports whether value, read from an ID3v1 field width bytes wide, echoes a value auth
 // holds for key: that value cut to the width, as ID3v1 stores it (a title past 30 bytes, a date to
-// its 4-digit year), trailing spaces aside and case folded. A width of 0 echoes nothing.
+// its 4-digit year), trailing spaces aside and case folded, or the low bytes of its UTF-16 units, as
+// Debian's id3v2 stores it. A width of 0 echoes nothing.
 func V1Echoes(auth tag.TagSet, key tag.Key, value string, width int) bool {
 	if width <= 0 {
 		return false
 	}
 	return auth.AnyValue(key, func(v string) bool {
+		if lowBytes(v, width) == value {
+			return true
+		}
 		if r := []rune(v); len(r) > width {
 			v = string(r[:width])
 		}
 		return core.EqualFoldValue(strings.TrimRight(v, " "), value)
 	})
+}
+
+// lowBytes is what an ID3v1 field width bytes wide reads as where it holds the low byte of each
+// UTF-16 unit of v.
+func lowBytes(v string, width int) string {
+	var field []byte
+	for _, u := range utf16.Encode([]rune(v)) {
+		if len(field) == width {
+			break
+		}
+		field = append(field, byte(u))
+	}
+	return v1Field(field)
 }

@@ -1372,8 +1372,9 @@ func unprojectableTagName(name string) bool {
 }
 
 // projectTag maps one SimpleTag of group g to canonical contributions, splitting a track or
-// disc number that holds its total ("n/total", "n of total") into its two canonical keys.
-// convention is the file's [titleConvention].
+// disc number that holds its total ("n/total", "n of total") into its two canonical keys, and
+// MusicBrainz ids joined in one text ([tag.SplitIDList]) into a contribution each. convention is
+// the file's [titleConvention].
 func projectTag(st simpleTag, g tagGroup, convention bool) []scopedContribution {
 	key, ok := tagKey(st, g, convention)
 	if !ok {
@@ -1381,6 +1382,13 @@ func projectTag(st simpleTag, g tagGroup, convention bool) []scopedContribution 
 	}
 	// Sanitized as the canonical TagSet holds it.
 	c := scopedContribution{key: key, value: core.SanitizeUTF8(st.value), scope: g.scope, lang: st.language(), targeted: !g.fileLevel()}
+	var out []scopedContribution
+	if ids := tag.SplitIDList(key, c.value); ids != nil {
+		for _, c.value = range ids {
+			out = append(out, c)
+		}
+		return out
+	}
 	// The shared helper keeps the exact substrings ("04/09" -> "04"/"09", "0/12" ->
 	// "0"/"12") and leaves a malformed pair verbatim, so Matroska agrees with every
 	// other read path.
@@ -1388,7 +1396,6 @@ func projectTag(st simpleTag, g tagGroup, convention bool) []scopedContribution 
 	if !split {
 		return []scopedContribution{c}
 	}
-	var out []scopedContribution
 	if num != "" {
 		c.value = num
 		out = append(out, c)

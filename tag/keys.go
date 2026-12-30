@@ -216,7 +216,8 @@ const (
 	Encoder   Key = "ENCODER"
 
 	// Contributor roles (multivalued credit lists). On ID3 the first five map to the
-	// involved-people list (TIPL in v2.4, IPLS in v2.3); WRITER is a TXXX:Writer user frame.
+	// involved-people list (TIPL in v2.4, IPLS in v2.3), beside which PERFORMER's instruments and
+	// names sit (TMCL in v2.4, IPLS in v2.3); WRITER is a TXXX:Writer user frame.
 	Producer Key = "PRODUCER"
 	Engineer Key = "ENGINEER"
 	Mixer    Key = "MIXER"

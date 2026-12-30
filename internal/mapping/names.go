@@ -55,6 +55,7 @@ func Names(f core.Family) []NameRow {
 		add("TXXX", txxxAliases)
 		written("TIPL", id3InvolvedRoles)
 		add("TIPL", id3InvolvedReadAliases)
+		rows = append(rows, NameRow{"TIPL", "", readKeys(tag.Performer)}) // any other function
 		add("UFID", id3UFIDOwners)
 	case core.FamilyAPEv2:
 		add("item", apeKeys)

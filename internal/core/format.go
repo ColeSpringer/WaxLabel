@@ -69,6 +69,11 @@ func DefaultID3Version(f Format) byte {
 	return 4
 }
 
+// TagsAPE reports whether the format's own tag is an APEv2 one.
+func (f Format) TagsAPE() bool {
+	return f == FormatWavPack || f == FormatMonkeysAudio || f == FormatMusepack
+}
+
 // Implemented reports whether this version can parse the format at all.
 func (f Format) Implemented() bool {
 	switch f {

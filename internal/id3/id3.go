@@ -1342,6 +1342,13 @@ func JoinedTagSize(head []byte) (int64, bool) {
 	return TagSize(head)
 }
 
+// OpensJoint reports whether head opens with what [PassJoint] may pass: a tag ([JoinedTagSize]), or
+// a block it takes for one by what stands behind it ([BareV1]).
+func OpensJoint(head []byte) bool {
+	_, ok := JoinedTagSize(head)
+	return ok || BareV1(head)
+}
+
 // WarnJoinedTags reports, once, the n ID3 tags found between joined streams of the named kind, as
 // [PassJoint] or a walk by its rule passes them, which stay in the audio unread; none adds nothing.
 func WarnJoinedTags(ws []core.Warning, n int, stream string) []core.Warning {

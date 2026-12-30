@@ -285,10 +285,9 @@ func TestTrailerStripThatMovesTheAudioIsRefusedAlone(t *testing.T) {
 	}
 }
 
-// Reading a file as a strip leaves it changes nothing of how the file reads: this ADTS stream ends
-// where its frames run into a tag, the bytes behind it stay trailing bytes, as they read before the
-// strip's read existed, and the strip, which uncovers a tag the frames behind it run on from, is
-// refused with where the audio would then lie.
+// Reading a file as a strip leaves it changes nothing of how the file reads: this ADTS stream goes on
+// past a tag and the bytes ahead of it that are no frame's, and the strip, which uncovers a tag among
+// those, is refused with where the audio would then lie.
 func TestStripReadLeavesTheFilesReadAlone(t *testing.T) {
 	ctx := context.Background()
 	doc := mustParseBytes(t, relaidADTS)
@@ -296,21 +295,21 @@ func TestStripReadLeavesTheFilesReadAlone(t *testing.T) {
 	for _, e := range doc.Native().Describe() {
 		entries = append(entries, fmt.Sprintf("%s %d", e.Kind, e.Size))
 	}
-	if want := []string{"ADTS audio 46", "trailing bytes 46", "APEv2 47", "trailing bytes 70"}; !slices.Equal(entries, want) {
+	if want := []string{"ADTS audio 92", "APEv2 47", "ADTS audio 70"}; !slices.Equal(entries, want) {
 		t.Errorf("native %q, want %q", entries, want)
 	}
-	if n := doc.Properties().First().TotalSamples; n != 2048 {
-		t.Errorf("%d samples, want the two frames' 2048", n)
+	if n := doc.Properties().First().TotalSamples; n != 4096 {
+		t.Errorf("%d samples, want 4096: the frames', but for the one the tag's bytes follow", n)
 	}
 	d, err := doc.HashAudioEssence(ctx, wl.WithHashSource(wl.BytesSource(relaidADTS)))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "sha256/aac-adts-v2:e64622c7a8f67776a0b455ecf69e1cb9f5dfe42309e924204297b4c4c6ac376e"; d.String() != want {
+	if want := "sha256/aac-adts-v2:e9cfc57303bd704ea3c465ba60ab088ed8b9d40c9565799bd797fc3b7069372d"; d.String() != want {
 		t.Errorf("essence %s, want %s", d, want)
 	}
 	_, err = doc.Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip))
-	if !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), "the audio would read as bytes [0, 46) and [93, 162), not bytes [0, 46)") {
+	if !errors.Is(err, waxerr.ErrInvalidData) || !strings.Contains(err.Error(), "the audio would read as bytes [0, 46) and [93, 162), not bytes [0, 162)") {
 		t.Errorf("strip: err = %v, want the refusal naming where the audio would lie", err)
 	}
 }

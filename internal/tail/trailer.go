@@ -35,7 +35,7 @@ type Trailer struct {
 // ([Layout.StripRefusal]). The store is the file's, or a bare footer where it holds none. end is
 // asked over the file first, then over each layout.
 func ScanTrailer(src core.ReaderAtSized, size, start, floor, limit int64, maxElements int, end AudioEnd) (Trailer, error) {
-	l, err := scan(src, size, start, floor, limit, maxElements, end, false, false)
+	l, err := scan(src, size, start, floor, limit, maxElements, end, nil, false, false)
 	if err != nil {
 		return Trailer{}, err
 	}
@@ -117,7 +117,7 @@ func (r relay) phrases(strip bool) []string {
 // relaidWhy reads src as a rewrite of t lays it out, with strip as a strip does, and says how the
 // audio, from start, would then read where that is not as the rewrite plans; "" where it is.
 func (t Trailer) relaidWhy(src core.ReaderAtSized, start, floor, limit int64, maxElements int, end AudioEnd, strip bool) (string, error) {
-	read, why, err := reread(t.rewritten(src, strip), start, floor, limit, maxElements, end, false)
+	read, why, err := reread(t.rewritten(src, strip), start, floor, limit, maxElements, end, nil, false)
 	if err != nil || why != "" {
 		return why, err
 	}

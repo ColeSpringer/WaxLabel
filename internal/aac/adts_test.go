@@ -149,3 +149,27 @@ func TestWalkFailedRead(t *testing.T) {
 		t.Errorf("a window past the end of the file: stop %d, %v; want the walk ended at 0 with no error", w.stop, err)
 	}
 }
+
+// Tags whose first frame leads to one run of small frames longer than the window, each of which has
+// the run stepped through as far as the window holds it, cost a walk a few bytes a byte however many
+// lead there.
+func TestWalkAsksForTagsByItsShare(t *testing.T) {
+	two := bytes.Repeat(buildADTS(1, 4, 2, 7), 2)
+	run := bytes.Repeat(testfile.ID3Frame(3, "TIT2", []byte{0}), 5400)
+	var unit []byte
+	for n := 900; n > 0; n-- {
+		skip := (n-1)*(len(two)+20) + len(two) // the bytes to the run, behind this tag's frame header
+		size := 10 + skip + len(run) - 5       // which ends inside the last frame of the run
+		unit = slices.Concat(unit, two, []byte{'I', 'D', '3', 3, 0, 0, byte(size >> 21 & 0x7F), byte(size >> 14 & 0x7F), byte(size >> 7 & 0x7F), byte(size & 0x7F)},
+			[]byte("PRIV"), testfile.BE32(skip), []byte{0, 0})
+	}
+	data := bytes.Repeat(slices.Concat(unit, two, run), 24)
+	first, _ := decodeADTS(two)
+	w := adtsWalk{last: -1}
+	if err := w.walk(context.Background(), core.BytesSource(data), int64(len(data)), 1<<20, 10_000, first); err != nil {
+		t.Fatal(err)
+	}
+	if bound := 3 * int64(len(data)); w.asked > bound || w.asked == 0 {
+		t.Errorf("asked %d bytes for the tags of a file of %d, want at most %d", w.asked, len(data), bound)
+	}
+}

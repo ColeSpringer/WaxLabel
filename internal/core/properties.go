@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"math"
+	"math/bits"
 	"slices"
 	"strings"
 	"time"
@@ -86,6 +87,27 @@ func SamplesToDuration(samples uint64, rate int) time.Duration {
 		return 0
 	}
 	return time.Duration(ns)
+}
+
+// SamplesAtRate is n samples at rate from counted at rate to, rounded up: 0 where one of two rates is
+// none, and the most a uint64 holds where the count does not fit. A file of streams at several rates
+// counts all of them at the first one's.
+func SamplesAtRate(n uint64, from, to int) uint64 {
+	switch {
+	case from == to:
+		return n
+	case from <= 0 || to <= 0:
+		return 0
+	}
+	hi, lo := bits.Mul64(n, uint64(to))
+	if hi >= uint64(from) {
+		return math.MaxUint64
+	}
+	q, rem := bits.Div64(hi, lo, uint64(from))
+	if rem > 0 && q < math.MaxUint64 {
+		q++
+	}
+	return q
 }
 
 // CanonicalCodec splits a raw codec name into the container-neutral name and optional profile.
@@ -180,15 +202,20 @@ func (p Properties) First() AudioTrack {
 // decoder's 529 samples at the head, and the padding past those 529 at the tail. A stream cut
 // short, holding fewer frames than its header counts, is the frames it holds less the head's trim
 // and what they hold of that padding.
-// A file of MP3 streams joined end to end holds each stream's, measured alone, so its length is
-// their sum; a decoder that trims by the first header alone also plays each later header's frame
-// and the delay and padding between the streams, 0.05 to 0.1 s a joint, so a time taken from its
-// playback can lie past this length. Where no header counts the frames (a stream with no header,
-// first or behind headed ones, or a header without a frame count), where a Xing or Info header's
+// A file of MP3 streams joined end to end holds each stream's, measured alone, one a cut left short
+// among them, so its length is their sum, that of a stream of another version, layer or sample rate
+// counted at the first one's rate, rounded up; a decoder that trims by the first header alone also
+// plays each later header's frame and the delay and padding between the streams, 0.05 to 0.1 s a
+// joint, so a time taken from its playback can lie past this length. Where no header counts the
+// frames (a stream with no header, first or behind headed ones, or a header without a frame count),
+// where a Xing or Info header's
 // count is not vouched for by the extension LAME and libav write (none, as GStreamer's xingmux
 // writes, or a music length unlike the header's byte count, as mp3splt leaves), or where the file
 // is cut short of what one counts, the parse counts them, reading them, a header among them opening
-// a stream of its own. A Musepack SV7 stream's is its frames less what the reference decoder takes
+// a stream of its own. An ADTS stream's is its whole frames', those past bytes that are none, as one
+// that lost some on the way holds, among them, less the frame torn there, and those of another sample
+// rate, as a station's intro may be of, counted at the first one's.
+// A Musepack SV7 stream's is its frames less what the reference decoder takes
 // off: what the last frame lacks where the header marks the stream true-gapless, else the 481
 // samples of its synthesis delay, which alone it takes off a stream holding fewer frames than its
 // header counts, cut short or counted by the placeholder mppenc writes to a pipe. An SV8 stream's
@@ -209,15 +236,10 @@ func (p Properties) First() AudioTrack {
 // for WMA Pro and Voice, and for WMA v1 and v2 where ffmpeg's muxer wrote it, which states the time
 // its last packet ends at. A file parsed with WithUnmeasuredAudio reads 0.
 //
-// MP3 streams whose headers are vouched for are measured from header to header, a few reads each,
-// so a join is seen where a header's byte count ends at another stream. So:
-//   - A first header that counts frames but no bytes is taken to count the file's, where its
-//     bytes give those frames an average of 8 kbps or more.
-//   - A byte count that stops inside its own stream reads as a join of the stream with its own
-//     rest, whose frames then count twice, where it can still hold the frames stated with it:
-//     short of a stream of one bitrate (an Info header) by no more than a frame and the header's
-//     own, and nearly anywhere in one of mixed bitrates (a Xing or VBRI header), which is held
-//     only to the shortest frames it could hold.
+// MP3 streams whose headers are vouched for are measured from header to header, a few reads each, up
+// to one of another version, layer or sample rate, from which on the file is read, so a join is seen
+// where a header's byte count ends short of the audio. A first header that counts frames but no bytes
+// is taken to count the file's, where its bytes give those frames an average of 8 kbps or more.
 func (p Properties) Duration() time.Duration {
 	var max time.Duration
 	for _, t := range p.Tracks {

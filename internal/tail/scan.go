@@ -8,7 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"slices"
+	"sort"
 
 	"github.com/colespringer/waxlabel/internal/ape"
 	"github.com/colespringer/waxlabel/internal/bits"
@@ -94,6 +96,11 @@ type Layout struct {
 // it.
 type AudioEnd func(src core.ReaderAtSized, boundary int64) (int64, error)
 
+// GoesOn reports where the audio that goes on at from stops, short of boundary, as the next tag may
+// open there: from is where the tags end that opened where the [AudioEnd] asked of src last, or a
+// GoesOn since, placed the audio's end. It is from where no audio goes on there.
+type GoesOn func(src core.ReaderAtSized, from, boundary int64) (int64, error)
+
 // Scan reads the tail of src, size bytes long, of a stream whose audio starts at start. floor is the
 // end of the first audio unit or header, and no region starts before it. Scan peels tags off the end
 // of the file in any order, reading an APE footer as leniently as [ape.ParseAt] does. A footer whose
@@ -102,19 +109,22 @@ type AudioEnd func(src core.ReaderAtSized, boundary int64) (int64, error)
 // and junk. Without an end, or with one below floor or past the peeled tags, the stretch starts at
 // floor and the bytes before its first tag stay audio. In the stretch, tags are found by
 // [ape.Search], by a header record where a known end or a found tag ends, and by a footer where a
-// found tag starts. Every read is refused over limit with [waxerr.ErrSizeTooLarge], and so is a
+// found tag starts, and junk that ends it is an ID3v1 tag by its length and magic alone
+// ([scanner.bareV1]). Every read is refused over limit with [waxerr.ErrSizeTooLarge], and so is a
 // search whose candidates' items pass it together; a read past the end of the file finds nothing,
 // and one that fails inside it is an error. A tag the stretch holds is one a strip takes out from
 // among the junk, joining what lay around it, so the tail is read again as a strip leaves it
 // ([Layout.StripRefusal]).
 func Scan(src core.ReaderAtSized, size, start, floor, limit int64, maxElements int, end AudioEnd) (Layout, error) {
-	return scan(src, size, start, floor, limit, maxElements, end, false, true)
+	return scan(src, size, start, floor, limit, maxElements, end, nil, false, true)
 }
 
 // ScanLegacy scans as [Scan] does for a stream whose every tail tag is legacy, which a strip removes
 // leaving the audio and the junk. Its search starts at floor even when end is known, and a tag it
 // finds below that end wins over the audio the codec claims there: the audio ends at the tag, as
-// with an unknown end. When the stretch before the peeled tags holds a tag, end is asked again, last,
+// with an unknown end. Where the audio ends at tags and goes on behind them, as that of joined files
+// that each end with one does, on, nil for a codec whose end lies past such tags, leads to the next of
+// them, wherever in the file it is: to maxElements of them, no limit where that is 0. When the stretch before the peeled tags holds a tag, end is asked again, last,
 // over the file without the tags, as a strip leaves it, and the junk the audio then runs into stays
 // in the essence: the essence does not depend on the tags being there, so a strip keeps the digest
 // and the plan of one predicts what the stripped file reads. A strip reads the tail otherwise than
@@ -122,14 +132,14 @@ func Scan(src core.ReaderAtSized, size, start, floor, limit int64, maxElements i
 // tags as it takes, which a strip gives back to search the stretch with: the tail is read as the strip
 // leaves it before that last asking ([Layout.StripRefusal]), and with no tag in the stretch the last
 // asking is over the file again.
-func ScanLegacy(src core.ReaderAtSized, size, start, floor, limit int64, maxElements int, end AudioEnd) (Layout, error) {
-	return scan(src, size, start, floor, limit, maxElements, end, true, true)
+func ScanLegacy(src core.ReaderAtSized, size, start, floor, limit int64, maxElements int, end AudioEnd, on GoesOn) (Layout, error) {
+	return scan(src, size, start, floor, limit, maxElements, end, on, true, true)
 }
 
 // TagsStart returns where the tags [ScanLegacy] finds with no audio end begin, its read of the tail
 // as a strip leaves it left out.
 func TagsStart(src core.ReaderAtSized, size, floor, limit int64, maxElements int) (int64, error) {
-	l, err := scan(src, size, floor, floor, limit, maxElements, nil, true, false)
+	l, err := scan(src, size, floor, floor, limit, maxElements, nil, nil, true, false)
 	return l.Start, err
 }
 
@@ -145,17 +155,26 @@ func Peeled(src core.ReaderAtSized, size, floor, limit int64) (int64, error) {
 
 // scan reads the tail as [Scan] and [ScanLegacy] do, and with strip reads it again as a strip leaves
 // it where the strip may read it otherwise.
-func scan(src core.ReaderAtSized, size, start, floor, limit int64, maxElements int, end AudioEnd, legacy, strip bool) (Layout, error) {
+func scan(src core.ReaderAtSized, size, start, floor, limit int64, maxElements int, end AudioEnd, on GoesOn, legacy, strip bool) (Layout, error) {
 	s := &scanner{src: src, floor: floor, limit: limit, maxElements: maxElements, steps: maxRegions}
 	rs, b, err := s.peel(size)
 	if err != nil {
 		return Layout{}, err
 	}
-	before, known, err := s.before(b, end, legacy)
+	before, known, err := s.before(b, end, on, legacy)
 	if err != nil {
 		return Layout{}, err
 	}
-	rs = append(rs, before...)
+	if known || legacy {
+		if before, err = s.bareV1(before); err != nil {
+			return Layout{}, err
+		}
+	}
+	for _, r := range before {
+		if rs, err = s.stack(rs, r); err != nil {
+			return Layout{}, err
+		}
+	}
 	slices.Reverse(rs)
 	l := Layout{Regions: rs, Start: size, EndKnown: known, misplaced: s.misplaced, spent: s.steps == 0}
 	if len(rs) > 0 {
@@ -171,15 +190,17 @@ func scan(src core.ReaderAtSized, size, start, floor, limit int64, maxElements i
 	var read Layout
 	var why string
 	if strip {
-		if read, why, err = reread(v, start, floor, limit, maxElements, end, legacy); err != nil {
+		if read, why, err = reread(v, start, floor, limit, maxElements, end, on, legacy); err != nil {
 			return Layout{}, err
 		}
 	}
 	if legacy && end != nil {
 		if stretched {
-			e, err := end(v, v.size)
-			if err != nil {
-				return Layout{}, err
+			e := v.size
+			if !strip || !read.EndKnown || len(read.Regions) > 0 { // else asked of v already, all of it audio
+				if e, err = end(v, v.size); err != nil {
+					return Layout{}, err
+				}
 			}
 			l.place(e >= floor && e <= v.size, e)
 		} else if _, err := end(src, b); err != nil {
@@ -211,8 +232,8 @@ func (l Layout) StripRefusal() error {
 // back, where a read of v is refused over the limits or v reads as invalid data, which is the reason
 // returned; or, read, the audio's byte ranges differ from the ones the write plans
 // ([Layout.movedEnd]). An error is a failed read of the file.
-func reread(v *view, start, floor, limit int64, maxElements int, end AudioEnd, legacy bool) (Layout, string, error) {
-	l, err := scan(v, v.size, start, floor, limit, maxElements, end, legacy, false)
+func reread(v *view, start, floor, limit int64, maxElements int, end AudioEnd, on GoesOn, legacy bool) (Layout, string, error) {
+	l, err := scan(v, v.size, start, floor, limit, maxElements, end, on, legacy, false)
 	if errors.Is(err, waxerr.ErrSizeTooLarge) || errors.Is(err, waxerr.ErrInvalidData) {
 		return Layout{}, fmt.Sprintf("the file would not read back (%v)", err), nil
 	}
@@ -333,22 +354,23 @@ type view struct {
 	size   int64
 }
 
-// piece is n bytes of the file from off, or lit where it is set.
+// piece is n bytes of the file from off, or lit where it is set, which sit at at in the view.
 type piece struct {
-	off, n int64
-	lit    []byte
+	at, off, n int64
+	lit        []byte
 }
 
 // add appends the n bytes of the file from off.
-func (v *view) add(off, n int64) {
-	v.pieces = append(v.pieces, piece{off: off, n: n})
-	v.size += n
-}
+func (v *view) add(off, n int64) { v.append(piece{off: off, n: n}) }
 
 // addLit appends b.
-func (v *view) addLit(b []byte) {
-	v.pieces = append(v.pieces, piece{n: int64(len(b)), lit: b})
-	v.size += int64(len(b))
+func (v *view) addLit(b []byte) { v.append(piece{n: int64(len(b)), lit: b}) }
+
+func (v *view) append(k piece) {
+	if k.n > 0 {
+		k.at = v.size
+		v.pieces, v.size = append(v.pieces, k), v.size+k.n
+	}
 }
 
 func (v *view) Size() int64 { return v.size }
@@ -360,29 +382,28 @@ func (v *view) ReadAt(p []byte, off int64) (int, error) {
 		return 0, errors.New("tail: negative offset")
 	}
 	n := 0
-	at := int64(0) // where the current piece sits in the view
-	for _, k := range v.pieces {
-		if n < len(p) && off+int64(n) < at+k.n {
-			skip := off + int64(n) - at
-			want := min(len(p)-n, int(k.n-skip))
-			if k.lit != nil {
-				n += copy(p[n:n+want], k.lit[skip:])
-				at += k.n
-				continue
-			}
-			m, err := v.src.ReadAt(p[n:n+want], k.off+skip)
-			n += m
-			if m < want {
-				if err == nil {
-					err = io.ErrUnexpectedEOF
-				}
-				return n, err
-			}
-			if err != nil && !errors.Is(err, io.EOF) {
-				return n, err
-			}
+	first := sort.Search(len(v.pieces), func(i int) bool { return v.pieces[i].at+v.pieces[i].n > off })
+	for _, k := range v.pieces[first:] {
+		if n == len(p) {
+			break
 		}
-		at += k.n
+		skip := off + int64(n) - k.at
+		want := min(len(p)-n, int(k.n-skip))
+		if k.lit != nil {
+			n += copy(p[n:n+want], k.lit[skip:])
+			continue
+		}
+		m, err := v.src.ReadAt(p[n:n+want], k.off+skip)
+		n += m
+		if m < want {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			return n, err
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return n, err
+		}
 	}
 	if n < len(p) {
 		return n, io.EOF
@@ -513,25 +534,52 @@ func (s *scanner) peel(size int64) ([]Region, int64, error) {
 		if !ok {
 			break
 		}
-		if n := len(rs); n > 0 && r.Kind == KindID3v1 && rs[n-1].Kind == KindID3v1 {
-			run := &rs[n-1]
-			if err := bits.CheckAlloc(run.Len+r.Len, s.limit); err != nil {
-				return nil, 0, err
-			}
-			run.Off, run.Len, run.Blocks, run.Raw = r.Off, run.Len+r.Len, run.Blocks+1, append(r.Raw, run.Raw...)
-		} else {
-			rs = append(rs, r)
+		if rs, err = s.stack(rs, r); err != nil {
+			return nil, 0, err
 		}
 		pos = r.Off
 	}
 	return rs, pos, nil
 }
 
+// stack appends r to rs, regions nearest the end first, r right before the last of them. An ID3v1
+// tag before another joins its run.
+func (s *scanner) stack(rs []Region, r Region) ([]Region, error) {
+	n := len(rs)
+	if n == 0 || r.Kind != KindID3v1 || rs[n-1].Kind != KindID3v1 {
+		return append(rs, r), nil
+	}
+	run := &rs[n-1]
+	if err := bits.CheckAlloc(run.Len+r.Len, s.limit); err != nil {
+		return nil, err
+	}
+	run.Off, run.Len, run.Blocks, run.Raw = r.Off, run.Len+r.Len, run.Blocks+1, append(r.Raw, run.Raw...)
+	return rs, nil
+}
+
+// bareV1 returns rs, the regions of the stretch nearest its end first, with the junk it ends with
+// read as an ID3v1 tag where it is one by its length and magic alone ([id3.BareV1]). That is
+// enough there: such junk opens where the audio is known to end, or behind a legacy tag, and a tag
+// or the file's end follows it. A store it stood behind with no known end would leave it for audio
+// where an edit drops the store.
+func (s *scanner) bareV1(rs []Region) ([]Region, error) {
+	if len(rs) == 0 || rs[0].Kind != KindJunk || rs[0].Len != 128 || s.steps == 0 {
+		return rs, nil
+	}
+	b, err := s.read(rs[0].Off, 128)
+	if err != nil || !id3.BareV1(b) {
+		return rs, err
+	}
+	s.steps--
+	rs[0] = Region{Kind: KindID3v1, Off: rs[0].Off, Len: 128, Blocks: 1, Raw: b}
+	return rs, nil
+}
+
 // before reads the stretch between the audio and the tags peeled at b, against the audio end the
 // codec places, and reports whether it took that end; regions come nearest b first. For a legacy
 // tail the search starts at floor all the same, and a tag it finds below that end wins over the audio
 // the codec claims there: the end is not taken, and the bytes before the tag stay audio.
-func (s *scanner) before(b int64, end AudioEnd, legacy bool) (rs []Region, known bool, err error) {
+func (s *scanner) before(b int64, end AudioEnd, on GoesOn, legacy bool) (rs []Region, known bool, err error) {
 	e := int64(-1)
 	if end != nil {
 		if e, err = end(s.src, b); err != nil {
@@ -556,18 +604,38 @@ func (s *scanner) before(b int64, end AudioEnd, legacy bool) (rs []Region, known
 	if low < e {
 		return rs, false, nil
 	}
-	// No tag below the end: from it come the tags that open there, then junk up to the lowest found.
-	lead, err := s.headed(e, low)
+	// No tag below the end: from it come the tags the audio leads to, then junk up to the lowest found.
+	lead, lo, err := s.led(e, low, b, on)
 	if err != nil {
 		return nil, false, err
-	}
-	lo := e
-	if n := len(lead); n > 0 {
-		lo = lead[n-1].Off + lead[n-1].Len
 	}
 	rs = append(rs, junkSpan(lo, low)...)
 	slices.Reverse(lead)
 	return append(rs, lead...), true, nil
+}
+
+// led reads the tags that open with their header records at e, where the audio ends, and those that
+// open where it ends again as it goes on behind them short of b ([GoesOn]), each ending by low. They
+// come in file order, the audio between them as junk, with where the last of them ends, or e.
+func (s *scanner) led(e, low, b int64, on GoesOn) (rs []Region, to int64, err error) {
+	left := s.maxElements
+	if left <= 0 {
+		left = math.MaxInt
+	}
+	for to = e; ; {
+		tags, err := s.headed(e, low, &left)
+		if err != nil || len(tags) == 0 {
+			return rs, to, err
+		}
+		rs = append(append(rs, junkSpan(to, e)...), tags...)
+		last := tags[len(tags)-1]
+		if to = last.Off + last.Len; on == nil {
+			return rs, to, nil
+		}
+		if e, err = on(s.src, to, b); err != nil {
+			return nil, 0, err
+		}
+	}
 }
 
 // stretch finds the APE tags in [lo, b). From a known end lo come the tags that open with their
@@ -579,7 +647,7 @@ func (s *scanner) stretch(lo, b int64, known bool) ([]Region, error) {
 	var lead []Region
 	if known {
 		var err error
-		if lead, err = s.headed(lo, b); err != nil {
+		if lead, err = s.headed(lo, b, &s.steps); err != nil {
 			return nil, err
 		}
 		if n := len(lead); n > 0 {
@@ -602,7 +670,7 @@ func (s *scanner) stretch(lo, b int64, known bool) ([]Region, error) {
 				break
 			}
 			s.steps--
-			after, err := s.headed(t.Offset+t.Size, hi)
+			after, err := s.headed(t.Offset+t.Size, hi, &s.steps)
 			if err != nil {
 				return nil, err
 			}
@@ -630,10 +698,10 @@ func (s *scanner) stretch(lo, b int64, known bool) ([]Region, error) {
 }
 
 // headed reads the tags that open with their header records at at, one right after another, ending
-// by end; they come in file order.
-func (s *scanner) headed(at, end int64) ([]Region, error) {
+// by end, at most left of them, which it counts down; they come in file order.
+func (s *scanner) headed(at, end int64, left *int) ([]Region, error) {
 	var rs []Region
-	for ; s.steps > 0; s.steps-- {
+	for ; *left > 0; *left-- {
 		t, ok, err := ape.ParseHeadAt(s.src, at, end, s.limit, s.maxElements)
 		if err != nil {
 			return nil, err

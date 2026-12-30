@@ -15,8 +15,15 @@ type Contribution struct {
 }
 
 // AppendSplit appends c to dst as a read gives it: a track or disc number that holds its total
-// too ([tag.NumberTotalSplit]) as one contribution for each half it holds, anything else whole.
+// too ([tag.NumberTotalSplit]) as one contribution for each half it holds, MusicBrainz ids joined in
+// one text ([tag.SplitIDList]) as one for each, anything else whole.
 func AppendSplit(dst []Contribution, c Contribution) []Contribution {
+	if ids := tag.SplitIDList(c.Key, c.Value); ids != nil {
+		for _, id := range ids {
+			dst = append(dst, Contribution{Key: c.Key, Value: id, Source: c.Source})
+		}
+		return dst
+	}
 	num, total, split := tag.NumberTotalSplit(c.Key, c.Value)
 	if !split {
 		return append(dst, c)

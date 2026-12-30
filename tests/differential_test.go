@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/rand/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	wl "github.com/colespringer/waxlabel"
+	"github.com/colespringer/waxlabel/internal/core"
 	"github.com/colespringer/waxlabel/internal/testfile"
 	"github.com/colespringer/waxlabel/tag"
 )
@@ -705,6 +707,134 @@ func TestDifferentialMP3JoinedDuration(t *testing.T) {
 	}
 }
 
+// A chapter whose download broke off, joined with whole ones, adds the whole frames it holds: what
+// ffmpeg decodes from it cut at the frame, as its decoder plays a cut frame too. LAME's own streams, of
+// one bitrate and of several, each behind ffmpeg's tag, cut a few bytes into a frame, in the middle of
+// one and a byte short of its end.
+func TestDifferentialMP3CutChapterJoin(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	for name, args := range map[string][]string{"cbr": {"-b:a", "96k"}, "vbr": {"-q:a", "4"}} {
+		path := ffmpegEncode(t, filepath.Join(dir, name+".mp3"), append([]string{"-f", "lavfi", "-i", "anoisesrc=d=12:c=pink:r=44100:s=9",
+			"-ac", "2", "-c:a", "libmp3lame"}, args...)...)
+		whole := readFixture(t, path)
+		at := bytes.Index(whole, []byte{0xFF, 0xFB})
+		starts := mpegFrameStarts(whole[at:])
+		held := ffmpegDecodedSamples(t, path, 2)
+		for _, frame := range []int{40, len(starts) / 2, len(starts) - 2} {
+			frames := filepath.Join(dir, "frames.mp3")
+			if err := os.WriteFile(frames, whole[:at+starts[frame]], 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cut := ffmpegDecodedSamples(t, frames, 2)
+			size := starts[frame+1] - starts[frame]
+			for _, inside := range []int{0, 5, size / 2, size - 1} {
+				for chapter := range 3 { // the first, the middle one, the last but one of four
+					parts := slices.Repeat([][]byte{whole}, 4)
+					parts[chapter] = whole[:at+starts[frame]+inside]
+					doc := mustParseBytes(t, slices.Concat(parts...))
+					if got, want := doc.Properties().First().TotalSamples, uint64(3*held+cut); got != want {
+						t.Errorf("%s, chapter %d of 4 cut %d bytes into frame %d: %d samples, want the parts' %d (%+d)", name, chapter+1, inside, frame, got, want, int64(got-want))
+					}
+				}
+			}
+		}
+	}
+}
+
+// So does one that broke off ahead of a chapter with neither tag nor header, as speech services send
+// them, whose frames are shorter or of another rate: the frames of it that lie in the cut one count.
+func TestDifferentialMP3CutChapterAheadOfFramesAlone(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	encode := func(name string, rate, channels int, args ...string) ([]byte, uint64) {
+		path := ffmpegEncode(t, filepath.Join(dir, name+".mp3"), append([]string{"-f", "lavfi", "-i", fmt.Sprintf("anoisesrc=d=5:c=pink:r=%d:s=11", rate),
+			"-ac", strconv.Itoa(channels), "-c:a", "libmp3lame"}, args...)...)
+		return readFixture(t, path), core.SamplesAtRate(uint64(ffmpegDecodedSamples(t, path, channels)), rate, 44100)
+	}
+	alone := []string{"-write_xing", "0", "-id3v2_version", "0"}
+	low, lowHeld := encode("low", 44100, 2, append(alone, "-b:a", "64k")...)
+	other, otherHeld := encode("other", 24000, 1, append(alone, "-b:a", "64k")...)
+	for name, args := range map[string][]string{"cbr": {"-b:a", "320k"}, "vbr": {"-q:a", "0"}} {
+		whole, _ := encode(name, 44100, 2, args...)
+		at := bytes.Index(whole, []byte{0xFF, 0xFB})
+		starts := mpegFrameStarts(whole[at:])
+		for _, frame := range []int{40, len(starts) - 2} {
+			path := filepath.Join(dir, "frames.mp3")
+			if err := os.WriteFile(path, whole[:at+starts[frame]], 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cut := uint64(ffmpegDecodedSamples(t, path, 2))
+			size := starts[frame+1] - starts[frame]
+			for _, inside := range []int{1, 5, size / 3, size / 2, size - 209, size - 1} {
+				for next, c := range map[string]struct {
+					data []byte
+					held uint64
+				}{"64 kbps": {low, lowHeld}, "24 kHz": {other, otherHeld}} {
+					doc := mustParseBytes(t, slices.Concat(whole[:at+starts[frame]+inside], c.data))
+					if got, want := doc.Properties().First().TotalSamples, cut+c.held; got != want {
+						t.Errorf("%s cut %d bytes into frame %d, then %s: %d samples, want the parts' %d (%+d)", name, inside, frame, next, got, want, int64(got-want))
+					}
+				}
+			}
+		}
+	}
+}
+
+// Chapters of several sample rates, joined, hold what ffmpeg decodes from each alone, counted at the
+// first one's rate: a chapter another encoder made is no less audio for it. Each is behind ffmpeg's
+// tag, with and without an ID3v1 tag at its end, headed and not; one join's first chapter is cut.
+func TestDifferentialMP3JoinOfSeveralRates(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	type part struct {
+		data    []byte
+		samples uint64 // that ffmpeg decodes, at rate
+		rate    int
+	}
+	encode := func(rate int, args []string) part {
+		path := ffmpegEncode(t, filepath.Join(dir, "part.mp3"), append([]string{"-f", "lavfi", "-i", fmt.Sprintf("anoisesrc=d=4:c=pink:r=%d:s=%d", rate, rate),
+			"-ac", "1", "-c:a", "libmp3lame", "-b:a", "64k", "-metadata", "title=Chapter"}, args...)...)
+		return part{readFixture(t, path), uint64(ffmpegDecodedSamples(t, path, 1)), rate}
+	}
+	for name, args := range map[string][]string{
+		"headed": nil, "headed, with ID3v1 tags": {"-write_id3v1", "1"},
+		"headerless": {"-write_xing", "0"}, "headerless, with ID3v1 tags": {"-write_xing", "0", "-write_id3v1", "1"},
+	} {
+		at := map[int]part{}
+		for _, rate := range []int{24000, 44100, 48000} {
+			at[rate] = encode(rate, args)
+		}
+		cut := at[24000]
+		cut.data = cut.data[:len(cut.data)*55/100]
+		path := filepath.Join(dir, "cut.mp3")
+		if err := os.WriteFile(path, cut.data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cut.samples = mustParseFile(t, path).Properties().First().TotalSamples
+		if decoded := uint64(ffmpegDecodedSamples(t, path, 1)); decoded < cut.samples || decoded > cut.samples+576 {
+			t.Errorf("%s: the cut chapter alone reads %d samples, ffmpeg decodes %d, the cut frame among them", name, cut.samples, decoded)
+		}
+		for _, parts := range [][]part{
+			{at[24000], at[44100]}, {at[24000], at[44100], at[48000]}, {at[24000], at[44100], at[24000]}, {at[44100], at[24000]}, {cut, at[44100]},
+		} {
+			var data []byte
+			var want uint64
+			rates := make([]int, len(parts))
+			for i, p := range parts {
+				data, rates[i] = append(data, p.data...), p.rate
+				want += core.SamplesAtRate(p.samples, p.rate, parts[0].rate)
+			}
+			doc := mustParseBytes(t, data)
+			tr := doc.Properties().First()
+			if tr.TotalSamples != want || tr.SampleRate != rates[0] || !hasWarning(doc, wl.WarnChainedStream) {
+				t.Errorf("%s, %v Hz (first %d bytes): %d samples at %d Hz, warnings %v; want the parts' %d at %d (%+d)", name, rates, len(parts[0].data),
+					tr.TotalSamples, tr.SampleRate, doc.Warnings(), want, rates[0], int64(tr.TotalSamples-want))
+			}
+		}
+	}
+}
+
 // A free-format stream joined behind an ordinary one counts toward the length. ffmpeg decodes no
 // free-format stream and only the first stream of such a join, so it witnesses that half, and the
 // samples mpg123 decodes from the free-format file, recorded beside it, the other.
@@ -717,6 +847,34 @@ func TestDifferentialMP3FreeFormatJoin(t *testing.T) {
 	want := ffmpegDecodedSamples(t, notagsMP3, 1) + freeformatSamples
 	if got := mustParseFile(t, path).Properties().First().TotalSamples; got != uint64(want) {
 		t.Errorf("TotalSamples %d, want the %d ffmpeg decodes from notags.mp3 and mpg123 from the free-format file", got, want)
+	}
+}
+
+// ADTS chapters that each end with an APE and an ID3v1 tag, joined, hold what ffmpeg decodes from the
+// join, and so do the join broken off in its last chapter and what a strip leaves of it.
+func TestDifferentialAACChaptersWithAPETags(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	var joined []byte
+	for i := range 4 {
+		path := ffmpegEncode(t, filepath.Join(dir, fmt.Sprintf("part%d.aac", i)), "-f", "lavfi", "-i",
+			fmt.Sprintf("anoisesrc=d=%d.3:c=pink:r=44100:s=%d", 5+i, i+1), "-ac", "2", "-c:a", "aac", "-b:a", "192k")
+		joined = slices.Concat(joined, readFixture(t, path), headedAPETag(t, "Title", fmt.Sprint("Part ", i+1)), id3v1Tag())
+	}
+	strip, err := mustParseBytes(t, joined).Edit().Prepare(wl.WithLegacyPolicy(wl.LegacyStrip))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"whole": joined, "broken off": joined[:len(joined)-50_000], "stripped": applyToBytes(t, joined, strip),
+	} {
+		path := filepath.Join(dir, "joined.aac")
+		if err := os.WriteFile(path, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if got, want := mustParseFile(t, path).Properties().First().TotalSamples, uint64(ffmpegDecodedSamples(t, path, 2)); got != want || got < 20*44100 {
+			t.Errorf("%s: %d samples, want the %d ffmpeg decodes (%+d)", name, got, want, int64(got-want))
+		}
 	}
 }
 
@@ -1066,5 +1224,64 @@ func TestDifferentialKeptBytesInAFrame(t *testing.T) {
 				t.Errorf("ffprobe's tags hold the kept bytes, or not the edit:\n%.2000s", probe)
 			}
 		})
+	}
+}
+
+// An ADTS stream that lost bytes, from inside one frame to inside another, holds the frames before the
+// torn one and those from the next header its length does not run past, and ffmpeg plays those: all
+// of them at most tears, fewer where the torn bytes spell a sync word that leads it past whole ones.
+func TestDifferentialADTSTornStream(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	whole := ffmpegEncode(t, filepath.Join(dir, "whole.aac"), "-f", "lavfi", "-i", "anoisesrc=d=8:c=pink:r=44100:s=7", "-ac", "2", "-c:a", "aac", "-b:a", "96k")
+	data := readFixture(t, whole)
+	starts := append(unitStarts("ADTS", data), len(data))
+	rng := rand.New(rand.NewPCG(3, 5))
+	const tears = 12
+	same := 0
+	for i := range tears {
+		first := 5 + rng.IntN(len(starts)-40)
+		last := first + 1 + rng.IntN(20)
+		inside := func(k int) int { return starts[k] + 8 + rng.IntN(starts[k+1]-starts[k]-8) }
+		from, to := inside(first), inside(last)
+		path := filepath.Join(dir, fmt.Sprintf("torn%d.aac", i))
+		if err := os.WriteFile(path, slices.Concat(data[:from], data[to:]), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		next, _ := slices.BinarySearch(starts, to+starts[first+1]-from) // the header the torn frame's length ends at or before
+		want := uint64(first+len(starts)-1-next) * 1024
+		doc := mustParseFile(t, path)
+		if got := doc.Properties().First().TotalSamples; got != want || !hasWarning(doc, wl.WarnTrailingBytes) {
+			t.Errorf("torn from %d (frame %d) to %d (frame %d): %d samples, warnings %v; want %d", from, first, to, last, got, doc.Warnings(), want)
+		}
+		decoded := uint64(ffmpegDecodedSamples(t, path, 2))
+		if decoded > want {
+			t.Errorf("torn from frame %d to %d: ffmpeg decodes %d samples, more than the %d read", first, last, decoded, want)
+		}
+		if decoded == want {
+			same++
+		}
+	}
+	if same < tears/2 {
+		t.Errorf("ffmpeg decodes what is read at %d of %d tears, want most", same, tears)
+	}
+}
+
+// A rip that opens with an intro in a format of its own is as long as ffmpeg plays it, at the intro's
+// rate.
+func TestDifferentialADTSIntroInAnotherFormat(t *testing.T) {
+	requireTool(t, "ffmpeg")
+	dir := t.TempDir()
+	var rip []byte
+	for i, src := range [][2]string{{"anoisesrc=d=2:c=pink:r=44100:s=7", "2"}, {"anoisesrc=d=5:c=pink:r=48000:s=9", "1"}} {
+		rip = append(rip, readFixture(t, ffmpegEncode(t, filepath.Join(dir, fmt.Sprintf("%d.aac", i)), "-f", "lavfi", "-i", src[0], "-ac", src[1], "-c:a", "aac", "-b:a", "64k"))...)
+	}
+	path := filepath.Join(dir, "rip.aac")
+	if err := os.WriteFile(path, rip, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, want := int(mustParseFile(t, path).Properties().First().TotalSamples), ffmpegDecodedSamples(t, path, 2)
+	if d := got - want; d < -2 || d > 2 { // the resampler's rounding
+		t.Errorf("%d samples, want ffmpeg's %d", got, want)
 	}
 }

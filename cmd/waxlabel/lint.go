@@ -34,9 +34,9 @@ func newLintCmd() *cobra.Command {
 		Long: "Inspect each file for issues a tagger would want to surface: stale legacy\n" +
 			"tag containers, inherited encoder stamps, conflicting source values,\n" +
 			"duplicate or unrecognized pictures, chapters that collide or start past the\n" +
-			"audio, a chained Ogg stream, malformed dates, a tag entry no reader can\n" +
-			"interpret, a chunk whose size the container leaves unknown, and missing\n" +
-			"audio.\n" +
+			"audio, a chained Ogg stream, an MP3 or ADTS stream joined of several sample\n" +
+			"rates, malformed dates, a tag entry no reader can interpret, a chunk whose size\n" +
+			"the container leaves unknown, and missing audio.\n" +
 			"Exit code 0 means clean and 1 means warning-level issues were found. An\n" +
 			"error-severity finding - missing audio, a duplicate tag block, multiple\n" +
 			"Vorbis comment blocks, or a duplicate picture icon - exits 4 (invalid-data),\n" +

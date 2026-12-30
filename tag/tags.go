@@ -53,7 +53,7 @@ type Tags struct {
 
 	Conductor  string
 	Remixer    string
-	Performers []PerformerCredit // ordered PERFORMER credits
+	Performers []PerformerCredit // ordered PERFORMER credits; on ID3 the musicians' list (TMCL/IPLS)
 	// EncodedBy is the encoding person; Encoder is the encoding software.
 	EncodedBy string
 	Encoder   string
@@ -776,10 +776,9 @@ var r128GainKeys = map[Key]bool{
 // IsR128GainKey reports whether k is one of the Opus R128 loudness keys.
 func IsR128GainKey(k Key) bool { return r128GainKeys[k] }
 
-// fileStampKeys are custom keys tools leave about the file itself: how loud and how long it measured,
-// how it was encoded, and what the file it was converted from said of its container. No value check
-// applies to them.
-var fileStampKeys = map[Key]bool{
+// audioStampKeys are custom keys tools leave about the file's own audio: how loud and how long it
+// measured, and how it was encoded. No value check applies to them, nor to containerStampKeys.
+var audioStampKeys = map[Key]bool{
 	// mp3gain, metaflac and loudgain, beside the gains.
 	"MP3GAIN_MINMAX":                true,
 	"MP3GAIN_ALBUM_MINMAX":          true,
@@ -800,24 +799,14 @@ var fileStampKeys = map[Key]bool{
 	// foobar2000, for an ID3v2 TENC.
 	"ENCODED BY": true,
 	// What ffmpeg copies off an MP4 into any other format, Matroska spelling a space otherwise.
-	"ITUNSMPB":          true,
-	"ITUNNORM":          true,
-	"ENCODING PARAMS":   true,
-	"ENCODING_PARAMS":   true,
-	"MAJOR_BRAND":       true,
-	"MINOR_VERSION":     true,
-	"COMPATIBLE_BRANDS": true,
-	"HANDLER_NAME":      true,
-	"VENDOR_ID":         true,
-	// Android's MP4 muxer.
-	"COM.ANDROID.VERSION": true,
+	"ITUNSMPB":        true,
+	"ITUNNORM":        true,
+	"ENCODING PARAMS": true,
+	"ENCODING_PARAMS": true,
 	// The length an ID3v2 tag states.
 	"TLEN": true,
 	// Windows' WMA encoders, in the file and as ffmpeg copies them off it.
-	"MEDIAFOUNDATIONVERSION":    true,
 	"ISVBR":                     true,
-	"WMFSDKVERSION":             true,
-	"WMFSDKNEEDED":              true,
 	"DEVICECONFORMANCETEMPLATE": true,
 	"WMADRCPEAKREFERENCE":       true,
 	"WMADRCPEAKTARGET":          true,
@@ -827,6 +816,23 @@ var fileStampKeys = map[Key]bool{
 	"WM/WMADRCPEAKTARGET":       true,
 	"WM/WMADRCAVERAGEREFERENCE": true,
 	"WM/WMADRCAVERAGETARGET":    true,
+}
+
+// containerStampKeys are custom keys that name a container or what wrote it, this file's or the one
+// it was converted from.
+var containerStampKeys = map[Key]bool{
+	// What ffmpeg copies off an MP4 into any other format.
+	"MAJOR_BRAND":       true,
+	"MINOR_VERSION":     true,
+	"COMPATIBLE_BRANDS": true,
+	"HANDLER_NAME":      true,
+	"VENDOR_ID":         true,
+	// Android's MP4 muxer.
+	"COM.ANDROID.VERSION": true,
+	// The SDKs that wrote an ASF file, in the file and as ffmpeg copies them off it.
+	"MEDIAFOUNDATIONVERSION": true,
+	"WMFSDKVERSION":          true,
+	"WMFSDKNEEDED":           true,
 }
 
 // isTrackStatistic reports whether k is one of the statistics mkvmerge, MakeMKV and ffmpeg keep of a
@@ -959,8 +965,8 @@ func IsReplayGainKey(k Key) bool { return replayGainKeys[k] }
 
 // ownAudioEncodingKeys describes values tied to this file's encoded audio: encoder stamps,
 // encoding history, and sample fingerprints. The loudness keys and the tools' other stamps are
-// included through replayGainKeys, r128GainKeys, fileStampKeys and isTrackStatistic. ACOUSTID_ID is
-// omitted because it identifies the recording rather than this file's samples.
+// included through replayGainKeys, r128GainKeys, audioStampKeys and [Key.DescribesContainer].
+// ACOUSTID_ID is omitted because it identifies the recording rather than this file's samples.
 var ownAudioEncodingKeys = map[Key]bool{
 	Encoder:             true,
 	EncodedBy:           true,
@@ -970,10 +976,17 @@ var ownAudioEncodingKeys = map[Key]bool{
 
 // DescribesOwnAudio reports whether the key's value describes this file, its audio or the
 // container it came from, rather than portable metadata about the work. Metadata-only transfers
-// exclude such values so destination files keep their own encoder, gain, and fingerprint data.
+// exclude such values so destination files keep their own encoder, gain, and fingerprint data. The
+// ones about a container alone are [Key.DescribesContainer]'s.
 func (k Key) DescribesOwnAudio() bool {
-	return ownAudioEncodingKeys[k] || replayGainKeys[k] || r128GainKeys[k] || fileStampKeys[k] || isTrackStatistic(k)
+	return ownAudioEncodingKeys[k] || replayGainKeys[k] || r128GainKeys[k] || audioStampKeys[k] || k.DescribesContainer()
 }
+
+// DescribesContainer reports whether the key's value names a container, this file's or one an
+// earlier copy of its audio was in: its brands and handlers, the software that wrote it, or the
+// statistics it kept of a track. A packet copy into another container keeps the audio, and with it
+// every other key [Key.DescribesOwnAudio] reports, but has no use for these.
+func (k Key) DescribesContainer() bool { return containerStampKeys[k] || isTrackStatistic(k) }
 
 // ValidMediaTypeValue reports whether v is a value the MEDIATYPE (iTunes stik media kind) key
 // accepts: a non-negative integer no greater than 255, the single byte the stik atom stores
@@ -1209,55 +1222,78 @@ type PerformerCredit struct {
 	Role string
 }
 
-// parsePerformers reads PERFORMER values in order, splitting a trailing "(role)"
-// off each into a Role. The split happens only when both the name before the paren
-// and the role text are non-empty after trimming; otherwise the whole value is the
-// Name, so "(note)", "()", and "Name ()" round-trip verbatim.
+// String is the PERFORMER value that states p: "Name (Role)", or the bare name where the role is
+// empty.
+func (p PerformerCredit) String() string {
+	switch {
+	case p.Role == "":
+		return p.Name
+	case p.Name == "":
+		return "(" + p.Role + ")"
+	}
+	return p.Name + " (" + p.Role + ")"
+}
+
+// ParsePerformer reads one PERFORMER value, splitting the "(role)" it ends with off into a Role,
+// from the parenthesis that opens it: a role may hold others of its own ("guitar (solo)"). The
+// split happens only behind a space, as "f(x)" is a name, and when both the name before it and the
+// role text are non-empty after trimming; otherwise the whole value is the Name, so "(note)",
+// "()", and "Name ()" round-trip verbatim.
 //
-// Each value is trimmed first so surrounding whitespace ("Name (role) ") does not
-// hide the "(role)" suffix. The typed projection is lossy, so dropping that
-// whitespace is acceptable; the native bytes are preserved regardless.
+// The value is trimmed first so surrounding whitespace ("Name (role) ") does not hide the "(role)"
+// suffix.
+func ParsePerformer(v string) PerformerCredit {
+	v = strings.TrimSpace(v)
+	if open := lastParenStart(v); open >= 0 {
+		name, role := strings.TrimSpace(v[:open]), strings.TrimSpace(v[open+1:len(v)-1])
+		if name != "" && role != "" && len(name) < open {
+			return PerformerCredit{Name: name, Role: role}
+		}
+	}
+	return PerformerCredit{Name: v}
+}
+
+// lastParenStart is where the parenthesis closing at the end of v opens, or -1.
+func lastParenStart(v string) int {
+	depth := 0
+	for i := len(v) - 1; i >= 0; i-- {
+		switch v[i] {
+		case ')':
+			depth++
+		case '(':
+			depth--
+		}
+		if depth == 0 {
+			if v[i] == '(' {
+				return i
+			}
+			return -1
+		}
+	}
+	return -1
+}
+
+// parsePerformers is [ParsePerformer] over PERFORMER values in order.
 func parsePerformers(vals []string) []PerformerCredit {
 	if len(vals) == 0 {
 		return nil
 	}
 	out := make([]PerformerCredit, 0, len(vals))
 	for _, v := range vals {
-		v = strings.TrimSpace(v)
-		name, role := v, ""
-		if strings.HasSuffix(v, ")") {
-			if open := strings.LastIndexByte(v, '('); open >= 0 {
-				n := strings.TrimSpace(v[:open])
-				r := strings.TrimSpace(v[open+1 : len(v)-1])
-				if n != "" && r != "" {
-					name, role = n, r
-				}
-			}
-		}
-		out = append(out, PerformerCredit{Name: name, Role: role})
+		out = append(out, ParsePerformer(v))
 	}
 	return out
 }
 
-// formatPerformers is the inverse of parsePerformers, emitting one value per
-// performer in order (PERFORMER order is significant, so no sort). A performer with
-// a role emits "Name (Role)"; a bare name emits the name; an empty-name performer
-// with a role emits "(Role)", reachable only from a directly constructed credit and
-// not round-trip-stable (see [PerformerCredit]).
+// formatPerformers is the inverse of parsePerformers, emitting one value per performer in order
+// (PERFORMER order is significant, so no sort).
 func formatPerformers(ps []PerformerCredit) []string {
 	if len(ps) == 0 {
 		return nil
 	}
 	out := make([]string, 0, len(ps))
 	for _, p := range ps {
-		switch {
-		case p.Role == "":
-			out = append(out, p.Name)
-		case p.Name == "":
-			out = append(out, "("+p.Role+")")
-		default:
-			out = append(out, p.Name+" ("+p.Role+")")
-		}
+		out = append(out, p.String())
 	}
 	return out
 }

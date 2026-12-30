@@ -98,8 +98,9 @@ func parse(ctx context.Context, src core.ReaderAtSized, opts core.ParseOptions) 
 	}
 
 	ts := core.BuildTagSet(r.contribs)
-	// WM/TrackNumber may be "3/12" or "3 of 12"; shared split for consistent pairs.
+	// WM/TrackNumber may be "3/12" or "3 of 12", and ids may be joined in one text; shared splits.
 	tag.NormalizeNumberPairs(&ts)
+	tag.NormalizeIDLists(&ts)
 
 	media := &core.Media{
 		Format:     core.FormatWMA,

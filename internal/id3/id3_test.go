@@ -821,7 +821,7 @@ func TestCustomFrameIDKeysGoToTXXX(t *testing.T) {
 		"TYER": {"RECORDINGDATE", "2001-02-03T10:20"}, "TDAT": {"RECORDINGDATE", "2001-02-03T10:20"},
 		"TIME": {"RECORDINGDATE", "2001-02-03T10:20"}, "TDRC": {"RECORDINGDATE", "2001-02-03T10:20"},
 		"TORY": {"ORIGINALDATE", "1999"}, "TDOR": {"ORIGINALDATE", "1999"}, "TDRL": {"RELEASEDATE", "2005"},
-		"TIPL": {"PRODUCER", "p"}, "TXXX": {"MYKEY", "mine"},
+		"TIPL": {"PRODUCER", "p"}, "TMCL": {"PERFORMER", "Ann (guitar)"}, "TXXX": {"MYKEY", "mine"},
 	}
 	for id, canon := range canonical {
 		for _, version := range []byte{3, 4} {
@@ -868,7 +868,7 @@ func TestCustomFrameIDKeysGoToTXXX(t *testing.T) {
 // frame of its own, which reads back as that key; any other custom key goes to TXXX.
 func TestCustomFrameIDOwnFrame(t *testing.T) {
 	for key, wantFrame := range map[tag.Key]string{
-		"TFOO": "TFOO", "TMCL": "TMCL", "MYKEY": "TXXX", "TIT": "TXXX", "COMM": "TXXX", tag.ISRC: "TSRC",
+		"TFOO": "TFOO", "TKEY": "TKEY", "TMCL": "TXXX", "MYKEY": "TXXX", "TIT": "TXXX", "COMM": "TXXX", tag.ISRC: "TSRC",
 	} {
 		edited := tag.NewTagSet()
 		edited.Set(key, "x")
@@ -2303,7 +2303,8 @@ func TestV22CompressionFlagIgnoresTag(t *testing.T) {
 }
 
 // An ID3v1 field echoes a canonical value when it holds what ID3v1 can store of it: the value cut to
-// the field's width (30 bytes for a title, the 4-digit year for a date), trailing spaces aside.
+// the field's width (30 bytes for a title, the 4-digit year for a date), trailing spaces aside, or
+// the low byte of each of its UTF-16 units, as Debian's id3v2 stores text Latin-1 does not hold.
 func TestV1Echoes(t *testing.T) {
 	long := "A Title Far Longer Than Thirty Characters"
 	for _, c := range []struct {
@@ -2321,6 +2322,14 @@ func TestV1Echoes(t *testing.T) {
 		{tag.RecordingDate, "2001-05-06", "2002", 4, false},
 		{tag.Comment, strings.Repeat("c", 40), strings.Repeat("c", 28), 28, true},
 		{tag.Genre, "Rock", "Rock", 0, false},
+		{tag.Title, "Глава 1", "\x13;020 1", 30, true},
+		{tag.Title, "Глава 2", "\x13;020 1", 30, false},
+		{tag.Title, "It" + string(rune(0x2019)) + "s", "It\x19s", 30, true},
+		{tag.Title, strings.Repeat("Г", 40), strings.Repeat("\x13", 30), 30, true},
+		{tag.Title, strings.Repeat("Г", 40), strings.Repeat("\x13", 29), 30, false},
+		{tag.Title, "Clef " + string(rune(0x1D11E)), "Clef 4\x1E", 30, true},
+		{tag.Title, "Главаа", "\x13;0200", 30, true},
+		{tag.Genre, "Глава", "\x13;020", 0, false},
 	} {
 		auth := tag.NewTagSet()
 		auth.Set(c.key, c.auth)

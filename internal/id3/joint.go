@@ -100,28 +100,41 @@ type JointPass struct {
 
 // PassJoint passes the ID3 tags that open at off, short of end, as a file joined there opens with
 // its ID3v2 tags, perhaps behind an ID3v1 tag the file before it ends with: at most
-// [core.MaxLeadingTags] of them, and reports whether s goes on past them. A tag is as long as it
-// declares where its frames and padding reach that far ([ContentEnd]) by the likelier reading of
-// their sizes, or by the other where another tag, a frame of s or end opens there; where its frame
-// sizes read two ways that nothing tells apart; and where its frames cannot be stepped over unread,
-// an ID3v1 tag's among them, or within limits. Otherwise it ends where its frames end, short of its
-// size, when s opens a header frame there, whatever the size lands on, or when frames of s run on
-// from there to where the size lands: on another tag, on a frame of s or on end. s goes on there.
-// Otherwise the tag is as long as it declares, and one that runs past end stops the pass. s goes on
-// where the tags end when a frame of it opens there short of end. The tag headers are read as
-// [bits.ReadWithin] reads: one past the end of the file is no tag, and a failed read or one over
-// limits.MaxAllocBytes is an error.
+// [core.MaxLeadingTags] of them, and reports whether s goes on past them. A block with the magic
+// of an ID3v1 tag alone ([BareV1]) is one where another tag, a frame of s or end stands behind it.
+// A tag is as long as it declares where its frames and padding reach that far ([ContentEnd]) by the
+// likelier reading of their sizes, or by the other where another tag, a frame of s or end opens
+// there; where its frame sizes read two ways that nothing tells apart; and where its frames cannot
+// be stepped over unread, an ID3v1 tag's among them, or within limits. Otherwise it ends where its
+// frames end, short of its size, when s opens a header frame there, whatever the size lands on, or
+// when frames of s run on from there to where the size lands: on another tag, on a frame of s or on
+// end. s goes on there. Otherwise the tag is as long as it declares, and one that runs past end
+// stops the pass. s goes on where the tags end when a frame of it opens there short of end. The tag
+// headers are read as [bits.ReadWithin] reads: one past the end of the file is no tag, and a failed
+// read or one over limits.MaxAllocBytes is an error.
 func PassJoint(src core.ReaderAtSized, off, end int64, limits bits.Limits, s JointStream) (JointPass, error) {
 	r := passing{src: src, end: end, limits: limits, s: s}
 	p := JointPass{At: off, From: off}
 	head, err := r.head(off)
 	for ; err == nil; head, err = r.head(p.At) {
-		if _, ok := JoinedTagSize(head); !ok {
-			break
+		_, tag := JoinedTagSize(head)
+		if !tag {
+			if !BareV1(head) {
+				break
+			}
+			if lands, lerr := r.lands(p.At + v1Size); lerr != nil {
+				return JointPass{}, lerr
+			} else if !lands {
+				break
+			}
 		}
 		if p.Tags == core.MaxLeadingTags {
 			p.Stopped = true
 			return p, nil
+		}
+		if !tag {
+			p.At, p.Tags = p.At+v1Size, p.Tags+1
+			continue
 		}
 		t, _, terr := readJointTag(src, p.At, end, head, limits)
 		if terr != nil {

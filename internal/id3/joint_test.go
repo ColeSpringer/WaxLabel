@@ -133,9 +133,15 @@ func TestReadJointTag(t *testing.T) {
 // where frames of the stream run on from there to where the size lands: on another tag, a frame or
 // the end. Otherwise it is as long as it declares; one that runs past the end stops the pass, and
 // where it lands on no frame the stream does not go on, the search for it going on where the tag's
-// frames end. A read over the limit is refused, and one that fails inside the file is an error.
+// frames end. A block that opens as an ID3v1 tag and holds text no such tag does is one where a tag, a
+// frame or the end stands behind it. A read over the limit is refused, and one that fails inside the
+// file is an error.
 func TestPassJoint(t *testing.T) {
 	v1 := testfile.ID3v1("T", "", "", "", "", 255)
+	bare := testfile.ID3v1("\x13;020 1", "", "", "90s", "", 255)
+	if LooksLikeID3v1(bare) || !BareV1(bare) || !OpensJoint(bare) || OpensJoint(bare[:127]) {
+		t.Fatal("setup: the block should open a joint and pass for no ID3v1 tag on its own")
+	}
 	v2 := testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "x"))
 	ov := func(n int) []byte { return overstating(n) }
 	tied := testfile.ID3v2(4, testfile.TextFrame(4, "TIT2", "Title"), testfile.ID3Frame(4, "COMM", make([]byte, 200)))
@@ -151,6 +157,14 @@ func TestPassJoint(t *testing.T) {
 		on, stopped bool
 	}{
 		{"an ID3v1 tag and two ID3v2 tags", slices.Concat(v1, v2, v2, units(4, false)), n(v1, v2, v2), n(v1, v2, v2), 3, true, false},
+		{"a bare block ahead of an ID3v2 tag", slices.Concat(bare, v2, units(4, false)), n(bare, v2), n(bare, v2), 2, true, false},
+		{"a bare block ahead of a frame", slices.Concat(bare, units(4, false)), n(bare), 0, 1, true, false},
+		{"a bare block behind a tag", slices.Concat(v2, bare, units(4, true)), n(v2, bare), n(v2), 2, true, false},
+		{"a bare block at the end", bare, n(bare), 0, 1, false, false},
+		{"a bare block ahead of junk", slices.Concat(bare, junk, units(4, false)), 0, 0, 0, false, false},
+		{"a bare block cut by the end", bare[:120], 0, 0, 0, false, false},
+		{"a bare block past the bound", slices.Concat(bytes.Repeat(v2, core.MaxLeadingTags), bare, units(4, false)), int64(core.MaxLeadingTags * len(v2)),
+			int64(core.MaxLeadingTags * len(v2)), core.MaxLeadingTags, false, true},
 		{"no tag", units(4, false), 0, 0, 0, true, false},
 		{"no tag, no frame", junk, 0, 0, 0, false, false},
 		{"tags running to the end", slices.Concat(v1, v2), n(v1, v2), n(v1, v2), 2, false, false},

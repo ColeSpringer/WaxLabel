@@ -23,11 +23,14 @@ import (
 	"github.com/colespringer/waxlabel/tag"
 )
 
-// preamble marks an APE header or footer.
-const preamble = "APETAGEX"
+// Preamble opens the header record of a tag and its footer record.
+const Preamble = "APETAGEX"
 
 // footerLen is the fixed size of the APE header and footer records.
 const footerLen = 32
+
+// RecordLen is how long the footer record is that ends a tag, and the header record that may open one.
+const RecordLen = footerLen
 
 // footer flag bits.
 const (
@@ -229,7 +232,7 @@ type record struct {
 
 // decodeRecord decodes the record b opens with; ok is false without the preamble.
 func decodeRecord(b []byte) (record, bool) {
-	if len(b) < footerLen || string(b[:8]) != preamble {
+	if len(b) < footerLen || string(b[:8]) != Preamble {
 		return record{}, false
 	}
 	return record{
@@ -243,7 +246,7 @@ func decodeRecord(b []byte) (record, bool) {
 // encode renders the record; its last 8 bytes are the reserved field, which must be zero.
 func (r record) encode() []byte {
 	b := make([]byte, footerLen)
-	copy(b[0:8], preamble)
+	copy(b[0:8], Preamble)
 	binary.LittleEndian.PutUint32(b[8:12], uint32(r.version))
 	binary.LittleEndian.PutUint32(b[12:16], uint32(r.size))
 	binary.LittleEndian.PutUint32(b[16:20], r.count)

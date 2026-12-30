@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	mbits "math/bits"
 	"slices"
 
 	"github.com/colespringer/waxlabel/internal/bits"
@@ -364,27 +363,7 @@ func (r *pageReader) endLater(cut, gaveUp bool) {
 	}
 	r.sum.links++
 	r.sum.audioBytes += l.audioBytes
-	r.sum.samples += atRate(t.TotalSamples, t.SampleRate, r.first.rate())
-}
-
-// atRate is n samples at rate from counted at rate to, rounded up: 0 where either rate is none, and
-// the most a uint64 holds where the count does not fit.
-func atRate(n uint64, from, to int) uint64 {
-	switch {
-	case from == to:
-		return n
-	case from <= 0 || to <= 0:
-		return 0
-	}
-	hi, lo := mbits.Mul64(n, uint64(to))
-	if hi >= uint64(from) {
-		return math.MaxUint64
-	}
-	q, rem := mbits.Div64(hi, lo, uint64(from))
-	if rem > 0 && q < math.MaxUint64 {
-		q++
-	}
-	return q
+	r.sum.samples += core.SamplesAtRate(t.TotalSamples, t.SampleRate, r.first.rate())
 }
 
 // laterPage takes a page once a later link has begun: the link's own pages are measured, and those

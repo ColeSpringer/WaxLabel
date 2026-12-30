@@ -30,7 +30,9 @@ func countSpan(f mpegInfo) int64 {
 // right after them or after the tags a file joined there opens with ([joint]). Tags there that end
 // on neither such a frame nor boundary, a size that lands elsewhere or runs past boundary, are not
 // believed: the count then places the end only where the chain below holds no frame past it, and
-// the stream goes on where it does. Otherwise the frames in the resyncWindow bytes before boundary
+// the stream goes on where it does. So it does past a count that ends inside a frame, as that of a
+// stream cut short does in one of a file joined behind it, where the chain holds a frame that starts
+// at the count or past it. Otherwise the frames in the resyncWindow bytes before boundary
 // do: a chain of them that runs to boundary ends the audio there, and one that stops on a whole
 // frame ends it where it stops, the bytes it is picked up past counted; when fewer bytes than a
 // header follow that frame, they are the frame the cut left, and the audio runs to boundary, where
@@ -51,6 +53,7 @@ func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boun
 	lo := max(off, boundary-resyncWindow)
 	joinAt, joinTags := int64(-1), 0 // where the count ends at the tags a joined file opens with
 	unlanded := false                // the count ends a frame at tags that end on no frame, nor on boundary
+	inside := false                  // the count ends inside a frame, or past the frames
 	if n := f.byteCount(); n > 0 {
 		if off+n > boundary {
 			n = f.reach()
@@ -78,6 +81,7 @@ func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boun
 			if unlanded = ends && p.At < boundary && (p.Tags > 0 || p.Stopped); ends && !unlanded {
 				return measure{end: end}, nil
 			}
+			inside = !ends
 			// The count ends inside a frame, past the frames or at such tags, so the frames decide.
 		}
 	}
@@ -93,6 +97,9 @@ func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boun
 		}
 		m.joined = true
 	}
+	if inside && c.first < len(w) && (lo+int64(c.last) >= m.counted || c.gap > 0 || !sameStream(f, c.kind)) {
+		m.joined = true // the stream was cut, and a file joined behind it
+	}
 	if m.past > 0 && c.end >= 0 && m.counted-(lo+int64(c.end)) < int64(minFrameLen(f)) {
 		m.past = 0 // the count claims less than a frame past the chain: none is missing
 	}
@@ -106,7 +113,7 @@ func audioEnd(ctx context.Context, src core.ReaderAtSized, f mpegInfo, off, boun
 	case m.past > 0 && boundary-(lo+int64(c.end)) < 4:
 		// The bytes after the last whole frame, too few for a header, are the cut frame's.
 		m.end = boundary
-	case opensHeader(w[c.end:], f):
+	case opensHeader(w[c.end:], c.kind):
 		m.end, m.frag = boundary, int64(len(w)-c.end)
 	default:
 		m.end = lo + int64(c.end)
@@ -130,8 +137,8 @@ type measure struct {
 	past    int64
 	counted int64 // where the VBR header's byte count, or its reach past boundary, ends the stream; 0 for none
 	// joined: the stream goes on where the count ends, behind the tags a file joined there opens
-	// with, or, as the window's frames show, past tags there that end on no frame, so the header
-	// counts only part of it.
+	// with, or, as the window's frames show, past tags there that end on no frame or past a frame the
+	// count ends inside, so the header does not count all of it.
 	joined bool
 	gap    int64 // bytes between frames the chain was picked up past, which stay in the stream
 	tags   int   // ID3 tags between joined streams, which stay in the stream
@@ -164,11 +171,12 @@ type chain struct {
 	// end is where the last chain ends: the window's length when it runs to the end, where it stops
 	// on a whole frame otherwise, and -1 when its last frame runs past the end or no chain starts.
 	end   int
-	over  int // where a last frame that runs past the end declares it ends, 0 for none
-	last  int // where the last chain's last frame starts
-	gap   int // the bytes between a break and the frame the chain is picked up at
-	tags  int // the ID3 tags the chain goes on past
-	first int // where the first chain starts, the window's length when none does
+	over  int      // where a last frame that runs past the end declares it ends, 0 for none
+	last  int      // where the last chain's last frame starts
+	gap   int      // the bytes between a break and the frame the chain is picked up at
+	tags  int      // the ID3 tags the chain goes on past
+	first int      // where the first chain starts, the window's length when none does
+	kind  mpegInfo // the last frame, of the stream the last chain follows
 }
 
 // endsFrame reports whether a frame of f's stream ends at end, where its VBR header's byte count ends
@@ -228,7 +236,8 @@ func minFrameLen(f mpegInfo) int {
 // file joined there opens with where the stream goes on past them ([joint]), no more of their frames
 // stepped over than maxElements, and picks the chain up again at the next such frame wherever else it
 // breaks, the last frame before handing on the length of its free-format frames: past where the
-// frames of the tags there end, not inside them.
+// frames of the tags there end, not inside them. Wherever a frame of the stream may stand one of
+// another kind may open ([opensOther]), whose frames the chain then follows.
 func chainEnd(w []byte, f mpegInfo, maxElements int) chain {
 	src := core.BytesSource(w)
 	// In memory, no read of w fails, nor is one over the limit of its length.
@@ -237,9 +246,13 @@ func chainEnd(w []byte, f mpegInfo, maxElements int) chain {
 	var heads freeHeads
 	last := f
 	for pos := 0; ; {
-		i, _, ok := firstFrame(w, pos, func(w []byte, i int, _ mpegInfo) bool {
-			h, ok := heads.sized(&last, w, i, true)
-			return ok && (i+frameLength(h) == len(w) || heads.borne(w, i, h, true))
+		var h mpegInfo
+		i, _, ok := firstFrame(w, pos, func(w []byte, i int, _ mpegInfo) (ok bool) {
+			if h, ok = heads.sized(&last, w, i, true); ok {
+				return i+frameLength(h) == len(w) || heads.borne(w, i, h, true)
+			}
+			h, ok = opensOther(w[i:], last)
+			return ok
 		})
 		if !ok {
 			return c
@@ -250,10 +263,9 @@ func chainEnd(w []byte, f mpegInfo, maxElements int) chain {
 		if c.end >= 0 {
 			c.gap += i - c.end
 		}
-		h, _ := heads.sized(&last, w, i, true)
 		q, past := i, 0 // where the chain ends, and where the search for the next goes on
 		for {
-			c.last = q
+			c.last, c.kind = q, h
 			q += frameLength(h)
 			if q > len(w) {
 				c.end, c.over = -1, q
@@ -263,10 +275,10 @@ func chainEnd(w []byte, f mpegInfo, maxElements int) chain {
 				c.end = q
 				return c
 			}
-			next, ok := heads.sized(&h, w, q, true)
-			if !ok || frameLength(next) == 0 {
+			next, ok := nextFrame(&heads, h, w, q)
+			if !ok {
 				past = q
-				if _, tag := id3.JoinedTagSize(w[q:]); !tag {
+				if !id3.OpensJoint(w[q:]) {
 					break
 				}
 				p, _, _ := joint(src, h, int64(q), int64(len(w)), limits)
@@ -275,7 +287,7 @@ func chainEnd(w []byte, f mpegInfo, maxElements int) chain {
 					break
 				}
 				q, c.tags = int(p.At), c.tags+p.Tags
-				next, _ = heads.sized(&h, w, q, true)
+				next, _ = nextFrame(&heads, h, w, q)
 			}
 			h = next
 		}
@@ -283,27 +295,48 @@ func chainEnd(w []byte, f mpegInfo, maxElements int) chain {
 	}
 }
 
-// opensFrame reports whether b opens with a frame of f's stream that the bytes behind it bear out
-// ([freeHeads.borne]), a second frame as a rule. ends is as [freeHeads.sized] takes it.
-func opensFrame(b []byte, f mpegInfo, ends bool) bool {
-	var heads freeHeads
-	h, ok := heads.sized(&f, b, 0, ends)
-	return ok && heads.borne(b, 0, h, ends)
+// nextFrame is the frame at w[i:] behind h's: one of its stream whose length is told, or the first of a
+// stream of another kind ([opensOther]). w runs to the end of its range.
+func nextFrame(heads *freeHeads, h mpegInfo, w []byte, i int) (mpegInfo, bool) {
+	if g, ok := heads.sized(&h, w, i, true); ok {
+		return g, frameLength(g) > 0
+	}
+	return opensOther(w[i:], h)
 }
 
-// opening reads what opens at at, short of end, as far as shows a frame of f's stream there:
-// maxFrameLen+4 bytes, and once more, [borneSpan] of them, where they open with a frame of the stream
-// they do not bear out, as the frames behind a damaged header or a free-format frame's length lie
-// further. Reads are as [bits.ReadWithin] makes them.
+// opensFrame returns the stream b opens a frame of that the bytes behind it bear out, told by a
+// frame of it: f's, a second frame as a rule ([freeHeads.borne]), or one of another kind
+// ([opensOther]). ends is as [freeHeads.sized] takes it.
+func opensFrame(b []byte, f mpegInfo, ends bool) (mpegInfo, bool) {
+	var heads freeHeads
+	if h, ok := heads.sized(&f, b, 0, ends); ok {
+		return f, heads.borne(b, 0, h, ends)
+	}
+	return opensOther(b, f)
+}
+
+// opening reads what opens at at, short of end, as far as shows a frame there ([opensFrame]):
+// maxFrameLen+4 bytes, and once more where they open with a frame they do not bear out: [borneSpan]
+// of them for one of f's stream, as the frames behind a damaged header or a free-format frame's
+// length lie further, and otherSpan for one of another kind. Reads are as [bits.ReadWithin] makes
+// them.
 func opening(src core.ReaderAtSized, f mpegInfo, at, end, limit int64) ([]byte, error) {
 	b, err := bits.ReadWithin(src, at, min(end-at, maxFrameLen+4), limit)
 	if err != nil || b == nil {
 		return nil, err
 	}
 	ends := at+int64(len(b)) == end
+	if _, ok := opensFrame(b, f, ends); ok {
+		return b, nil
+	}
+	span := 0
 	var heads freeHeads
-	h, ok := heads.sized(&f, b, 0, ends)
-	if n := min(end-at, int64(borneSpan(h))); ok && n > int64(len(b)) && !heads.borne(b, 0, h, ends) {
+	if h, ok := heads.sized(&f, b, 0, ends); ok {
+		span = borneSpan(h)
+	} else if g, ok := decodeHeader(b); ok && g.frameBitrate > 0 {
+		span = otherSpan
+	}
+	if n := min(end-at, int64(span)); n > int64(len(b)) {
 		if more, err := bits.ReadWithin(src, at, n, limit); err != nil || more != nil {
 			return more, err
 		}
@@ -341,7 +374,8 @@ type joined struct {
 }
 
 // Opens reads what opens at at as [opening] reads it: a frame of the stream that the bytes behind it
-// bear out ([opensFrame]), a header frame where it holds a VBR header.
+// bear out, or the first of one of another kind ([opensFrame]), a header frame where it holds a VBR
+// header.
 func (s *joined) Opens(at int64) (frame, header bool, err error) {
 	if s.asked && at == s.at {
 		return s.frame, s.header, nil
@@ -351,8 +385,8 @@ func (s *joined) Opens(at int64) (frame, header bool, err error) {
 		return false, false, err
 	}
 	ends := at+int64(len(b)) == s.end
-	s.asked, s.at, s.b, s.frame = true, at, b, opensFrame(b, s.f, ends)
-	s.header = s.frame && readHead(s.f, b, ends).vbrHeader
+	f, frame := opensFrame(b, s.f, ends)
+	s.asked, s.at, s.b, s.frame, s.header = true, at, b, frame, frame && readHead(f, b, ends).vbrHeader
 	return s.frame, s.header, nil
 }
 

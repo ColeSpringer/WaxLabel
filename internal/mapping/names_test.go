@@ -50,7 +50,12 @@ var readers = map[core.Family]map[string]func(name string) []tag.Key{
 			return readKeysOf(ID3FrameKey(n))
 		},
 		"TXXX": func(n string) []tag.Key { return readKeysOf(ID3TXXXKey(n)) },
-		"TIPL": func(n string) []tag.Key { return readKeysOf(ID3InvolvedRoleKey(n)) },
+		"TIPL": func(n string) []tag.Key {
+			if k, ok := ID3InvolvedRoleKey(n); ok {
+				return readKeysOf(k, ok)
+			}
+			return []tag.Key{tag.Performer} // the function is a musician's part
+		},
 		"UFID": func(n string) []tag.Key { return readKeysOf(ID3UFIDKey(n)) },
 	},
 	core.FamilyAPEv2: {"item": func(n string) []tag.Key { return readKeysOf(CanonicalAPE(n)) }},
@@ -134,6 +139,7 @@ func TestNamesListEveryTableEntry(t *testing.T) {
 	put(core.FamilyID3v2, "TXXX", slices.Collect(maps.Keys(txxxAliases))...)
 	put(core.FamilyID3v2, "TIPL", slices.Collect(maps.Values(id3InvolvedRoles))...)
 	put(core.FamilyID3v2, "TIPL", slices.Collect(maps.Keys(id3InvolvedReadAliases))...)
+	put(core.FamilyID3v2, "TIPL", "")
 	put(core.FamilyID3v2, "UFID", slices.Collect(maps.Keys(id3UFIDOwners))...)
 	put(core.FamilyAPEv2, "item", slices.Collect(maps.Keys(apeKeys))...)
 	put(core.FamilyASF, "descriptor", slices.Collect(maps.Keys(asfNames))...)

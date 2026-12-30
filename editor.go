@@ -75,9 +75,24 @@ type pictureSlot struct {
 	placed, by int
 }
 
-// Apply appends a patch (later ops win). Keys go through [ResolveAlias].
+// key is the key an edit of k means: an alias resolved ([ResolveAlias]), and, in a file whose own tag
+// is APEv2, the key its item of that name reads as, as CATALOG is CATALOGNUMBER there. A key a copy
+// carries is another file's, and names no item; one that is not [tag.Key.Valid] is refused as it is.
+func (e *Editor) key(k tag.Key) tag.Key {
+	k = ResolveAlias(k)
+	if k.Valid() && e.base != nil && e.base.Format.TagsAPE() && !e.carried {
+		if own, ok := mapping.CanonicalAPE(string(k)); ok {
+			return own
+		}
+	}
+	return k
+}
+
+// Apply appends a patch (later ops win). Keys go through [ResolveAlias], and in a file whose own tag
+// is APEv2 the name of an item is the key it reads as, as in [Editor.Set], [Editor.Clear] and
+// [Editor.Add].
 func (e *Editor) Apply(p tag.TagPatch) *Editor {
-	p = p.MapKeys(ResolveAlias)
+	p = p.MapKeys(e.key)
 	for _, key := range []tag.Key{tag.Comment, tag.Lyrics} {
 		if p.Clears(key) {
 			e.forgetQualifiers(key)
@@ -101,13 +116,13 @@ func (e *Editor) forgetQualifiers(key tag.Key) {
 // Set replaces a key's values ([ResolveAlias]). No values -> absent at Prepare.
 // Set(key, "") stores one empty value. A track/disc "n/total" or "n of total" splits at Prepare.
 func (e *Editor) Set(key tag.Key, vals ...string) *Editor {
-	e.patch.Set(ResolveAlias(key), vals...)
+	e.patch.Set(e.key(key), vals...)
 	return e
 }
 
 // Clear removes a key ([ResolveAlias]).
 func (e *Editor) Clear(key tag.Key) *Editor {
-	key = ResolveAlias(key)
+	key = e.key(key)
 	e.forgetQualifiers(key)
 	e.patch.Clear(key)
 	return e
@@ -115,12 +130,26 @@ func (e *Editor) Clear(key tag.Key) *Editor {
 
 // Add appends values ([ResolveAlias]).
 func (e *Editor) Add(key tag.Key, vals ...string) *Editor {
-	e.patch.Add(ResolveAlias(key), vals...)
+	e.patch.Add(e.key(key), vals...)
 	return e
 }
 
-// SetTags applies non-empty [tag.Tags] fields as Sets (cannot clear).
-func (e *Editor) SetTags(t tag.Tags) *Editor { return e.Apply(t.Patch()) }
+// SetTags applies non-empty [tag.Tags] fields as Sets (cannot clear). A field that says what the
+// document's own does ([Document.Fields]) is no edit, unless an earlier one touches its key: a field
+// may hold one value where the file holds several, or a number the file spells its own way, so the
+// fields written back with one changed change that one alone.
+func (e *Editor) SetTags(t tag.Tags) *Editor {
+	p := t.Patch()
+	if e.base != nil {
+		want, own := p.Apply(tag.NewTagSet()), tag.Project(e.base.Tags).Patch().Apply(tag.NewTagSet())
+		p = p.Without(slices.DeleteFunc(p.Keys(), func(k tag.Key) bool {
+			v, _ := want.Get(k)
+			has, _ := own.Get(k)
+			return e.patch.Touches(k) || !slices.Equal(v, has)
+		})...)
+	}
+	return e.Apply(p)
+}
 
 // AddPicture appends a picture. Sniff sets MIME/dimensions; unrecognized needs
 // [WithUnrecognizedPictures].

@@ -114,6 +114,18 @@ func Project(t *Tag) Projection {
 		contribs = append(contribs, core.Contribution{Key: key, Value: val, Source: src})
 	}
 
+	// The credits TMCL lists, which TIPL may repeat: Picard leaves it a v2.3 tag's one list where it
+	// saves the tag as v2.4 and has no production credit to write there.
+	musicians := map[string]bool{}
+	for _, f := range t.frames {
+		if f.ID == "TMCL" && !f.Opaque {
+			for _, p := range decodeInvolvedPeople(f.Body) {
+				_, val := credit(f.ID, p)
+				musicians[val] = true
+			}
+		}
+	}
+
 	for _, f := range t.frames {
 		if f.Opaque {
 			continue
@@ -183,15 +195,19 @@ func Project(t *Tag) Projection {
 			emitNumTotal(emit, decodeTextFrame(f.Body), keys[0], keys[1], f.ID)
 		case isDateFrame(f.ID):
 			dp.add(f.ID, decodeTextFrame(f.Body))
-		case f.ID == "TIPL" || f.ID == "IPLS":
-			// The involved-people list holds one function/name pair per credit. Project only
-			// the modelled functions (folding case and read-only aliases); unknown
-			// involvements stay unprojected and are preserved on write. decodeInvolvedPeople
-			// drops nameless pairs.
+		case involvedFrame(f.ID):
+			// One function/name pair per credit; decodeInvolvedPeople drops nameless ones. The
+			// performers share a label, as pairs spread over two frames are no conflict.
 			for _, p := range decodeInvolvedPeople(f.Body) {
-				if k, ok := mapping.ID3InvolvedRoleKey(p.Function); ok {
-					emit(k, p.Name, f.ID)
+				key, val := credit(f.ID, p)
+				src := f.ID
+				if key == tag.Performer {
+					if src != "TMCL" && musicians[val] {
+						continue
+					}
+					src = "TMCL"
 				}
+				emit(key, val, src)
 			}
 		case f.ID == "MVIN":
 			// Apple's movement number/total frame, an "n/total" pair like TRCK.
@@ -359,9 +375,9 @@ func textFrameItems(f Frame) (desc, lang string, texts []string, ok bool) {
 // carried reports whether the canonical view carries all of f's content, f read from a tag of the
 // given major version, root reporting whether f is that tag's root table of contents ([rootTOC]):
 // a frame it reads as a key, a well-formed picture, a chapter holding no more than its times and
-// title, the root table holding only its child list, a lyrics SYLT, an involved-people list of
-// modelled credits. A frame it keeps without reading (a URL, POPM, PRIV, a machine-described
-// comment, an opaque frame), or reads in part, is not carried, so dropping it loses content.
+// title, the root table holding only its child list, a lyrics SYLT. A frame it keeps without
+// reading (a URL, POPM, PRIV, a machine-described comment, an opaque frame), or reads in part, is
+// not carried, so dropping it loses content.
 func carried(f Frame, major byte, root bool) bool {
 	if f.Opaque {
 		return false
@@ -375,13 +391,6 @@ func carried(f Frame, major byte, root bool) bool {
 		return tocCarried(f.Body, root)
 	case "SYLT":
 		return syltProjectsLyrics(f.Body)
-	case "TIPL", "IPLS":
-		for _, p := range decodeInvolvedPeople(f.Body) {
-			if _, ok := mapping.ID3InvolvedRoleKey(p.Function); !ok {
-				return false
-			}
-		}
-		return true
 	}
 	return len(frameKeys(f)) > 0
 }

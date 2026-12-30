@@ -158,11 +158,12 @@ func Project(comments []Comment) (tag.TagSet, []core.FamilyValue) {
 		}
 	}
 	// Split a TRACKNUMBER/DISCNUMBER that holds its total ("4/9", "4 of 9") into number
-	// + total, as the ID3/MP4/Matroska projections and the editor do. The native list keeps
-	// the raw text, so a read then write stays byte-identical and an unrelated edit
-	// re-projects through this same pass, keeping base == result. Only ts is
-	// normalized; the family view shows the raw value.
+	// + total, and MusicBrainz ids joined in one comment into ids, as the ID3/MP4/Matroska
+	// projections do. The native list keeps the raw text, so a read then write stays
+	// byte-identical and an unrelated edit re-projects through this same pass, keeping
+	// base == result. Only ts is normalized; the family view shows the raw value.
 	tag.NormalizeNumberPairs(&ts)
+	tag.NormalizeIDLists(&ts)
 	return ts, fams
 }
 

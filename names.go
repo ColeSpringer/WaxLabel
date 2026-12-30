@@ -32,7 +32,9 @@ type NameMapping struct {
 //     "com.apple.quicktime." in front), udta (a text atom directly under udta).
 //   - [FamilyID3v2]: frame (a v2.3 or v2.4 frame ID, TDAT and TIME completing TYER's date; a
 //     v2.2 frame reads as the ID it upgrades to), TXXX (a user text frame's description), TIPL (a
-//     credit's function in TIPL, or in IPLS in v2.3), UFID (a unique file identifier's owner).
+//     credit's function in TIPL, or in IPLS in v2.3; the row of no name stands for every function
+//     no other row lists, a musician's part, which reads as the role of a PERFORMER credit, as
+//     every function of TMCL does), UFID (a unique file identifier's owner).
 //   - [FamilyAPEv2]: item. [FamilyASF]: descriptor, the five Content Description fields among
 //     them. [FamilyVorbis]: comment. [FamilyRIFF]: INFO. [FamilyAIFF]: chunk.
 //   - [FamilyMatroska]: track (a SimpleTag), album (in a file tagged by level, one holding a TITLE

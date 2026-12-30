@@ -354,6 +354,12 @@ func parityInputs(t *testing.T) []parityInput {
 		}
 	}
 
+	// MusicBrainz ids given in one text, stored so and read apart, and kept so by the next edit.
+	const idA, idB = "b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d", "83d91898-7763-47d7-b03b-b92132375c47"
+	for _, name := range []string{"notags.mp3", "notags.wav", "notags.flac", "notags.ogg", "notags.m4a", "notags.mka", "notags.wv"} {
+		extra[name] = append(extra[name], tags("joined ids", setTag(tag.MBArtistID, idA+"/"+idB), tags("album", setTag(tag.Album, "A"))))
+	}
+
 	paths, err := filepath.Glob("testdata/*")
 	if err != nil || len(paths) == 0 {
 		t.Fatalf("glob testdata: %v (%d files)", err, len(paths))
@@ -374,6 +380,16 @@ func parityInputs(t *testing.T) []parityInput {
 		t.Fatalf("extra edits name %s, which is not in testdata", name)
 	}
 
+	musicians := func(version byte, id string, pairs ...string) []byte {
+		return testfile.ID3Frame(version, id, []byte("\x00"+strings.Join(pairs, "\x00")))
+	}
+	musicianEdits := []parityEdit{
+		tags("performers", setTag(tag.Performer, "Bob (drums)", "Ann (guitar (solo))", "Cy"), tags("producer after", setTag(tag.Producer, "Q"))),
+		tags("a performer a pair respells", setTag(tag.Performer, " Ann(guitar) ")),
+		tags("an empty performer", setTag(tag.Performer, "Ann", "")),
+		tags("no performers", func(_ *Document, e *Editor) { e.Clear(tag.Performer) }),
+		tags("producer", setTag(tag.Producer, "Q")),
+	}
 	longTitle := func(n int) parityEdit {
 		return tags(fmt.Sprintf("%d-byte title", n), setTag(tag.Title, strings.Repeat("T", n)),
 			tags("artist", setTag(tag.Artist, "A2")))
@@ -820,6 +836,18 @@ func parityInputs(t *testing.T) []parityInput {
 		// The kept tag behind an empty one, a duplicate holding a frame the canonical view does not
 		// carry, and a ninth chained tag past the chain's bound.
 		parityInput{name: "empty-ahead.mp3", data: slices.Concat(testfile.ID3v2(3), v2Title, fixture["notags.mp3"])},
+		// Musicians in TMCL, in v2.3's one list and in the TIPL mutagen carries that list into.
+		parityInput{name: "musicians.mp3", data: slices.Concat(testfile.ID3v2(4, musicians(4, "TIPL", "producer", "P"),
+			musicians(4, "TMCL", "guitar", "Ann", "drums", "Bob")), fixture["notags.mp3"]), edits: musicianEdits},
+		parityInput{name: "musicians-v23.mp3", data: slices.Concat(testfile.ID3v2(3,
+			musicians(3, "IPLS", "producer", "P", "guitar", "Ann", "", "Zed")), fixture["notags.mp3"]), edits: musicianEdits},
+		parityInput{name: "musicians-in-tipl.aac", data: slices.Concat(testfile.ID3v2(4,
+			musicians(4, "TIPL", "guitar", "Ann", "producer", "P")), fixture["notags.aac"]), edits: musicianEdits},
+		parityInput{name: "v23-ids.mp3", data: slices.Concat(v2Title, fixture["notags.mp3"]), edits: []parityEdit{
+			{kind: kindTags, name: "ids nul-separated", edit: setTag(tag.MBArtistID, idA, idB)},
+			{kind: kindTags, name: "ids in a frame each", edit: setTag(tag.MBArtistID, idA, idB), opts: []WriteOption{WithID3MultiValue(ID3MultiRepeatFrame)}},
+			{kind: kindTags, name: "ids slash-joined", edit: setTag(tag.MBArtistID, idA, idB), opts: []WriteOption{WithID3MultiValue(ID3MultiSlash)}},
+		}},
 		parityInput{name: "empty-ahead.aac", data: slices.Concat(testfile.ID3v2(3), v2Title, fixture["notags.aac"])},
 		parityInput{name: "popm-dup.mp3", data: slices.Concat(v2Title,
 			testfile.ID3v2(3, testfile.ID3Frame(3, "POPM", []byte("me@example.com\x00\xC8"))), fixture["notags.mp3"])},

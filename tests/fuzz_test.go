@@ -788,6 +788,57 @@ func FuzzParse(f *testing.F) {
 		f.Add(chance)
 		f.Add(slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), chance))
 	}
+	// Chapters whose ID3v1 tag holds what no such tag does, alone, joined, behind an APE tag and
+	// ahead of one byte of junk.
+	bareV1 := testfile.ID3v1("\x13;020 1", "", "", "90s", "", 255)
+	for _, s := range [][]byte{mp3InfoStream(4, 128, 576, 100), mp3Frames(5), adtsStream(1, 4, 60)} {
+		chapter := slices.Concat(testfile.ID3v2(3, testfile.TextFrame(3, "TIT2", "T")), s, bareV1)
+		f.Add(chapter)
+		f.Add(slices.Concat(chapter, chapter, chapter))
+		f.Add(slices.Concat(s, apeTagText(map[string]string{"Title": "T"}), bareV1))
+		f.Add(slices.Concat(chapter, []byte{0}))
+	}
+	for _, p := range []string{notagsWV, notagsAPE, sv8Stereo} {
+		if b, err := os.ReadFile(p); err == nil {
+			f.Add(slices.Concat(b, apeTagText(map[string]string{"Title": "T"}), bareV1))
+		}
+	}
+	// Joins whose chapters are cut inside a frame or of another sample rate, and ADTS that lost bytes.
+	for _, s := range [][]byte{mp3InfoStream(4, 128, 576, 100), mp3Frames24(6)} {
+		for _, inside := range []int{4, 200} {
+			f.Add(slices.Concat(ffmpegTag(), mp3InfoStream(6, 128, 576, 100)[:4*417+inside], ffmpegTag(), s, mp3InfoStream(3, 192, 576, 100)))
+		}
+		f.Add(slices.Concat(mp3Frames(4), s, bareV1, s, trailerJunk(9), s))
+		f.Add(slices.Concat(mp3InfoStream(6, 128, 576, 100)[:4*417+90], apeTagText(map[string]string{"Title": "T"}), ffmpegTag(), s, ffmpegTag(), mp3Frames(4)))
+	}
+	f.Add(slices.Concat(adtsStream(1, 6, 60)[:3*67+20], adtsStream(1, 6, 60)[2*67+30:], bareV1))
+	f.Add(slices.Concat(adtsStream(1, 4, 60), apeTagText(map[string]string{"Title": "T"}), adtsStream(1, 4, 60)[30:]))
+	f.Add(slices.Concat(adtsStream(2, 4, 60), adtsStream(1, 6, 60)[30:4*67+30], adtsStream(1, 4, 60)[5:], ffmpegTag(), adtsStream(1, 4, 60)))
+	// Chapters with an APE tag each, more than the tail takes tags, the last one cut, and an MP3 chapter
+	// cut where the length of its last frame runs just to a frame of the next one's audio.
+	part := slices.Concat(ffmpegTag(), adtsStream(2, 2, 16), headedAPETag(f, "Title", "T"), id3v1Tag())
+	f.Add(bytes.Repeat(part, 40))
+	f.Add(slices.Concat(bytes.Repeat(part, 34), adtsStream(2, 2, 16)[:40]))
+	f.Add(slices.Concat(mp3InfoStream(4, 192, 576, 100)[:3*626+209], mp3InfoStream(4, 128, 576, 100)))
+	// A chapter cut ahead of one with neither tag nor header, of its own kind and of another, and a
+	// stream that lost bytes amid it.
+	for _, next := range [][]byte{mp3Frames(6), mp3Frames24(6)} {
+		f.Add(slices.Concat(mp3InfoStream(4, 192, 576, 100)[:3*626+100], next))
+	}
+	f.Add(slices.Concat(mp3Frames(8)[:4*417+100], mp3Frames(8)[5*417+50:]))
+	// Musicians beside production credits, a pair short of its name and one of no function among them.
+	for _, v := range []byte{3, 4} {
+		id := map[byte]string{3: "IPLS", 4: "TIPL"}[v]
+		f.Add(slices.Concat(testfile.ID3v2(v, testfile.ID3Frame(v, id, []byte("\x00producer\x00P\x00guitar\x00Ann\x00\x00Zed")),
+			testfile.ID3Frame(v, "TMCL", []byte("\x00guitar (solo)\x00Ann\x00drums\x00\x00bass"))), adtsStream(1, 3, 60)))
+		f.Add(slices.Concat(testfile.ID3v2(v, testfile.ID3Frame(v, id, []byte("\x00guitar\x00Ann\x00performer\x00f(x)")),
+			testfile.ID3Frame(v, "TMCL", []byte("\x00guitar\x00Ann\x00engineer\x00Rudy")), txxxFrame(v, "PERFORMER", "Rudy (engineer)")), adtsStream(1, 3, 60)))
+	}
+	// MusicBrainz ids joined in one field, and one that only looks it.
+	for _, v := range []string{mbidA + "/" + mbidB, mbidA + "; " + mbidB, mbidA + "/" + mbidB + "/"} {
+		f.Add(flacWithComments("MUSICBRAINZ_ARTISTID="+v, "MUSICBRAINZ_WORKID="+v))
+		f.Add(testfile.MP4Tagged(mp4Freeform("com.apple.iTunes", "MusicBrainz Artist Id", v)))
+	}
 	f.Add(countless)     // alone, as long as its frames walked
 	f.Add(languageMKA()) // comments and a lyric with a TagLanguage
 

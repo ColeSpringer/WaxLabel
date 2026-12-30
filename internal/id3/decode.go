@@ -1,6 +1,7 @@
 package id3
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/colespringer/waxlabel/internal/mapping"
@@ -123,14 +124,50 @@ func decodeLangText(body []byte) (desc, text string, ok bool) {
 	return desc, decodeStringTracked(enc, rest, order), true
 }
 
-// involvedPerson is one function/name pair from a TIPL/IPLS involved-people list, in
-// which the involvement function comes first and the person's name second.
+// involvedPerson is one function/name pair from a TIPL, TMCL or IPLS involved-people list, in
+// which the involvement function (an instrument in TMCL) comes first and the person's name second.
 type involvedPerson struct {
 	Function string
 	Name     string
 }
 
-// decodeInvolvedPeople decodes a TIPL/IPLS body (an encoding byte then a NUL-separated
+// involvedFrame reports whether id is a frame of function/name pairs: v2.4's production credits
+// and musicians, or v2.3's one list of both.
+func involvedFrame(id string) bool { return id == "TIPL" || id == "TMCL" || id == "IPLS" }
+
+// noRole is the function Picard gives a performer who has no role. TagLib reads nothing of a TMCL
+// in which one is empty.
+const noRole = "performer"
+
+// credit is what pair p of the involved-people frame id reads as: the name under the key of its
+// production role, or a PERFORMER value, the function as the role, but for noRole. Every pair of
+// TMCL is a performer's, and so, as Picard reads them, is one of TIPL or IPLS whose function is no
+// production role: v2.3 has the one list, which mutagen carries into TIPL whole.
+func credit(id string, p involvedPerson) (tag.Key, string) {
+	if id != "TMCL" {
+		if k, ok := mapping.ID3InvolvedRoleKey(p.Function); ok {
+			return k, p.Name
+		}
+	}
+	c := tag.PerformerCredit{Name: p.Name, Role: p.Function}
+	if strings.EqualFold(c.Role, noRole) {
+		c.Role = ""
+	}
+	return tag.Performer, c.String()
+}
+
+// performersBesideRoles are the pairs of f, a TIPL or IPLS frame, that read as performers.
+func performersBesideRoles(f Frame) []involvedPerson {
+	if f.Opaque || f.ID != "TIPL" && f.ID != "IPLS" {
+		return nil
+	}
+	return slices.DeleteFunc(decodeInvolvedPeople(f.Body), func(p involvedPerson) bool {
+		k, _ := credit(f.ID, p)
+		return k != tag.Performer
+	})
+}
+
+// decodeInvolvedPeople decodes a TIPL, TMCL or IPLS body (an encoding byte then a NUL-separated
 // function/name list) into ordered pairs. The body is byte-identical to a multi-value
 // text frame, so it reuses decodeStrings and pairs the flat list as [func, name, ...]. A
 // trailing unpaired function is dropped, as is a pair with an empty name (Picard's "and
@@ -147,7 +184,7 @@ func decodeInvolvedPeople(body []byte) []involvedPerson {
 	var out []involvedPerson
 	for i := 0; i+1 < len(flat); i += 2 {
 		if flat[i+1] == "" {
-			continue // nameless involvement: nothing to project or preserve
+			continue // nameless involvement: nothing to project
 		}
 		out = append(out, involvedPerson{Function: flat[i], Name: flat[i+1]})
 	}

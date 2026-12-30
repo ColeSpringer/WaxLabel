@@ -23,6 +23,8 @@ var keyAliases = map[string]Key{
 	"TRACK":        TrackNumber,
 	"ALBUM ARTIST": AlbumArtist,
 	"ALBUM_ARTIST": AlbumArtist,
+	// Mp3tag's field for the remixer, which it and Picard write to an APE tag as MixArtist.
+	"MIXARTIST": Remixer,
 	// DJMIXER spaced/underscored/hyphenated forms.
 	"DJ MIXER": DJMixer,
 	"DJ_MIXER": DJMixer,

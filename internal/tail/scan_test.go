@@ -5,11 +5,13 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"reflect"
 	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/colespringer/waxlabel/internal/ape"
 	"github.com/colespringer/waxlabel/internal/bits"
@@ -29,6 +31,17 @@ const (
 )
 
 func v1(title string) []byte { return testfile.ID3v1(title, "Artist", "", "2001", "", 255) }
+
+// bareID3v1 is an ID3v1 tag whose text no such tag holds, as Debian's id3v2 writes a title past
+// Latin-1: only what stands around it says it is one.
+func bareID3v1(tb testing.TB) []byte {
+	tb.Helper()
+	b := v1("\x13;020 1")
+	if id3.LooksLikeID3v1(b) || !id3.BareV1(b) {
+		tb.Fatal("the bare ID3v1 block passes for a tag on its own")
+	}
+	return b
+}
 
 func apeTag(tb testing.TB, header bool, items ...ape.Item) []byte {
 	tb.Helper()
@@ -100,7 +113,7 @@ func mustScan(t *testing.T, file []byte, end AudioEnd, maxElements int) Layout {
 
 func mustScanLegacy(t *testing.T, file []byte, end AudioEnd, maxElements int) Layout {
 	t.Helper()
-	l, err := ScanLegacy(core.BytesSource(file), int64(len(file)), 0, stubFloor, testLimit, maxElements, end)
+	l, err := ScanLegacy(core.BytesSource(file), int64(len(file)), 0, stubFloor, testLimit, maxElements, end, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,6 +269,8 @@ func TestScan(t *testing.T) {
 		t.Fatal("the posing Lyrics3v2 block does not end in an ID3v1 look-alike")
 	}
 
+	bareV1 := bareID3v1(t)
+
 	const (
 		id3v1    = core.WarnTrailingID3v1
 		lyrics3  = core.WarnTrailingLyrics3
@@ -277,6 +292,23 @@ func TestScan(t *testing.T) {
 			want: []span{{KindID3v1, 0, 0, 1}}, warns: []core.WarningCode{id3v1}},
 		{name: "two stacked ID3v1", pieces: [][]byte{v1("A"), v1("B")},
 			want: []span{{KindID3v1, 0, 1, 2}}, warns: []core.WarningCode{id3v1}},
+		{name: "bare ID3v1 block, known end", pieces: [][]byte{bareV1}, end: stubLen, known: true,
+			want: []span{{KindID3v1, 0, 0, 1}}, warns: []core.WarningCode{id3v1}},
+		{name: "bare ID3v1 block, unknown end", pieces: [][]byte{bareV1}},
+		{name: "bare ID3v1 block behind an APE tag, known end", pieces: [][]byte{tagA, bareV1}, end: stubLen, known: true,
+			want: []span{{KindAPEv2, 0, 0, 0}, {KindID3v1, 1, 1, 1}}, warns: []core.WarningCode{id3v1}},
+		// Only the tag stands for the block here, and it is the file's store, which an edit may drop.
+		{name: "bare ID3v1 block behind an APE tag, unknown end", pieces: [][]byte{tagA, bareV1},
+			want:    []span{{KindAPEv2, 0, 0, 0}, {KindJunk, 1, 1, 0}},
+			essence: []span{{KindJunk, 1, 1, 0}}, warns: []core.WarningCode{trailing}},
+		{name: "bare ID3v1 block ahead of an APE tag, known end", pieces: [][]byte{bareV1, tagA}, end: stubLen, known: true,
+			want: []span{{KindID3v1, 0, 0, 1}, {KindAPEv2, 1, 1, 0}}, warns: []core.WarningCode{id3v1}},
+		{name: "bare ID3v1 block ahead of an ID3v1 tag, known end", pieces: [][]byte{bareV1, v1("A")}, end: stubLen, known: true,
+			want: []span{{KindID3v1, 0, 1, 2}}, warns: []core.WarningCode{id3v1}},
+		{name: "more junk than a bare ID3v1 block, known end", pieces: [][]byte{bareV1, junk(2)}, end: stubLen, known: true,
+			want: []span{{KindJunk, 0, 1, 0}}, warns: []core.WarningCode{trailing}},
+		{name: "128 bytes of junk, known end", pieces: [][]byte{junk(128)}, end: stubLen, known: true,
+			want: []span{{KindJunk, 0, 0, 0}}, warns: []core.WarningCode{trailing}},
 		{name: "APE", pieces: [][]byte{tagA},
 			want: []span{{KindAPEv2, 0, 0, 0}}},
 		{name: "APE then ID3v1", pieces: [][]byte{tagA, v1("A")},
@@ -939,13 +971,14 @@ func TestScanLegacy(t *testing.T) {
 		known   bool
 		essence []span // the junk the essence keeps
 		// end askings: the file, then, where the stretch holds a tag, the file as a strip leaves
-		// it, read through for the strip and asked again last for the essence
+		// it, read through for the strip and asked again last for the essence, unless that read
+		// found nothing but audio
 		calls int
 		warns []core.WarningCode
 	}{
 		{name: "the stream going on after the tag", pieces: [][]byte{tagA, goesOn, v1("A")},
 			want: []span{{KindAPEv2, 0, 0, 0}, {KindJunk, 1, 1, 0}, {KindID3v1, 2, 2, 1}}, known: true,
-			essence: []span{{KindJunk, 1, 1, 0}}, calls: 3, warns: []core.WarningCode{trailing, id3v1}},
+			essence: []span{{KindJunk, 1, 1, 0}}, calls: 2, warns: []core.WarningCode{trailing, id3v1}},
 		{name: "the stream going on, then junk", pieces: [][]byte{tagA, goesOn, junk(300), v1("A")},
 			want: []span{{KindAPEv2, 0, 0, 0}, {KindJunk, 1, 1, 0}, {KindJunk, 2, 2, 0}, {KindID3v1, 3, 3, 1}}, known: true,
 			essence: []span{{KindJunk, 1, 1, 0}}, calls: 3, warns: []core.WarningCode{trailing, trailing, id3v1}},
@@ -960,6 +993,14 @@ func TestScanLegacy(t *testing.T) {
 		{name: "unknown over the file and without the tags", pieces: [][]byte{tagA, goesOn, v1("A")}, end: unknown,
 			want:    []span{{KindAPEv2, 0, 0, 0}, {KindJunk, 1, 1, 0}, {KindID3v1, 2, 2, 1}},
 			essence: []span{{KindJunk, 1, 1, 0}}, calls: 3, warns: []core.WarningCode{trailing, id3v1}},
+		{name: "a bare ID3v1 block", pieces: [][]byte{bareID3v1(t)},
+			want: []span{{KindID3v1, 0, 0, 1}}, known: true, calls: 2, warns: []core.WarningCode{id3v1}},
+		{name: "a bare ID3v1 block, unknown end", pieces: [][]byte{bareID3v1(t)}, end: unknown, calls: 1},
+		{name: "a bare ID3v1 block behind a tag, unknown end", pieces: [][]byte{tagA, bareID3v1(t)}, end: unknown,
+			want: []span{{KindAPEv2, 0, 0, 0}, {KindID3v1, 1, 1, 1}}, calls: 3, warns: []core.WarningCode{id3v1}},
+		{name: "the stream going on after a tag, a tag and a bare ID3v1 block behind it", pieces: [][]byte{tagA, goesOn, tagA, bareID3v1(t)},
+			want: []span{{KindAPEv2, 0, 0, 0}, {KindJunk, 1, 1, 0}, {KindAPEv2, 2, 2, 0}, {KindID3v1, 3, 3, 1}}, known: true,
+			essence: []span{{KindJunk, 1, 1, 0}}, calls: 2, warns: []core.WarningCode{trailing, id3v1, core.WarnDuplicateTagBlock}},
 		{name: "no tag in the stretch", pieces: [][]byte{junk(300), v1("A")},
 			want: []span{{KindJunk, 0, 0, 0}, {KindID3v1, 1, 1, 1}}, known: true, calls: 1, warns: []core.WarningCode{trailing, id3v1}},
 		{name: "peeled tags only", pieces: [][]byte{tagA, v1("A")},
@@ -1017,6 +1058,77 @@ func TestScanLegacy(t *testing.T) {
 				t.Errorf("warnings = %v, want %v", got, tc.warns)
 			}
 		})
+	}
+}
+
+// goingOn is walked for a stream that goes on behind the tags it ends at, as joined files do.
+func goingOn(start int64) (AudioEnd, GoesOn) {
+	var read int64 // how much of the stream the askings so far walked
+	follow := func(src core.ReaderAtSized, at, boundary int64) (int64, error) {
+		for at+4 <= boundary {
+			b, err := bits.ReadSlice(src, at, min(1024, boundary-at)&^3, testLimit)
+			if err != nil {
+				return 0, err
+			}
+			for ; len(b) > 0; b, at, read = b[4:], at+4, read+4 {
+				if !bytes.Equal(b[:4], pattern(read, 4)) {
+					return at, nil
+				}
+			}
+		}
+		return at, nil
+	}
+	return func(src core.ReaderAtSized, boundary int64) (int64, error) {
+		read = 0
+		return follow(src, start, boundary)
+	}, follow
+}
+
+// ScanLegacy follows audio that goes on behind the tags it ends at to the next of them, however far
+// the search is from there, up to the element limit. Behind the last one taken nothing is audio, and a
+// strip that would make it so is refused.
+func TestScanLegacyFollowsTheAudio(t *testing.T) {
+	const part = searchWindow + 1024
+	scanned := func(parts int, size int64, maxElements int) Layout {
+		var file []byte
+		for i := range int64(parts) {
+			file = slices.Concat(file, pattern(i*size, size), titled(t, true, "T"))
+		}
+		end, on := goingOn(0)
+		l, err := ScanLegacy(core.BytesSource(file), int64(len(file)), 0, stubFloor, testLimit, maxElements, end, on)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	tag := int64(len(titled(t, true, "T")))
+	l := scanned(3, part, 0)
+	want := []shape{{KindAPEv2, part, tag, 0}, {KindJunk, part + tag, part, 0}, {KindAPEv2, 2*part + tag, tag, 0},
+		{KindJunk, 2 * (part + tag), part, 0}, {KindAPEv2, 3*part + 2*tag, tag, 0}}
+	if got := shapes(l.Regions); !slices.Equal(got, want) {
+		t.Errorf("regions = %+v, want %+v", got, want)
+	}
+	if got, want := l.Essence(0), [][2]int64{{0, part}, {part + tag, 2*part + tag}, {2 * (part + tag), 3*part + 2*tag}}; !slices.Equal(got, want) || l.StripRefusal() != nil {
+		t.Errorf("Essence = %v (strip: %v), want %v", got, l.StripRefusal(), want)
+	}
+	// The search takes maxRegions tags, those at the end of the file.
+	const limit = 50
+	for parts, refused := range map[int]bool{maxRegions + limit: false, maxRegions + limit + 1: true} {
+		l, tags := scanned(parts, 2*stubFloor, limit), 0
+		for _, r := range l.Regions {
+			if r.Kind == KindAPEv2 {
+				tags++
+			}
+		}
+		if tags != maxRegions+limit || (l.StripRefusal() != nil) != refused {
+			t.Errorf("%d tags: %d taken, strip refusal %v, want %d and one %v", parts, tags, l.StripRefusal(), maxRegions+limit, refused)
+		}
+	}
+	file := slices.Concat(pattern(0, part), titled(t, true, "T"), pattern(part, part))
+	end, _ := goingOn(0)
+	failing := func(core.ReaderAtSized, int64, int64) (int64, error) { return 0, errors.New("failed") }
+	if _, err := ScanLegacy(core.BytesSource(file), int64(len(file)), 0, stubFloor, testLimit, 0, end, failing); err == nil || err.Error() != "failed" {
+		t.Errorf("a failed walk behind the tag: err = %v", err)
 	}
 }
 
@@ -1205,44 +1317,119 @@ func FuzzScan(f *testing.F) {
 		checkLayout(t, "Scan", l, int64(len(file)), true)
 
 		window := max(end, 0) % 4096
-		file = slices.Concat(pattern(0, stubLen), tail)
-		l, err = ScanLegacy(core.BytesSource(file), int64(len(file)), 0, stubFloor, testLimit, 0, walked(0, window, nil))
+		checkReadsBack(t, slices.Concat(pattern(0, stubLen), tail), func(start int64) (AudioEnd, GoesOn) { return walked(start, window, nil), nil })
+	})
+}
+
+// checkReadsBack scans file as [ScanLegacy] does with the codec ends gives for a stream that starts at
+// its argument, and fails unless what a rewrite that keeps the tail writes, and what a strip leaves,
+// read back with the essence the layout predicts, the same bytes, unless the strip is refused, and only
+// then.
+func checkReadsBack(t *testing.T, file []byte, ends func(start int64) (AudioEnd, GoesOn)) Layout {
+	t.Helper()
+	scan := func(b []byte, start int64) Layout {
+		end, on := ends(start)
+		l, err := ScanLegacy(core.BytesSource(b), int64(len(b)), start, stubFloor+start, testLimit, 0, end, on)
 		if err != nil {
 			t.Fatal(err)
 		}
-		checkLayout(t, "ScanLegacy", l, int64(len(file)), false)
-		const at = 64
-		for _, strip := range []bool{false, true} {
-			var out bytes.Buffer
-			segs := slices.Concat([]bits.Segment{bits.Lit(make([]byte, at)), bits.Copy(0, l.Start)}, Segments(l, strip))
-			if _, err := bits.Write(t.Context(), &out, bytes.NewReader(file), segs, nil); err != nil {
-				t.Fatal(err)
+		return l
+	}
+	l := scan(file, 0)
+	checkLayout(t, "ScanLegacy", l, int64(len(file)), false)
+	const at = 64
+	for _, strip := range []bool{false, true} {
+		var out bytes.Buffer
+		segs := slices.Concat([]bits.Segment{bits.Lit(make([]byte, at)), bits.Copy(0, l.Start)}, Segments(l, strip))
+		if _, err := bits.Write(t.Context(), &out, bytes.NewReader(file), segs, nil); err != nil {
+			t.Fatal(err)
+		}
+		re := scan(out.Bytes(), at)
+		var got, want core.Media
+		l.SetMovedEssence(&got, 0, at, strip)
+		re.SetEssence(&want, at)
+		predicted := slices.Equal(got.EssenceRanges(), want.EssenceRanges())
+		if strip {
+			predicted = slices.Equal(joined(got.EssenceRanges()), joined(want.EssenceRanges()))
+		}
+		if refusal := l.StripRefusal(); strip && refusal != nil {
+			if predicted {
+				t.Fatalf("strip refused (%v), though it reads back as predicted: %v", refusal, got.EssenceRanges())
 			}
-			re, err := ScanLegacy(core.BytesSource(out.Bytes()), int64(out.Len()), at, stubFloor+at, testLimit, 0, walked(at, window, nil))
-			if err != nil {
-				t.Fatal(err)
-			}
-			var got, want core.Media
-			l.SetMovedEssence(&got, 0, at, strip)
-			re.SetEssence(&want, at)
-			predicted := slices.Equal(got.EssenceRanges(), want.EssenceRanges())
-			if strip {
-				predicted = slices.Equal(joined(got.EssenceRanges()), joined(want.EssenceRanges()))
-			}
-			if refusal := l.StripRefusal(); strip && refusal != nil {
-				if predicted {
-					t.Fatalf("strip refused (%v), though it reads back as predicted: %v", refusal, got.EssenceRanges())
+			continue
+		}
+		if !predicted {
+			t.Fatalf("strip %v: predicted essence %v, read back %v", strip, got.EssenceRanges(), want.EssenceRanges())
+		}
+		if !bytes.Equal(essenceBytes(file, l.Essence(0)), essenceBytes(out.Bytes(), re.Essence(at))) {
+			t.Fatalf("strip %v: the essence read back holds other bytes", strip)
+		}
+	}
+	return l
+}
+
+// Tags past the element limit are read in a file without those ahead of them, which lies in as many
+// pieces as there were: finding a read's piece does not walk them all, or the scan would take the square
+// of the tags.
+func TestScanLegacyStaysLinearInTheTags(t *testing.T) {
+	const tags = 120_000
+	tag := titled(t, true, "T")
+	file := pattern(0, stubLen)
+	for i := range int64(tags) {
+		file = append(append(file, tag...), pattern(stubLen+8*i, 8)...)
+	}
+	end, on := goingOn(0)
+	start := time.Now()
+	l, err := ScanLegacy(core.BytesSource(file), int64(len(file)), 0, stubFloor, testLimit, tags/2, end, on)
+	if took := time.Since(start); took > 5*time.Second { // 0.3 s, and 23 where each read walks the pieces
+		t.Errorf("%v for %d tags", took, tags)
+	}
+	if err != nil || len(l.Regions) < tags || l.StripRefusal() == nil {
+		t.Errorf("%d regions (err %v), strip refusal %v; want half the tags taken, with the audio between them", len(l.Regions), err, l.StripRefusal())
+	}
+}
+
+// Whatever stretches of a stream and tags of a file are joined, in whatever order, long or short, an
+// APE tag with no header record or junk among them: what a rewrite and a strip leave reads back as
+// predicted. Where every tag among them opens with its header record, the essence is the whole stream.
+func TestScanLegacyJoinsReadBack(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 16))
+	for range 120 {
+		file := pattern(0, stubLen)
+		stream, whole := int64(stubLen), true
+		var made []string
+		for range 1 + rng.IntN(9) {
+			switch k := rng.IntN(12); {
+			case k < 6:
+				n := int64(4 * (1 + rng.IntN(600)))
+				if k < 5 {
+					n += searchWindow
 				}
-				continue
-			}
-			if !predicted {
-				t.Fatalf("strip %v: predicted essence %v, read back %v", strip, got.EssenceRanges(), want.EssenceRanges())
-			}
-			if !bytes.Equal(essenceBytes(file, l.Essence(0)), essenceBytes(out.Bytes(), re.Essence(at))) {
-				t.Fatalf("strip %v: the essence read back holds other bytes", strip)
+				file, stream = append(file, pattern(stream, n)...), stream+n
+				made = append(made, fmt.Sprint("stream ", n))
+			case k < 10:
+				for range 1 + rng.IntN(2) {
+					file = append(file, titled(t, true, "T")...)
+				}
+				made = append(made, "APE")
+			case k == 10:
+				file, whole = append(file, titled(t, false, "T")...), false
+				made = append(made, "bare APE")
+			default:
+				file, whole = append(file, junk(4*(1+rng.IntN(40)))...), false
+				made = append(made, "junk")
 			}
 		}
-	})
+		if rng.IntN(2) == 0 {
+			file, made = append(file, v1("A")...), append(made, "ID3v1")
+		}
+		t.Run(strings.Join(made, ", "), func(t *testing.T) {
+			l := checkReadsBack(t, file, goingOn)
+			if got := essenceBytes(file, l.Essence(0)); whole && !bytes.Equal(got, pattern(0, stream)) {
+				t.Errorf("essence of %d bytes in %v, want the stream's %d", len(got), l.Essence(0), stream)
+			}
+		})
+	}
 }
 
 // checkLayout fails unless l tiles the tail of a file size bytes long from its Start and its essence

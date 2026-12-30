@@ -2,6 +2,66 @@
 
 All notable changes to this project are documented here.
 
+## [1.16.0]
+
+### Added
+
+- `Key.DescribesContainer()`, for a caller that copies audio packets into another container: of the
+  keys `DescribesOwnAudio` reports, those that name a container and not the audio, as an MP4's brand
+  and handler, a Matroska track's statistics and the SDK that wrote a WMA. `copy` is unchanged.
+- `tag.SplitIDList`, `tag.NormalizeIDLists`, `tag.ParsePerformer` and `PerformerCredit.String()`.
+
+### Changed
+
+- The musicians of an ID3 tag are `PERFORMER`, as in every other format: Picard's `TMCL` in ID3v2.4,
+  and in v2.3 the pairs of `IPLS` that are no production credit, read as `Ann (guitar)`. The custom
+  key `TMCL`, which listed them as `guitar`, `Ann`, is gone. Performers are written there too, not to
+  `TXXX:PERFORMER`, which still reads and moves with the next edit of them. In v2.3 they stay in it
+  where one has a production role, as `Rudy (engineer)`, whom the one list would make the `ENGINEER`.
+- A `MIXARTIST` field is `REMIXER`, in every format: Picard and Mp3tag name the remixer so in the APEv2
+  tag of a WavPack, Musepack or Monkey's Audio file, and Mp3tag in a FLAC. It read as a custom key,
+  and an edit of `REMIXER` put a second item beside it. A new remixer in an APEv2 tag is `MixArtist`.
+
+### Fixed
+
+- MP3 or ADTS AAC chapters that Debian's `id3v2` tagged with a title in Cyrillic, or one with a
+  curly quote or a dash, read whole when joined: three of 60 s read 60. Such a title leaves control
+  bytes in the ID3v1 tag, which passed for junk. At the end of a file it now reads as the ID3v1 tag
+  it is, a strip removes it, and it no longer conflicts with the title it was cut from.
+- ADTS AAC chapters joined that each end with an APE tag, as Mp3tag writes one, read whole: of forty,
+  37 s of 12 minutes were read, the rest was reported as trailing bytes and a strip was refused. Each
+  tag is legacy, as the last one is, and a strip removes them all. A join that breaks off in its last
+  chapter warns `truncated-audio`, as it does without such tags.
+- A join in which one MP3 chapter is a download that broke off is as long as its parts, wherever in a
+  frame the cut fell, also ahead of a chapter with neither tag nor header, as speech services send
+  them: with the first of five cut, 60 of 273 s were read, with a later one 25 ms too many.
+- An MP3 whose frames are counted one by one, as one with no header or a cut chapter in it, reports
+  the bytes between them that belong to none as `trailing-bytes` wherever they lie, a torn place or an
+  APE tag between chapters; it did so for the last 64 KiB alone.
+- An MP3 joined of chapters at several sample rates reads all of them: of one at 24 kHz and one at
+  44.1, 47.8 of 85.6 s were read. The length, counted at the first one's rate, and the bitrate are
+  those of all, the other properties the first one's, and the file warns `chained-stream`.
+- An ADTS AAC stream that lost bytes on the way, as a radio rip does, reads on where its frames go
+  on, in another format too, as behind a station's intro: 5.9 of 11.6 s were read. The bytes of the
+  torn frame are reported `trailing-bytes` and stay in the audio, frames at another sample rate are
+  counted at the first one's, and a change of format warns `chained-stream`.
+- An MP3 whose header counts only the first part of it, kept over a longer stream, no longer counts
+  the rest twice.
+- Where the audio was taken to end early, as in such tagged chapters joined, in the join of 24 and
+  44.1 kHz and in the torn AAC stream, its digest covers the rest now, so it is a new one.
+- MusicBrainz artist, album artist and work ids joined in one field, with `/` as Picard and beets
+  write several in ID3v2.3, or with `;` as ffmpeg does on the way from FLAC to Opus, MP3 or Matroska,
+  read as ids of their own. The field stays as stored until it is edited. Two work ids lint as
+  `single-valued-multi`, as two stored apart do.
+- `Editor.SetTags` leaves alone what a field already says, so writing `Document.Fields` back, or
+  back with one field changed, changes that one alone. Of a second album artist or work id it kept
+  the first, a track number `04` became `4`, and an M4A whose track has tags of its own lost them.
+- In a WavPack, Musepack or Monkey's Audio file an edit of `CATALOG`, the name taggers give the
+  item, sets `CATALOGNUMBER`, as which that item reads; `--set CATALOG=x` put another item beside
+  it on every run. In other formats `CATALOG` stays a field of its own, as the UPC of a cue sheet.
+- `Tags.Performers` keeps a role that holds parentheses whole, `Ann (guitar (solo))` is Ann on
+  `guitar (solo)`, and takes one only behind a space: `f(x)` is a name.
+
 ## [1.15.0]
 
 ### Added

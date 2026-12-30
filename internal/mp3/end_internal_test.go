@@ -141,8 +141,11 @@ func TestAudioEnd(t *testing.T) {
 		{"a tag between two runs of frames", slices.Concat(frames(frame44(), 40), tag, frames(frame44(), 40), junkOf(10)), 80*417 + len(tag), 0, false, len(tag), 0},
 		{"ID3 tags between two runs of frames", slices.Concat(frames(frame44(), 40), id3v2Tag(10), id3v1Tag(), frames(frame44(), 40), junkOf(10)),
 			80*417 + 20 + 128, 0, false, 0, 2},
+		{"an ID3v1 tag with control bytes between two runs of frames", slices.Concat(frames(frame44(), 40), append([]byte("TAG\x13;020 1"), make([]byte, 118)...),
+			frames(frame44(), 40), junkOf(10)), 80*417 + 128, 0, false, 0, 1},
 		{"an ID3 tag no frame follows", slices.Concat(frames(frame44(), 40), id3v2Tag(10), junkOf(500)), 40 * 417, 0, false, 0, 0},
-		{"frames of another stream after the audio", slices.Concat(frames(frame44(), 300), frames(frame48(), 5)), whole, 0, false, 0, 0},
+		{"a stream of another kind after the audio", slices.Concat(frames(frame44(), 300), frames(frame48(), 5)), whole + 5*384, 0, false, 0, 0},
+		{"two frames of another kind after the audio", slices.Concat(frames(frame44(), 300), frames(frame48(), 2)), whole, 0, false, 0, 0},
 		{"a long stream read only at its end", frames(frame44(), 5000), 5000 * 417, 0, false, 0, 0},
 		{"byte count reaching the tags", slices.Concat(xingFrame(300, uint32(whole)), frames(frame44(), 299)), whole, 0, false, 0, 0},
 		{"byte count short of the tags", slices.Concat(xingFrame(300, uint32(whole)), frames(frame44(), 299), junkOf(500)), whole, 0, false, 0, 0},
@@ -203,6 +206,11 @@ func TestAudioEnd(t *testing.T) {
 		{"byte count of a free-format stream, junk after it", slices.Concat(freeXingFrame(1000), junkOf(500)), 1000, 0, false, 0, 0},
 		{"byte count a byte short of a short stream, junk after it", slices.Concat(xingFrame(3, 3*417-1), frames(frame44(), 2), junkOf(500)), 3 * 417, 0, false, 0, 0},
 		{"byte count of a stream another follows", slices.Concat(xingFrame(300, uint32(whole)), frames(frame44(), 299), second, junkOf(500)), whole + len(second), 0, true, 0, 0},
+		// The count of a cut stream ends inside a frame of one joined behind it, which starts past it.
+		{"byte count ending inside a frame, junk longer than the window behind the frames", slices.Concat(xingFrame(300, uint32(whole-100)), frames(frame44(), 299), junkOf(70000)),
+			-1, 0, false, 0, 0},
+		{"byte count ending inside a frame, frames behind it", slices.Concat(xingFrame(300, uint32(whole)), frames(frame44(), 99), frame44()[:200], second, frames(frame44(), 200)),
+			100*417 + 200 + len(second) + 200*417, 0, true, 0, 0},
 	}
 	// Frames that state no bitrate are followed by the length found for them: a chain of them ends
 	// the audio as any other does, a stream of them where a count ends is the stream going on, and

@@ -38,7 +38,10 @@ const (
 	WarnConflictingFamilies
 	// WarnNumericGenre: numeric genre mapped to name on read. Read path.
 	WarnNumericGenre
-	// WarnChainedStream: chained Ogg read best-effort. Read path.
+	// WarnChainedStream: streams of a kind of their own follow the first: a chained Ogg file, which
+	// is read-only with no essence digest, or an MP3 or ADTS stream joined of several sample rates,
+	// versions, layers, profiles or channel counts, which is neither. Properties but the length and
+	// bitrate are the first's. Read path.
 	WarnChainedStream
 	// WarnID3MultiValue: multi-value written NUL-separated in ID3v2.3. Write path; not --strict.
 	WarnID3MultiValue

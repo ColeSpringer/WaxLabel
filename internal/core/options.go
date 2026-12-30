@@ -76,7 +76,8 @@ const (
 	ID3MultiNullSep ID3MultiValuePolicy = iota
 	// ID3MultiRepeatFrame: one frame per value.
 	ID3MultiRepeatFrame
-	// ID3MultiSlash: join with " / " (not separable on read).
+	// ID3MultiSlash: join with " / ", which reads back as one value; a list of MusicBrainz ids
+	// alone reads apart again ([tag.SplitIDList]).
 	ID3MultiSlash
 )
 

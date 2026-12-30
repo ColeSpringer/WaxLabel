@@ -191,6 +191,46 @@ func TestValidR128GainValue(t *testing.T) {
 	}
 }
 
+// TestDescribesContainer: a key that names a container, or what wrote one, is told from the ones
+// that describe the audio, which a packet copy into another container keeps. Both are own-audio keys.
+func TestDescribesContainer(t *testing.T) {
+	container := []Key{
+		"MAJOR_BRAND", "MINOR_VERSION", "COMPATIBLE_BRANDS", "HANDLER_NAME", "VENDOR_ID", "COM.ANDROID.VERSION",
+		"MEDIAFOUNDATIONVERSION", "WMFSDKVERSION", "WMFSDKNEEDED",
+		"BPS", "DURATION", "NUMBER_OF_FRAMES", "NUMBER_OF_BYTES", "_STATISTICS_TAGS", "_STATISTICS_WRITING_APP",
+		"BPS-ENG", "DURATION-ENG", "SOURCE_ID-ENG", "_STATISTICS_TAGS-ENG",
+	}
+	audio := []Key{
+		Encoder, EncodedBy, EncodingHistory, AcoustIDFingerprint,
+		ReplayGainTrackGain, ReplayGainTrackPeak, ReplayGainAlbumGain, ReplayGainAlbumPeak,
+		"R128_TRACK_GAIN", "R128_ALBUM_GAIN",
+		"MP3GAIN_MINMAX", "MP3GAIN_ALBUM_MINMAX", "MP3GAIN_UNDO",
+		"REPLAYGAIN_REFERENCE_LOUDNESS", "REPLAYGAIN_TRACK_RANGE", "REPLAYGAIN_ALBUM_RANGE",
+		"ENCODER_OPTIONS", "WAVEFORMATEXTENSIBLE_CHANNEL_MASK",
+		"ENCODER SETTINGS", "ENCODING SETTINGS", "ENCODERSETTINGS", "ENCODER_SETTINGS", "ENCODING_SETTINGS", "ENCODED BY",
+		"ITUNSMPB", "ITUNNORM", "ENCODING PARAMS", "ENCODING_PARAMS", "TLEN", "ISVBR", "DEVICECONFORMANCETEMPLATE",
+		"WMADRCPEAKREFERENCE", "WMADRCPEAKTARGET", "WMADRCAVERAGEREFERENCE", "WMADRCAVERAGETARGET",
+		"WM/WMADRCPEAKREFERENCE", "WM/WMADRCPEAKTARGET", "WM/WMADRCAVERAGEREFERENCE", "WM/WMADRCAVERAGETARGET",
+	}
+	for _, c := range []struct {
+		keys                 []Key
+		container, describes bool
+	}{
+		{container, true, true},
+		{audio, false, true},
+		{[]Key{SourceID, Title, "MAJOR_BRANDS"}, false, false},
+	} {
+		for _, k := range c.keys {
+			if got := k.DescribesContainer(); got != c.container {
+				t.Errorf("%s.DescribesContainer() = %v, want %v", k, got, c.container)
+			}
+			if got := k.DescribesOwnAudio(); got != c.describes {
+				t.Errorf("%s.DescribesOwnAudio() = %v, want %v", k, got, c.describes)
+			}
+		}
+	}
+}
+
 func TestFoldKey(t *testing.T) {
 	cases := []struct {
 		in   string
